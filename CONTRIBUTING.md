@@ -10,8 +10,8 @@ Everyone, people and automated agents alike, follows [`AGENTS.md`](AGENTS.md).
 | `malum-xlate/` | EL2 stub, EL1 translation, image packing | AArch64 `-Werror` EL2 build and the opcode translation unit tests |
 | `malum-metal/` | VideoCore VII `MTLDevice` / Vulkan backend | Host/board build, GPU telemetry, and looking at what's on screen |
 | `malum-air2v3d/` | LLVM AIR -> Mesa NIR -> V3D 7.1.7 compiler | CMake Debug/Release build and the always-on test suite (`ctest`) |
-| `malum-bmc/` | RP2040 BMC harness and netboot tools | Python syntax/unit checks, plus explicit target safety checks |
-| `arm64/`, `tools/`, `patches/`, `docs/archive/` | Old research and archived bring-up logs | Kept for reference, not built |
+| `old/malum-bmc/` | RP2040 BMC harness and netboot tools (Pi 5 bench; archived) | Python syntax/unit checks, plus explicit target safety checks |
+| `old/` | Original Raspberry Pi 5 port, drivers, research and tools | Kept for reference, not built |
 
 ## Checks
 

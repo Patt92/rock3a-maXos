@@ -1,4 +1,7 @@
-# Installing Malum
+# Install (Raspberry Pi 5, archived)
+
+> This guide is the Raspberry Pi 5 installer, kept with the archived port. For the Radxa ROCK 3A
+> use [ROCK3A-INSTALL.md](../ROCK3A-INSTALL.md).
 
 `malum-install` puts macOS 27.2.1 (26B131) for a Raspberry Pi 5 on an image file or on a drive: an
 SD card, a USB drive or an NVMe drive in a USB enclosure. An Apple silicon Mac builds the disk. Linux

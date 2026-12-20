@@ -17,7 +17,7 @@ Known gaps:
    that can submit work could read or corrupt another client's memory. Only run trusted bench workloads, on a
    dedicated device. Review all user-client and DMA paths with the maintainers before enabling this on a
    supported target. Per-client GPU isolation and full validation of nested references are still open.
-3. Test harness (`malum-bmc/`). The BMC's HTTP/USB control interface (RP2040) and the TFTP/DHCP scripts are for
+3. Test harness (`old/malum-bmc/`). The BMC's HTTP/USB control interface (RP2040) and the TFTP/DHCP scripts are for
    an isolated local bench network. They aren't authenticated well enough to face an untrusted one.
 4. Destructive storage operations. Any SD/NVMe flashing tool must make you pick the target explicitly, check
    that it's the right device, and run preflight checks first.
