@@ -39,6 +39,9 @@ ROOTFS = ROOT / "build/macos27-rootfs"
 SUPPORTED = {"27.2.1": "26B131"}
 LOG_TOKEN = b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n"  # 32 bytes, config/rock3a-malum.cmd checks the size
 BOOT_FILES = ("malum_rock3a.img", "boot.scr")
+# Metal bundles to install and trust: the mfcpu build first, then the earlier CPU compositor one.
+BUNDLES = ("build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle",
+           "build/rock3a-metal-bundle/MalumRock3aMetal.bundle")
 
 sys.path.insert(0, str(XLATE))
 import macos_account  # noqa: E402
@@ -147,6 +150,14 @@ def boot_args(cfg: dict) -> str:
     return " ".join(args)
 
 
+def metal_bundle() -> Path | None:
+    for value in BUNDLES:
+        bundle = ROOT / value
+        if (bundle / "Contents/MacOS/MalumRock3aMetal").is_file():
+            return bundle
+    return None
+
+
 def kernel_name(cfg: dict) -> str:
     return "malum_mlog.img" if cfg["log"] else "malum_rock3a.img"
 
@@ -189,9 +200,9 @@ def build_boot(cfg: dict) -> None:
     kernel = BOOT / kernel_name(cfg)
     pack = [sys.executable, XLATE / "malum_pack.py", "--board", "rock3a", "--trustcaches", trustcaches,
             "--out", kernel, "--extra-args", boot_args(cfg)]
-    bundle = ROOT / "build/rock3a-metal-bundle/MalumRock3aMetal.bundle/Contents/MacOS/MalumRock3aMetal"
-    if bundle.is_file():
-        pack += ["--extra-bins", bundle]  # WindowServer may only load a bundle whose CDHash is trusted
+    bundle = metal_bundle()
+    if bundle:
+        pack += ["--extra-bins", bundle / "Contents/MacOS/MalumRock3aMetal"]  # WindowServer needs a trusted CDHash
     if cfg["verbose"]:
         pack.append("--rock3a-verbose")
     run(pack, env)
@@ -255,8 +266,7 @@ def build_image(cfg: dict) -> None:
     if cfg["ssh"]["enabled"]:
         key = path_of(cfg["ssh"]["authorized_keys"])
         cmd += ["--root-ssh-key" if cfg["ssh"]["root"] else "--user-ssh-key", key]
-    bundle = ROOT / "build/rock3a-metal-bundle/MalumRock3aMetal.bundle"
-    if bundle.is_dir():
+    if (bundle := metal_bundle()):
         cmd += ["--metal-bundle", bundle]
     run(cmd, sudo=True)
     print(f"\nImage: {out}\nWrite it: sudo dd if={out} of=/dev/rdiskN bs=4m  "

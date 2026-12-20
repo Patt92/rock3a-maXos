@@ -68,10 +68,14 @@ Nur Linux (Boot-Dateien), danach `images/boot` auf den Mac kopieren und dort `im
 ```
 
 Der Image-Schritt braucht macOS (`/usr/bin/aea`, APFS). Er baut System/Data/Preboot, legt
-Benutzer und SSH-Schlüssel an, setzt das xART-Rollenattribut und deaktiviert WindowServer,
-solange kein Metal-Bundle installiert ist. Liegt
-`build/rock3a-metal-bundle/MalumRock3aMetal.bundle`, wird es installiert und seine CDHashes
-kommen in den TrustCache.
+Benutzer und SSH-Schlüssel an und setzt das xART-Rollenattribut. Liegt ein Metal-Bundle unter
+`build/rock3a-metal-mfcpu/` (oder `build/rock3a-metal-bundle/`), wird es installiert und seine
+CDHashes kommen beim Packen in den TrustCache; dann bleibt WindowServer aktiv. Bauen lässt es
+sich nach dem Darwin-Build (`docs/ROCK3A.md`, Abschnitt mfcpu) mit:
+
+```bash
+python3 scripts/build-rock3a-metal-bundle.py --out build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle
+```
 
 ## Auf die SSD schreiben
 
