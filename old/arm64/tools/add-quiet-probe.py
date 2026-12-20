@@ -1,0 +1,3 @@
+from pathlib import Path
+p=Path('/mnt/build/ravynOS/arm64/tools/run-pi3-probe.py');s=p.read_text();n="p.add_argument('--seconds',type=float,default=0.6);";assert n in s;s=s.replace(n,n+"p.add_argument('--quiet-trace',action='store_true',help='Log guest errors without every exception, for longer userspace probes');")
+n='child=subprocess.Popen(cmd,stdout=subprocess.PIPE';assert n in s;s=s.replace(n,"if a.quiet_trace:cmd[cmd.index('-d')+1]='guest_errors'\n"+n);p.write_text(s)

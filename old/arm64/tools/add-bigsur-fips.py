@@ -1,0 +1,5 @@
+from pathlib import Path
+import shutil,subprocess,hashlib,json
+r=Path('/mnt/build/ravynOS/arm64');dest=r/'build/bigsur-boot-tasks';subprocess.run(['7z','x','-y','-o'+str(dest),str(r/'downloads/bigsur-11.6-20G165/BaseSystem.dmg'),'usr/libexec/cc_fips_test'],check=True,stdout=subprocess.DEVNULL)
+img=r/'images/bigsur-launchd-journal-04.hfs';assert not img.exists();shutil.copyfile(r/'images/bigsur-launchd-journal-03.hfs',img);p=dest/'usr/libexec/cc_fips_test';tool=str(r/'build/libdmg-hfsplus/hfs/hfsplus');subprocess.run([tool,str(img),'add',str(p),'/usr/libexec/cc_fips_test'],check=True);subprocess.run([tool,str(img),'chmod','755','/usr/libexec/cc_fips_test'],check=True)
+(r/'logs/bigsur-fips-input.json').write_text(json.dumps({'path':'/usr/libexec/cc_fips_test','sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'source':'Apple Big Sur 11.6 BaseSystem'},indent=2))

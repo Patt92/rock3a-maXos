@@ -1,0 +1,34 @@
+--- a/Kernel/xnu/osfmk/i386/trap.c
++++ b/Kernel/xnu/osfmk/i386/trap.c
+@@ -93,6 +93,9 @@
+ #include <kern/telemetry.h>
+ #endif
+ #include <sys/kdebug.h>
++/* BSD process helpers, matching the existing osfmk boundary declarations. */
++extern int proc_selfpid(void);
++extern void proc_selfname(char *, int);
+ #include <kperf/kperf.h>
+ #include <prng/random.h>
+ 
+@@ -1129,6 +1132,21 @@
+ 			 * If it does, we're leaking preemption disables somewhere in the kernel.
+ 			 */
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
++		}
++
++		/* Opt-in observation only: preserve the actual failed vm_fault result
++		 * before exception handlers can obscure the first failing boundary. */
++		int ravyn_faulttrace = 0;
++		if (PE_parse_boot_argn("ravyn_faulttrace", &ravyn_faulttrace,
++		    sizeof(ravyn_faulttrace)) && ravyn_faulttrace) {
++			char fault_name[32] = {0};
++			proc_selfname(fault_name, sizeof(fault_name));
++			if (ravyn_faulttrace > 1 || !strcmp(fault_name, "WindowServer")) {
++				printf("RAVYN-USER-FAULT pid=%d name=%s kr=%d addr=0x%llx rip=0x%llx prot=0x%x err=0x%x\n",
++				    proc_selfpid(), fault_name, kret,
++				    (unsigned long long)vaddr, (unsigned long long)rip,
++				    prot, err);
++			}
+ 		}
+ 
+ 		/* PAL debug hook (empty on x86) */

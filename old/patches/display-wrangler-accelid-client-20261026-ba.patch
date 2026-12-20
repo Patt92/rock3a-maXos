@@ -1,0 +1,71 @@
+--- a/Kernel/Extensions/IOGraphics/makefile
++++ b/Kernel/Extensions/IOGraphics/makefile
+@@ -22,6 +22,8 @@
+         IOBacklightDisplay.cpp \
+         IOKit/graphics/tl/osmemory.cpp \
+         IOFramebufferUserClient.cpp \
++        IODisplayWranglerUserClients.cpp \
++        GMetric/GMetric.cpp \
+         lzvn_decode.c
+ 
+ SLF = /System/Library/Frameworks
+@@ -55,7 +57,6 @@
+ BUNDLE_IDENTIFIER = com.apple.iokit.IOGraphicsFamily
+ BUNDLE_VERSION = 576.1
+ SRCS := ${SRCS:NIOGOPFramebuffer.cpp}
+-SRCS += IODisplayWranglerUserClients.cpp GMetric/GMetric.cpp
+ .elif ${GRAPHICS_COMPONENT} == "gop"
+ INFO_PLIST = Info-IOGOPOnly.plist
+ SRCS = IOGOPFramebuffer.cpp
+--- a/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IODisplayWrangler.h
++++ b/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IODisplayWrangler.h
+@@ -65,6 +65,9 @@
+ 
+ public:
+     virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn newUserClient(task_t owningTask, void *securityID,
++        UInt32 type, OSDictionary *properties, IOUserClient **handler)
++        APPLE_KEXT_OVERRIDE;
+     // Adaptive Dimming method
+     virtual SInt32 nextIdleTimeout(AbsoluteTime currentTime,
+                                    AbsoluteTime lastActivity, unsigned int powerState) APPLE_KEXT_OVERRIDE;
+--- a/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IODisplayWrangler.cpp
++++ b/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IODisplayWrangler.cpp
+@@ -204,6 +204,37 @@
+ 
+     IODW_END(serverStart,sIODisplayWrangler != 0,0,0);
+     return (sIODisplayWrangler != 0);
++}
++
++// IOKit's IOAccelCreateAccelID opens this service with type zero.  Supply
++// the actual task-owned ID allocator, also for the combined GOP bundle.
++IOReturn IODisplayWrangler::newUserClient(task_t owningTask, void *securityID,
++    UInt32 type, OSDictionary *properties, IOUserClient **handler)
++{
++    if (handler == nullptr)
++        return kIOReturnBadArgument;
++    *handler = nullptr;
++    if (type != 0)
++        return kIOReturnUnsupported;
++
++    IOAccelerationUserClient *client = new IOAccelerationUserClient;
++    if (client == nullptr)
++        return kIOReturnNoMemory;
++    if (!client->initWithTask(owningTask, securityID, type, properties)) {
++        client->release();
++        return kIOReturnBadArgument;
++    }
++    if (!client->attach(this)) {
++        client->release();
++        return kIOReturnUnsupported;
++    }
++    if (!client->start(this)) {
++        client->detach(this);
++        client->release();
++        return kIOReturnUnsupported;
++    }
++    *handler = client;
++    return kIOReturnSuccess;
+ }
+ 
+ bool IODisplayWrangler::start( IOService * provider )

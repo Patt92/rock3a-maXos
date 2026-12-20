@@ -1,0 +1,41 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm_init-before-runtime-pan.c	2026-10-18 04:03:40.896662644 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm/arm_init.c	2026-10-28 15:56:32.573327487 -0500
+@@ -457,6 +457,12 @@
+ 
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    /* One image supports A53 without PAN and A76 with architectural PAN. */
++    uint64_t ravyn_mmfr1;
++    __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
++    if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
++        __asm__ volatile("msr S3_0_C4_C2_3, %0" :: "r"((uint64_t)(1ULL << 22)) : "memory");
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
+ 	arm_vm_init(xmaxmem, args);
+@@ -578,6 +584,12 @@
+ {
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    /* One image supports A53 without PAN and A76 with architectural PAN. */
++    uint64_t ravyn_mmfr1;
++    __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
++    if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
++        __asm__ volatile("msr S3_0_C4_C2_3, %0" :: "r"((uint64_t)(1ULL << 22)) : "memory");
+ #endif
+ 
+ 
+@@ -669,6 +681,12 @@
+ {
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    /* One image supports A53 without PAN and A76 with architectural PAN. */
++    uint64_t ravyn_mmfr1;
++    __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
++    if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
++        __asm__ volatile("msr S3_0_C4_C2_3, %0" :: "r"((uint64_t)(1ULL << 22)) : "memory");
+ #endif
+ #if     __ARM_SMP__ && defined(ARMA7)
+ 	cpu_data_ptr->cpu_CLW_active = 1;

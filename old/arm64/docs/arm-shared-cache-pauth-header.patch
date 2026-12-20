@@ -1,0 +1,11 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/vm-shared-region-before-generic-pauth.h	2026-10-20 01:02:50.472967750 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/vm/vm_shared_region.h	2026-10-28 17:09:35.011183831 -0500
+@@ -188,7 +188,7 @@
+ 	mach_vm_offset_t        end;
+ 	uint32_t                slide;
+ 	boolean_t               si_dynamic;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	boolean_t               si_ptrauth;
+ #endif /* HAS_APPLE_PAC */
+ 	vm_object_t             slide_object;

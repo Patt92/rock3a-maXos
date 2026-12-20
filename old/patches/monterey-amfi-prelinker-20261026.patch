@@ -1,0 +1,172 @@
+--- a/Developer/Default.xctoolchain/plktool/plktool.c
++++ b/Developer/Default.xctoolchain/plktool/plktool.c
+@@ -35,6 +35,8 @@
+ unsigned gMontereySandboxV80Links = 0;
+ Boolean gMontereyEndpointSecurityV80 = false;
+ unsigned gMontereyEndpointSecurityV80Links = 0;
++Boolean gMontereyAMFIV80 = false;
++unsigned gMontereyAMFIV80Links = 0;
+ 
+ const uint64_t __kOSKextMaxDisplacement = 2 * 1024 * 1024 * 1024ULL;
+ 
+@@ -436,6 +438,8 @@
+             gMontereySandboxV80 = true;
+         else if (!strcmp(argv[1], "--monterey-endpointsecurity-v80"))
+             gMontereyEndpointSecurityV80 = true;
++        else if (!strcmp(argv[1], "--monterey-amfi-v80"))
++            gMontereyAMFIV80 = true;
+         else
+             break;
+         --argc; ++argv;
+@@ -443,7 +447,7 @@
+ 
+     if (argc < 4)
+     {
+-        fprintf(stdout, "plktool [--monterey-sandbox-v80] [--monterey-endpointsecurity-v80] kernelcache kernel kext [kext ...]\n");
++        fprintf(stdout, "plktool [--monterey-sandbox-v80] [--monterey-endpointsecurity-v80] [--monterey-amfi-v80] kernelcache kernel kext [kext ...]\n");
+         return 1;
+     }
+ 
+@@ -535,6 +539,11 @@
+     if (gMontereyEndpointSecurityV80 && gMontereyEndpointSecurityV80Links != 1)
+     {
+         fprintf(stderr, "Monterey EndpointSecurity option requires exactly one pinned donor link.\n");
++        goto finish;
++    }
++    if (gMontereyAMFIV80 && gMontereyAMFIV80Links != 1)
++    {
++        fprintf(stderr, "Monterey AMFI option requires exactly one pinned donor link.\n");
+         goto finish;
+     }
+ 
+--- a/Developer/Default.xctoolchain/plktool/plktool.h
++++ b/Developer/Default.xctoolchain/plktool/plktool.h
+@@ -276,6 +276,8 @@
+ extern unsigned gMontereySandboxV80Links;
+ extern Boolean gMontereyEndpointSecurityV80;
+ extern unsigned gMontereyEndpointSecurityV80Links;
++extern Boolean gMontereyAMFIV80;
++extern unsigned gMontereyAMFIV80Links;
+ 
+ CFTypeID
+ OSKextGetTypeID(void);
+--- a/Developer/Default.xctoolchain/plktool/kext.c
++++ b/Developer/Default.xctoolchain/plktool/kext.c
+@@ -931,6 +931,7 @@
+     size_t            montereyDsepSize = 0;
+     Boolean           montereyAliasApplied = false;
+     Boolean           montereyEndpointSecurityAliasApplied = false;
++    Boolean           montereyAMFIAliasApplied = false;
+     CFIndex           numKxldDependencies = 0;
+     kxld_addr_t       kmodInfoKern = 0;
+ 
+@@ -1020,6 +1021,13 @@
+      * Same bundle ID/import exists on Catalina. Never infer the table ABI from
+      * either name. Explicit option + exact immutable input identity are required.
+      */
++    if (!gMontereyAMFIV80 &&
++        !strcmp(bundleIDCString, "com.apple.driver.AppleMobileFileIntegrity") &&
++        ravyn_monterey_amfi_identity(CFDataGetBytePtr(kextExecutable), CFDataGetLength(kextExecutable)))
++    {
++        fprintf(stderr, "Pinned Monterey AMFI requires explicit --monterey-amfi-v80.\n");
++        goto finish;
++    }
+     if (!gMontereySandboxV80 && !strcmp(bundleIDCString, "com.apple.security.sandbox") &&
+         ravyn_monterey_sandbox_identity(CFDataGetBytePtr(kextExecutable),
+                                         CFDataGetLength(kextExecutable)))
+@@ -1136,6 +1144,57 @@
+         fprintf(stdout, "MONTEREY_ENDPOINTSECURITY_V80 donor_sha256=%s alias=_mac_policy_register->_mac_policy_register_v80 private_interface_bytes=%zu\n",
+                 RAVYN_MONTEREY_ENDPOINTSECURITY_SHA256, montereyDsepSize);
+     }
++    if (gMontereyAMFIV80 &&
++        !strcmp(bundleIDCString, "com.apple.driver.AppleMobileFileIntegrity"))
++    {
++        unsigned found = 0;
++        if (gMontereyAMFIV80Links ||
++            !ravyn_monterey_amfi_identity(CFDataGetBytePtr(kextExecutable),
++                                                      CFDataGetLength(kextExecutable)))
++        {
++            fprintf(stderr, "Monterey AMFI donor identity mismatch or repeated link.\n");
++            goto finish;
++        }
++        for (i = 0; i < numKxldDependencies; ++i)
++        {
++            KXLDDependency *dep = &kxldDependencies[i];
++            if (dep->interface_name &&
++                !strcmp(dep->interface_name, "com.apple.kpi.dsep"))
++            {
++                ++found;
++                if (found != 1 || !dep->is_direct_dependency ||
++                    !ravyn_clone_monterey_dsep_alias(dep->interface, dep->interface_size,
++                                                   &montereyDsepInterface, &montereyDsepSize))
++                {
++                    fprintf(stderr, "Invalid Monterey AMFI dsep alias interface.\n");
++                    goto finish;
++                }
++                dep->interface = montereyDsepInterface;
++                dep->interface_size = montereyDsepSize;
++            }
++        }
++        if (found != 1)
++        {
++            fprintf(stderr, "Missing unique direct dsep interface for Monterey AMFI.\n");
++            goto finish;
++        }
++        {
++            unsigned char digest[SHA256_DIGEST_LENGTH];
++            char hex[SHA256_DIGEST_LENGTH * 2 + 1];
++            static const char digits[] = "0123456789abcdef";
++            SHA256(montereyDsepInterface, montereyDsepSize, digest);
++            for (unsigned j = 0; j < SHA256_DIGEST_LENGTH; ++j)
++            {
++                hex[2*j] = digits[digest[j] >> 4];
++                hex[2*j+1] = digits[digest[j] & 15];
++            }
++            hex[SHA256_DIGEST_LENGTH * 2] = 0;
++            fprintf(stdout, "MONTEREY_AMFI_V80 private_interface_sha256=%s\n", hex);
++        }
++        montereyAMFIAliasApplied = true;
++        fprintf(stdout, "MONTEREY_AMFI_V80 donor_sha256=%s alias=_mac_policy_register->_mac_policy_register_v80 private_interface_bytes=%zu\n",
++                RAVYN_MONTEREY_AMFI_SHA256, montereyDsepSize);
++    }
+ 
+     kxldResult = kxld_link_file(kxldContext,
+                                 (void *) CFDataGetBytePtr(kextExecutable),
+@@ -1184,6 +1243,8 @@
+         ++gMontereySandboxV80Links;
+     if (montereyEndpointSecurityAliasApplied)
+         ++gMontereyEndpointSecurityV80Links;
++    if (montereyAMFIAliasApplied)
++        ++gMontereyAMFIV80Links;
+     result = true;
+ 
+ finish:
+--- a/Developer/Default.xctoolchain/plktool/monterey_policy_alias.h
++++ b/Developer/Default.xctoolchain/plktool/monterey_policy_alias.h
+@@ -15,6 +15,13 @@
+  "1a8465056f12799d6de02a5f42836d62411e4bf9edcfc654799fa5a45184f2c1"
+ #define RAVYN_MONTEREY_ENDPOINTSECURITY_SHA256 \
+  "9c78dbf3c1204a2b6460694e8ce0e99b3e588573c4a0cd5348828bd0a0b1a47d"
++#define RAVYN_MONTEREY_AMFI_SHA256 "9994015cfdfb231c56c54af14b5ce3a05e4269bd2a1448f21cf6c5c8ebaa3394"
++static int ravyn_monterey_amfi_identity(const unsigned char *data, size_t size)
++{
++    static const unsigned char expected[32] = {0x99,0x94,0x01,0x5c,0xfd,0xfb,0x23,0x1c,0x56,0xc5,0x4a,0xf1,0x4b,0x5c,0xe3,0xa0,0x5e,0x42,0x69,0xbd,0x2a,0x14,0x48,0xf2,0x1c,0xf6,0xc5,0xc8,0xeb,0xaa,0x33,0x94};
++    unsigned char digest[SHA256_DIGEST_LENGTH];
++    return data && SHA256(data, size, digest) && !memcmp(digest, expected, 32);
++}
+ static uint32_t ravyn_alias_u32(const unsigned char *p)
+ { uint32_t v; memcpy(&v,p,4); return v; }
+ static uint64_t ravyn_alias_u64(const unsigned char *p)
+--- a/Developer/Default.xctoolchain/plktool/tests/monterey_policy_alias_test.c
++++ b/Developer/Default.xctoolchain/plktool/tests/monterey_policy_alias_test.c
+@@ -22,7 +22,9 @@
+ {
+  size_t n,dn,cn,en,ecn,aliassize=0;unsigned char *b,*d,*c,*e,*ec,*alias=NULL,*before,*bad;
+  size_t sc=0,sg=0,entry=0;uint32_t so,ns,st,sz;
+- if(argc!=6)return 2;
++ if(argc!=6 && argc!=7)return 2;
++ CHECK(!ravyn_monterey_amfi_identity(NULL,0));
++ if(argc==7){size_t z=0;unsigned char *a=load(argv[6],&z);if(!a)return 2;CHECK(ravyn_monterey_amfi_identity(a,z));a[0]^=1;CHECK(!ravyn_monterey_amfi_identity(a,z));free(a);}
+  b=load(argv[1],&n);d=load(argv[2],&dn);c=load(argv[3],&cn);
+  e=load(argv[4],&en);ec=load(argv[5],&ecn);
+  if(!b||!d||!c||!e||!ec)return 2;

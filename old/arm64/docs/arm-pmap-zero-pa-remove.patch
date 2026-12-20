@@ -1,0 +1,14 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/pmap-before-zero-pa-remove.c	2026-10-18 04:03:40.897457684 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm/pmap.c	2026-10-28 17:01:22.739870558 -0500
+@@ -6229,6 +6229,11 @@
+ 			 * We should break out as a consequence of checking pa_valid.
+ 			 */
+ 			//assert(!ARM_PTE_IS_COMPRESSED(spte));
++            /* Empty/compressed entries do not name a physical mapping.
++             * On low-DDR boards PA 0 is valid, so pa_valid(0) cannot serve
++             * as an implicit invalid-PTE check. Keep all PV assertions. */
++            if ((spte & ARM_PTE_TYPE_VALID) != ARM_PTE_TYPE)
++                break;
+ 			pa = pte_to_pa(spte);
+ 			if (!pa_valid(pa)) {
+ #if XNU_MONITOR || HAS_MILD_DSB

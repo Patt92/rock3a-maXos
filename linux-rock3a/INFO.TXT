@@ -1,0 +1,18 @@
+ROCK 3A 4 GB -- eigenstaendige Debian-13-Diagnose (kein macOS)
+
+Standard: HDMI auto, Ethernet DHCP, kein SSH, kein automatisches Vergroessern.
+Ca. drei Minuten nach Start des Protokolldienstes fordert Debian poweroff an.
+STAYON.TXT im Hauptverzeichnis verhindert das. Nie im Betrieb abziehen.
+Optional vor Boot: HDMI720.TXT erzwingt digital 1280x720@60, HDMIOFF.TXT
+schaltet HDMI-A-1 aus. Ohne diese Dateien bleibt automatische Erkennung aktiv.
+
+U1START.TXT bis U5BOOTI.TXT: U-Boot, nur bei fatwrite-Unterstuetzung.
+U4RAM.DTB: geladene Board-DTB vor Fixups. U6RETURN.TXT: booti kam zurueck.
+K1.TXT / K1.LOG: initramfs, vor Root. K2: Root gemountet, noch vor systemd.
+STATUS.TXT: letzter systemd-Messpunkt. LAST.TXT: Unterordner in LOGS/.
+S*.TXT: Status, Ethernet, Temperaturen, DRM/EDID, PCIe. DMESG.LOG, JOURNAL.LOG,
+LIVE.DTB: letzter Kernelringpuffer, Journal-Auszug und aktive Firmware-DTB.
+Ein fehlender Eintrag allein beweist keinen bestimmten Fehler. U-Dateien bleiben
+bei weiteren Starts bestehen; fuer einen sauberen Vergleich vorher sichern und
+U1...U6 aus dem Hauptverzeichnis entfernen. Linux-Boot-IDs vergleichen.
+Logs koennen IP, MAC, Geraete-IDs und andere lokale Daten enthalten.

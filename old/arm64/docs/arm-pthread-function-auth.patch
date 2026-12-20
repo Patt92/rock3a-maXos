@@ -1,0 +1,54 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/machine_task-before-function-auth.c	2026-10-29 06:24:33.543609970 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/machine_task.c	2026-10-29 06:25:02.583374231 -0500
+@@ -321,6 +321,31 @@
+     return TRUE;
+ }
+ 
++/* Authenticate the ABI's process-independent function-pointer arguments.
++ * Preserve authentication failure poison; never strip an unverified pointer. */
++uint64_t
++ravyn_auth_user_function_ptr(task_t task, uint64_t value)
++{
++    if (!value)
++        return 0;
++    boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
++    uint64_t oldlo, oldhi, oldctl;
++    __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(oldctl));
++    __asm__ volatile("mrs %0, S3_0_C2_C1_0\n\tmrs %1, S3_0_C2_C1_1"
++        : "=r"(oldlo), "=r"(oldhi));
++    __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1"
++        :: "r"(task->ravyn_user_pauth_keys[0]),
++           "r"(task->ravyn_user_pauth_keys[1]) : "memory");
++    uint64_t control = oldctl | (1ULL << 31);
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(control) : "memory");
++    __asm__ volatile(".arch_extension pauth\n\tautiza %0" : "+r"(value));
++    __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1"
++        :: "r"(oldlo), "r"(oldhi) : "memory");
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(oldctl) : "memory");
++    ml_set_interrupts_enabled(interrupts);
++    return value;
++}
++
+ void
+ ravyn_user_pauth_exec(task_t task)
+ {
+--- /mnt/build/ravynOS/arm64/build/source-before/status-before-function-auth.c	2026-10-29 06:24:33.543875411 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/status.c	2026-10-29 06:24:33.543973260 -0500
+@@ -496,6 +496,17 @@
+ 	user_addr_t *fptrs,
+ 	uint32_t count)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    extern boolean_t ravyn_arm64e_reference_enabled(void);
++    extern uint64_t ravyn_auth_user_function_ptr(task_t, uint64_t);
++    if (ravyn_arm64e_reference_enabled() && thread_is_64bit_addr(thread)) {
++        while (count--) {
++            *fptrs = ravyn_auth_user_function_ptr(thread->task, *fptrs);
++            fptrs++;
++        }
++        return KERN_SUCCESS;
++    }
++#endif
+ #if __has_feature(ptrauth_calls)
+ 	if (current_thread()->machine.disable_user_jop || !thread_is_64bit_addr(current_thread())) {
+ 		assert(thread->machine.disable_user_jop || !thread_is_64bit_addr(thread));

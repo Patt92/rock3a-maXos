@@ -1,0 +1,12 @@
+[Unit]
+Description=ROCK 3A local NVMe boot recorder
+After=local-fs.target systemd-udevd.service
+Before=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/r3-record
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

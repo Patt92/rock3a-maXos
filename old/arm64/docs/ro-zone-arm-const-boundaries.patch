@@ -1,0 +1,37 @@
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -3297,7 +3297,12 @@
+ 
+ 
+ /* Read-only zone compatibility for Monterey's Sandbox. */
+-extern vm_offset_t vm_kernel_stext, vm_kernel_etext, sconst, econst;
++extern vm_offset_t vm_kernel_stext, vm_kernel_etext;
++#if defined(__arm64__)
++#include <libkern/kernel_mach_header.h>
++#else
++extern vm_offset_t sconst, econst;
++#endif
+ 
+ static boolean_t
+ ravyn_ro_lock_acquire(boolean_t nowait)
+@@ -3337,8 +3342,18 @@
+ {
+ 	vm_offset_t end;
+ 	if (__builtin_add_overflow(address,size,&end)) return FALSE;
+-	return (address>=vm_kernel_stext && end<=vm_kernel_etext) ||
+-	       (address>=sconst && end<=econst);
++	if (address>=vm_kernel_stext && end<=vm_kernel_etext) return TRUE;
++#if defined(__arm64__)
++	unsigned long const_size = 0;
++	vm_offset_t const_start = (vm_offset_t)getsegdatafromheader(
++	    &_mh_execute_header, "__DATA_CONST", &const_size);
++	vm_offset_t const_end;
++	if (!const_start || __builtin_add_overflow(const_start, const_size, &const_end))
++		return FALSE;
++	return address>=const_start && end<=const_end;
++#else
++	return address>=sconst && end<=econst;
++#endif
+ }
+ 
+ static boolean_t

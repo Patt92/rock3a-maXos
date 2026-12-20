@@ -1,0 +1,14 @@
+diff --git a/Kernel/xnu/osfmk/x86_64/start.s b/Kernel/xnu/osfmk/x86_64/start.s
+index b64112e06..35c45ebc6 100644
+--- a/Kernel/xnu/osfmk/x86_64/start.s
++++ b/Kernel/xnu/osfmk/x86_64/start.s
+@@ -286,6 +286,9 @@ LEXT(slave_pstart)
+ 
+ 	xor 	%edi, %edi		/* AP, no "kernbootstruct" */
+ 
++	/* EFI enters the BSP in long mode, but INIT/SIPI enters APs through
++	 * the 32-bit trampoline. Transition before the common 64-bit path. */
++	SWITCH_TO_64BIT_MODE
+ 	jmp	L_pstart_common		/* hop a ride to vstart() */
+ 
+ 

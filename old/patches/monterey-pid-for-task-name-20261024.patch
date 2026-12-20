@@ -1,0 +1,116 @@
+--- a/Kernel/xnu/bsd/vm/vm_unix.c
++++ b/Kernel/xnu/bsd/vm/vm_unix.c
+@@ -683,7 +683,8 @@
+ 	AUDIT_MACH_SYSCALL_ENTER(AUE_PIDFORTASK);
+ 	AUDIT_ARG(mach_port1, t);
+ 
+-	t1 = port_name_to_task_inspect(t);
++	/* PID identity requires NAME capability, not INSPECT. */
++	t1 = port_name_to_task_name(t);
+ 
+ 	if (t1 == TASK_NULL) {
+ 		err = KERN_FAILURE;
+--- a/Kernel/xnu/osfmk/kern/ipc_tt.c
++++ b/Kernel/xnu/osfmk/kern/ipc_tt.c
+@@ -1692,29 +1692,35 @@
+  *	Conditions:
+  *		Nothing locked.
+  */
+-task_name_t
+-convert_port_to_task_name(
+-	ipc_port_t              port)
++static task_name_t
++convert_port_to_task_name_locked(ipc_port_t port)
+ {
+-	task_name_t             task = TASK_NULL;
+-
+-	if (IP_VALID(port)) {
+-		ip_lock(port);
+-
+-		if (ip_active(port) &&
+-		    (ip_kotype(port) == IKOT_TASK ||
+-		    ip_kotype(port) == IKOT_TASK_NAME ||
+-		    ip_kotype(port) == IKOT_TASK_READ)) {
+-			task = (task_name_t) ip_get_kobject(port);
+-			assert(task != TASK_NAME_NULL);
+-
+-			task_reference_internal(task);
+-		}
+-
+-		ip_unlock(port);
+-	}
++    task_name_t task = TASK_NAME_NULL;
++    ip_lock_held(port);
++    require_ip_active(port);
++
++    if (ip_kotype(port) == IKOT_TASK ||
++        ip_kotype(port) == IKOT_TASK_NAME ||
++        ip_kotype(port) == IKOT_TASK_READ) {
++        task = (task_name_t)ip_get_kobject(port);
++        assert(task != TASK_NAME_NULL);
++        task_reference_internal(task);
++    }
++    return task;
++}
+ 
+-	return task;
++task_name_t
++convert_port_to_task_name(ipc_port_t port)
++{
++    task_name_t task = TASK_NAME_NULL;
++    if (IP_VALID(port)) {
++        ip_lock(port);
++        if (ip_active(port)) {
++            task = convert_port_to_task_name_locked(port);
++        }
++        ip_unlock(port);
++    }
++    return task;
+ }
+ 
+ /* Genuine READ input conversion. The port lock pins the kobject until referenced.
+@@ -2131,6 +2137,22 @@
+ 	return task;
+ }
+ 
++/* Return only an internal NAME-capability reference for PID identity.
++ * Translation pins the active kobject until a task reference is acquired.
++ * Keep CONTROL/READ/INSPECT conversion rules and exported rights unchanged. */
++task_name_t
++port_name_to_task_name(mach_port_name_t name)
++{
++    ipc_port_t port;
++    task_name_t task = TASK_NAME_NULL;
++    if (MACH_PORT_VALID(name) &&
++        ipc_port_translate_send(current_space(), name, &port) == KERN_SUCCESS) {
++        task = convert_port_to_task_name_locked(port);
++        ip_unlock(port);
++    }
++    return task;
++}
++
+ task_inspect_t
+ port_name_to_task_inspect(
+ 	mach_port_name_t name)
+--- a/Kernel/xnu/osfmk/kern/ipc_tt.h
++++ b/Kernel/xnu/osfmk/kern/ipc_tt.h
+@@ -147,6 +147,8 @@
+ extern task_t port_name_to_task(
+ 	mach_port_name_t name);
+ 
++extern task_name_t port_name_to_task_name(mach_port_name_t name);
++
+ extern task_t port_name_to_task_inspect(
+ 	mach_port_name_t name);
+ 
+--- a/Kernel/xnu/osfmk/vm/vm_protos.h
++++ b/Kernel/xnu/osfmk/vm/vm_protos.h
+@@ -73,6 +73,8 @@
+ 	ipc_space_t     space);
+ extern task_t port_name_to_task(
+ 	mach_port_name_t name);
++extern task_name_t port_name_to_task_name(mach_port_name_t name);
++
+ extern task_t port_name_to_task_inspect(
+ 	mach_port_name_t name);
+ extern void ipc_port_release_send(

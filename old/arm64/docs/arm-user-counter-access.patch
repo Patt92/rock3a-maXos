@@ -1,0 +1,41 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-init-before-user-counter.c	2026-10-28 15:56:32.573327487 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm/arm_init.c	2026-10-28 21:37:10.714369216 -0500
+@@ -459,6 +459,12 @@
+ 	__builtin_arm_wsr("pan", 1);
+ #elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* One image supports A53 without PAN and A76 with architectural PAN. */
++    /* The loader sets CNTVOFF=0 and the platform publishes CNTFRQ. Permit
++     * EL0 reads of the counters, while keeping timer programming privileged. */
++    uint64_t ravyn_cntkctl;
++    __asm__ volatile("mrs %0, CNTKCTL_EL1" : "=r"(ravyn_cntkctl));
++    ravyn_cntkctl |= 3;
++    __asm__ volatile("msr CNTKCTL_EL1, %0\n\tisb" :: "r"(ravyn_cntkctl) : "memory");
+     uint64_t ravyn_mmfr1;
+     __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
+     if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
+@@ -586,6 +592,12 @@
+ 	__builtin_arm_wsr("pan", 1);
+ #elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* One image supports A53 without PAN and A76 with architectural PAN. */
++    /* The loader sets CNTVOFF=0 and the platform publishes CNTFRQ. Permit
++     * EL0 reads of the counters, while keeping timer programming privileged. */
++    uint64_t ravyn_cntkctl;
++    __asm__ volatile("mrs %0, CNTKCTL_EL1" : "=r"(ravyn_cntkctl));
++    ravyn_cntkctl |= 3;
++    __asm__ volatile("msr CNTKCTL_EL1, %0\n\tisb" :: "r"(ravyn_cntkctl) : "memory");
+     uint64_t ravyn_mmfr1;
+     __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
+     if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
+@@ -683,6 +695,12 @@
+ 	__builtin_arm_wsr("pan", 1);
+ #elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* One image supports A53 without PAN and A76 with architectural PAN. */
++    /* The loader sets CNTVOFF=0 and the platform publishes CNTFRQ. Permit
++     * EL0 reads of the counters, while keeping timer programming privileged. */
++    uint64_t ravyn_cntkctl;
++    __asm__ volatile("mrs %0, CNTKCTL_EL1" : "=r"(ravyn_cntkctl));
++    ravyn_cntkctl |= 3;
++    __asm__ volatile("msr CNTKCTL_EL1, %0\n\tisb" :: "r"(ravyn_cntkctl) : "memory");
+     uint64_t ravyn_mmfr1;
+     __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
+     if (((ravyn_mmfr1 >> 20) & 0xf) != 0)

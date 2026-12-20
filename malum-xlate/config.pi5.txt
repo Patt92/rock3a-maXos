@@ -1,0 +1,40 @@
+os_check=0
+arm_64bit=1
+enable_rp1_uart=1
+pciex4_reset=0
+enable_uart=1
+uart_2ndstage=1
+hdmi_force_hotplug=1
+framebuffer_width=1024
+framebuffer_height=768
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+usb_max_current_enable=1
+
+# PCIe Gen 3 (ready for 512 GB NVMe HAT)
+dtparam=pciex1
+dtparam=pciex1_gen=3
+
+# Active Cooler fan curve: smooth ramp starting at 30C (quiet, never screams at idle)
+dtparam=fan_temp0=30000
+dtparam=fan_temp0_hyst=3000
+dtparam=fan_temp0_speed=55
+dtparam=fan_temp1=36000
+dtparam=fan_temp1_hyst=3000
+dtparam=fan_temp1_speed=105
+dtparam=fan_temp2=42000
+dtparam=fan_temp2_hyst=3000
+dtparam=fan_temp2_speed=175
+dtparam=fan_temp3=48000
+dtparam=fan_temp3_hyst=3000
+dtparam=fan_temp3_speed=255
+
+# Performance clocks (BCM2712 ARM 2.7 GHz + V3D 1.0 GHz; thermal-guarded by pi5_kext @ 82C/72C)
+arm_freq=2700
+v3d_freq=1000
+over_voltage_delta=15000
+force_turbo=1
+
+armstub=malum-24mhz.bin
+kernel=kernel_2712.img
+kernel_address=0x80000

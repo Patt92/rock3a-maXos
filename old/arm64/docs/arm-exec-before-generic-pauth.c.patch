@@ -1,0 +1,14 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-exec-before-generic-pauth.c	2026-10-25 02:11:03.765930068 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/bsd/kern/kern_exec.c	2026-10-28 16:54:01.671110343 -0500
+@@ -777,6 +777,11 @@
+ 		OSBitAndAtomic(~((uint32_t)P_LP64), &p->p_flag);
+ 	}
+ 	task_set_mach_header_address(task, result->mach_header);
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    extern void ravyn_user_pauth_exec(task_t);
++    ravyn_user_pauth_exec(task);
++#endif
++
+ 
+ 	ret = thread_state_initialize(thread);
+ 	if (ret != KERN_SUCCESS) {

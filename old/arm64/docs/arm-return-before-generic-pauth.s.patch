@@ -1,0 +1,17 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-return-before-generic-pauth.s	2026-10-18 04:03:40.900175065 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/locore.s	2026-10-28 16:54:01.672664444 -0500
+@@ -1116,6 +1116,14 @@
+ exception_return_unint:
+ 	mrs		x3, TPIDR_EL1					// Load thread pointer
+ exception_return_unint_tpidr_x3:
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    ldr w0, [x21, SS64_CPSR]
++    tbnz w0, PSR64_MODE_EL_SHIFT, Lravyn_pauth_skip_el1
++    mov x0, x3
++    bl EXT(ravyn_user_pauth_restore)
++    mrs x3, TPIDR_EL1
++Lravyn_pauth_skip_el1:
++#endif
+ 	mov		sp, x21						// Reload the pcb pointer
+ 
+ 	/* ARM64_TODO Reserve x18 until we decide what to do with it */

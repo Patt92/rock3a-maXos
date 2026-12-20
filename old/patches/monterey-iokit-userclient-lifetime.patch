@@ -1,0 +1,188 @@
+--- a/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
+@@ -1797,44 +1797,105 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++struct IOUCFilterTaskIdentity {
++	uintptr_t taskAddress;
++	uint64_t processUniqueID;
++	int processIDVersion;
++};
++
+ struct IOUCFilterPolicy {
+-	task_t task;
++	IOUCFilterTaskIdentity identity;
+ 	io_filter_policy_t filterPolicy;
+ 	IOUCFilterPolicy *next;
+ };
+ 
++static bool
++iouc_filter_task_identity(task_t task, IOUCFilterTaskIdentity *identity)
++{
++	proc_t proc;
++
++	/*
++	 * All filter entry points use the live calling task.  Sample its BSD
++	 * identity once; never retain or dereference a cached task/proc pointer.
++	 * The version distinguishes execs even when an address is reused.
++	 */
++	if (!task || task != current_task()) {
++		return false;
++	}
++	proc = (proc_t)get_bsdtask_info(task);
++	if (!proc) {
++		return false;
++	}
++	identity->taskAddress = (uintptr_t)task;
++	identity->processUniqueID = proc_uniqueid(proc);
++	identity->processIDVersion = proc_pidversion(proc);
++	return true;
++}
++
++static bool
++iouc_filter_identity_equal(const IOUCFilterTaskIdentity *a,
++    const IOUCFilterTaskIdentity *b)
++{
++	return a->taskAddress == b->taskAddress &&
++	       a->processUniqueID == b->processUniqueID &&
++	       a->processIDVersion == b->processIDVersion;
++}
++
++static io_filter_policy_t
++iouc_filter_for_identity(IOLock *lock, IOUCFilterPolicy **policies,
++    const IOUCFilterTaskIdentity *identity)
++{
++	io_filter_policy_t policy = 0;
++
++	IOLockLock(lock);
++	for (IOUCFilterPolicy *elem = *policies; elem; elem = elem->next) {
++		if (iouc_filter_identity_equal(&elem->identity, identity)) {
++			policy = elem->filterPolicy;
++			break;
++		}
++	}
++	IOLockUnlock(lock);
++	return policy;
++}
++
+ io_filter_policy_t
+ IOUserClient::filterForTask(task_t task)
+ {
+-	IOUCFilterPolicy *elem;
+-	io_filter_policy_t policy = 0;
+-	if (!task || !reserved || !reserved->filterLock) {
++	IOUCFilterTaskIdentity identity;
++
++	if (!reserved || !reserved->filterLock ||
++	    !iouc_filter_task_identity(task, &identity)) {
+ 		return 0;
+ 	}
+-
+-	IOLockLock(reserved->filterLock);
+-	for (elem = reserved->filterPolicies; elem; elem = elem->next) {
+-		if (elem->task == task) {
+-			policy = elem->filterPolicy;
+-			break;
+-		}
+-	}
+-	IOLockUnlock(reserved->filterLock);
+-	return policy;
++	return iouc_filter_for_identity(reserved->filterLock,
++	           &reserved->filterPolicies, &identity);
+ }
+ 
+ IOReturn
+ IOUserClient::resolveFilterForTask(task_t task, uint32_t type)
+ {
+ 	const struct io_filter_callbacks *callbacks = gIOUCFilterCallbacks;
++	IOUCFilterTaskIdentity identity, currentIdentity;
+ 	IOUCFilterPolicy *elem;
+ 	io_filter_policy_t policy = 0;
+ 	IOReturn ret;
+ 
+-	if (!task || !reserved || !reserved->filterLock) {
++	/*
++	 * Some legacy clients do not call our initWithTask.  Initialize their
++	 * expansion storage even when no filter is registered, as at open in
++	 * the Monterey reference.  The existing open failure path unwinds it.
++	 */
++	if (!reserved && !reserve()) {
++		return kIOReturnNoMemory;
++	}
++	if (!callbacks || !callbacks->io_filter_resolver) {
++		return kIOReturnSuccess;
++	}
++	if (!reserved->filterLock || !iouc_filter_task_identity(task, &identity)) {
+ 		return kIOReturnNotReady;
+ 	}
+-	if (!callbacks || !callbacks->io_filter_resolver || filterForTask(task)) {
++	if (iouc_filter_for_identity(reserved->filterLock,
++	    &reserved->filterPolicies, &identity)) {
+ 		return kIOReturnSuccess;
+ 	}
+ 
+@@ -1846,6 +1907,14 @@
+ 		return ret;
+ 	}
+ 
++	/* Do not publish a result if the live identity changed during resolution. */
++	if (!iouc_filter_task_identity(task, &currentIdentity) ||
++	    !iouc_filter_identity_equal(&identity, &currentIdentity)) {
++		if (callbacks->io_filter_release) {
++			callbacks->io_filter_release(policy);
++		}
++		return kIOReturnNotReady;
++	}
+ 	elem = (IOUCFilterPolicy *)IOMalloc(sizeof(*elem));
+ 	if (!elem) {
+ 		if (callbacks->io_filter_release) {
+@@ -1853,16 +1922,14 @@
+ 		}
+ 		return kIOReturnNoMemory;
+ 	}
+-	elem->task = task;
++	elem->identity = identity;
+ 	elem->filterPolicy = policy;
+-	task_reference(task);
+ 
+ 	IOLockLock(reserved->filterLock);
+ 	for (IOUCFilterPolicy *existing = reserved->filterPolicies; existing;
+ 	    existing = existing->next) {
+-		if (existing->task == task) {
++		if (iouc_filter_identity_equal(&existing->identity, &identity)) {
+ 			IOLockUnlock(reserved->filterLock);
+-			task_deallocate(task);
+ 			IOFree(elem, sizeof(*elem));
+ 			if (callbacks->io_filter_release) {
+ 				callbacks->io_filter_release(policy);
+@@ -1881,8 +1948,19 @@
+     uint32_t selector)
+ {
+ 	const struct io_filter_callbacks *callbacks = gIOUCFilterCallbacks;
+-	io_filter_policy_t policy = filterForTask(task);
+-	if (policy && callbacks && callbacks->io_filter_applier) {
++	IOUCFilterTaskIdentity identity;
++	io_filter_policy_t policy;
++
++	if (!callbacks || !callbacks->io_filter_applier) {
++		return kIOReturnSuccess;
++	}
++	if (!reserved || !reserved->filterLock ||
++	    !iouc_filter_task_identity(task, &identity)) {
++		return kIOReturnNotReady;
++	}
++	policy = iouc_filter_for_identity(reserved->filterLock,
++	    &reserved->filterPolicies, &identity);
++	if (policy) {
+ 		return callbacks->io_filter_applier(this, policy, type, selector);
+ 	}
+ 	return kIOReturnSuccess;
+@@ -1910,7 +1988,6 @@
+ 			if (callbacks && callbacks->io_filter_release) {
+ 				callbacks->io_filter_release(elem->filterPolicy);
+ 			}
+-			task_deallocate(elem->task);
+ 			IOFree(elem, sizeof(*elem));
+ 			elem = next;
+ 		}

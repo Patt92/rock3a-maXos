@@ -1,0 +1,2 @@
+from pathlib import Path
+p=Path('/mnt/build/ravynOS/arm64/tools/prepare-pi3-kernel.py');s=p.read_text();needle="p.add_argument('--arm64e-reference',action='store_true');";assert needle in s;s=s.replace(needle,needle+"p.add_argument('--extra-boot-args',default='');");needle="cl=b'-v debug=0x14e serial=3 kprintf=1 cpus=1 keepsyms=1'";assert needle in s;s=s.replace(needle,needle+";cl+=b' '+a.extra_boot_args.encode('ascii') if a.extra_boot_args else b''");p.write_text(s)

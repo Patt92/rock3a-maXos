@@ -1,0 +1,16 @@
+--- a/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
++++ b/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
+@@ -61,7 +61,13 @@
+         DEBUG("no framebuffer base address\n");
+         return false;
+     }
++    // PE console addresses carry low-bit mapping flags, not pixel offsets.
++    // initialize_screen() strips these same two bits before physical mapping.
++    const unsigned long rawConsoleBase = bootDisplay.v_baseAddr;
++    bootDisplay.v_baseAddr &= ~3UL;
+     fbBase = (void *)bootDisplay.v_baseAddr;
++    kprintf("RAVYN-GOP-BASE raw=0x%lx physical=0x%lx flags=%lu\n",
++            rawConsoleBase, bootDisplay.v_baseAddr, rawConsoleBase & 3UL);
+     width  = bootDisplay.v_width;
+     height = bootDisplay.v_height;
+     pitch  = bootDisplay.v_rowBytes;

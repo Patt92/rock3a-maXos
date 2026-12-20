@@ -1,0 +1,63 @@
+--- a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
++++ b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
+@@ -63,6 +63,11 @@
+ 
+ static IOLock *ResourceLock;
+ 
++// Published before a device is allowed to enable its MSI vector. The PCI
++// controller is retained by the platform and lives for the boot lifetime.
++static IOInterruptController *gRavynMsiController;
++
++
+ static RavynACPIPlatformGlobals gRavynACPIPlatformGlobals;
+ 
+ RavynACPIPlatformGlobals::RavynACPIPlatformGlobals()
+@@ -613,6 +618,34 @@
+ IOReturn ACPIPlatformExpert::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3, void *param4) {
+     bool ok;
+ 
++    if (functionName->isEqualTo("GetMessagedInterruptAddress")) {
++        int enabled = 0;
++        PE_parse_boot_argn("ravyn_pci_msi", &enabled, sizeof(enabled));
++        if (!enabled) return kIOReturnUnsupported;
++        uintptr_t vector = (uintptr_t)param3;
++        if (!param1 || param2 || !param4 || vector < 0x70 || vector >= 0xff
++            || (vector >= 0x7f && vector < 0x83)
++            || (vector >= 0xd0 && vector < 0xe0)) return kIOReturnBadArgument;
++        uint32_t apicID = ml_get_apicid(0);
++        uint32_t lo, hi;
++        __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1b));
++        if (!(lo & 0x800) || hi || (lo & 0xfffff000U) != 0xfee00000U
++            || apicID > 255) return kIOReturnUnsupported;
++        const OSSymbol *name = OSSymbol::withCString("IOPCIMessagedInterruptController");
++        if (!name) return kIOReturnNoMemory;
++        IOInterruptController *controller = lookUpInterruptController((OSSymbol *)name);
++        name->release();
++        if (!controller) return kIOReturnNotReady;
++        uint32_t *message = (uint32_t *)param4;
++        message[0] = 0xfee00000U | (apicID << 12);
++        message[1] = 0;
++        message[2] = (uint32_t)vector; // physical destination, fixed, edge-triggered
++        __atomic_store_n(&gRavynMsiController, controller, __ATOMIC_RELEASE);
++        kprintf("RAVYN-MSI-MESSAGE vector=0x%lx apic=%u address=0x%x data=0x%x\n",
++                (unsigned long)vector, apicID, message[0], message[2]);
++        return kIOReturnSuccess;
++    }
++
+     if (functionName->isEqualTo("SetDeviceInterrupts")) {
+         IOService *nub = (IOService *)param1;
+         UInt32 *vectors = (UInt32 *)param2;
+@@ -834,6 +867,13 @@
+ }
+ 
+ IOReturn ACPIPlatformExpert::handleInterrupt(void *refCon, IOService *nub, int source) {
++    IOInterruptController *msiController =
++        __atomic_load_n(&gRavynMsiController, __ATOMIC_ACQUIRE);
++    if (msiController && source >= 0x70 && source < 0xff) {
++        IOReturn ret = msiController->handleInterrupt(refCon, nub, source);
++        lapic_end_of_interrupt();
++        return ret;
++    }
+     if (!_apic) {
+         //PE_Log("No interrupt controller registered! (%p %d)", nub, source);
+         OSIterator *iter = getChildIterator(gIOServicePlane);

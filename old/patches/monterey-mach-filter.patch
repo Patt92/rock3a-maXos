@@ -1,0 +1,483 @@
+--- a/bsd/sys/proc.h
++++ b/bsd/sys/proc.h
+@@ -438,6 +438,22 @@
+ extern int networking_memstatus_callout(proc_t p, uint32_t);
+ 
+ #define SYSCALL_MASK_UNIX 0
++#define SYSCALL_MASK_MACH 1
++#define SYSCALL_MASK_KOBJ 2
++
++#define SYSCALL_FILTER_CALLBACK_VERSION 1
++typedef int (*syscall_filter_cbfunc_t)(proc_t p, int num);
++typedef int (*kobject_filter_cbfunc_t)(proc_t p, int msgid, int idx);
++struct syscall_filter_callbacks {
++	int version;
++	const syscall_filter_cbfunc_t unix_filter_cbfunc;
++	const syscall_filter_cbfunc_t mach_filter_cbfunc;
++	const kobject_filter_cbfunc_t kobj_filter_cbfunc;
++};
++typedef struct syscall_filter_callbacks * syscall_filter_cbs_t;
++
++extern int proc_set_syscall_filter_callbacks(syscall_filter_cbs_t callback);
++extern int proc_set_syscall_filter_index(int which, int num, int index);
+ extern size_t proc_get_syscall_filter_mask_size(int which);
+ extern int proc_set_syscall_filter_mask(proc_t p, int which, unsigned char *maskptr, size_t masklen);
+ #endif /* KERNEL_PRIVATE */
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -80,6 +80,7 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
++#include <security/mac_mach_internal.h>
+ #include <sys/acct.h>
+ #include <sys/wait.h>
+ #include <sys/file_internal.h>
+@@ -3889,31 +3890,69 @@
+ size_t
+ proc_get_syscall_filter_mask_size(int which)
+ {
+-	if (which == SYSCALL_MASK_UNIX) {
+-		return nsysent;
+-	}
+-
+-	return 0;
++    switch (which) {
++    case SYSCALL_MASK_UNIX: return nsysent;
++#if CONFIG_MACF
++    case SYSCALL_MASK_MACH: return mach_trap_count;
++    case SYSCALL_MASK_KOBJ: return mach_kobj_count;
++#endif
++    default: return 0;
++    }
+ }
+ 
+ int
+ proc_set_syscall_filter_mask(proc_t p, int which, unsigned char *maskptr, size_t masklen)
+ {
++    if (p == PROC_NULL) return EINVAL;
+ #if DEVELOPMENT || DEBUG
+-	if (syscallfilter_disable) {
+-		printf("proc_set_syscall_filter_mask: attempt to set policy for pid %d, but disabled by boot-arg\n", proc_pid(p));
+-		return KERN_SUCCESS;
+-	}
+-#endif // DEVELOPMENT || DEBUG
+-
+-	if (which != SYSCALL_MASK_UNIX ||
+-	    (maskptr != NULL && masklen != nsysent)) {
+-		return EINVAL;
+-	}
+-
+-	p->syscall_filter_mask = maskptr;
+-
+-	return KERN_SUCCESS;
++    if (syscallfilter_disable) return KERN_SUCCESS;
++#endif
++    size_t entries = proc_get_syscall_filter_mask_size(which);
++    if (entries == 0 || (maskptr != NULL && masklen != entries)) return EINVAL;
++    switch (which) {
++    case SYSCALL_MASK_UNIX:
++        p->syscall_filter_mask = maskptr;
++        return KERN_SUCCESS;
++#if CONFIG_MACF
++    case SYSCALL_MASK_MACH:
++        if (p->task == TASK_NULL) return EINVAL;
++        mac_task_set_mach_filter_mask(p->task, maskptr);
++        return KERN_SUCCESS;
++    case SYSCALL_MASK_KOBJ:
++        if (p->task == TASK_NULL) return EINVAL;
++        mac_task_set_kobj_filter_mask(p->task, maskptr);
++        return KERN_SUCCESS;
++#endif
++    default: return EINVAL;
++    }
++}
++
++int
++proc_set_syscall_filter_callbacks(syscall_filter_cbs_t cbs)
++{
++    if (cbs == NULL || cbs->version != SYSCALL_FILTER_CALLBACK_VERSION) return EINVAL;
++    /* The pinned donor has NULL here. A new UNIX callback needs its own path;
++     * legacy UNIX MAC enforcement continues through its existing hook. */
++    if (cbs->unix_filter_cbfunc != NULL) return ENOTSUP;
++#if CONFIG_MACF
++    if (mac_task_register_filter_callbacks(cbs->mach_filter_cbfunc,
++        cbs->kobj_filter_cbfunc) != KERN_SUCCESS) return EPERM;
++    return 0;
++#else
++    return ENOTSUP;
++#endif
++}
++
++int
++proc_set_syscall_filter_index(int which, int number, int index)
++{
++#if CONFIG_MACF
++    if (which != SYSCALL_MASK_KOBJ || index < 0 || index >= mach_kobj_count) return EINVAL;
++    return ipc_kobject_set_kobjidx(number, index) == KERN_SUCCESS ? 0 : ENOENT;
++#else
++    (void)which; (void)number; (void)index;
++    return ENOTSUP;
++#endif
+ }
+ 
+ bool
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -470,6 +470,10 @@
+ 
+ 	/* Append compatibility state: preserve every established task field offset. */
+ 	struct ipc_port *itk_read;      /* task-owned READ receive right; no task ref */
++#if CONFIG_MACF
++	uint8_t *ravyn_mach_trap_filter_mask;
++	uint8_t *ravyn_mach_kobj_filter_mask;
++#endif
+ };
+ 
+ /*
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -175,6 +175,10 @@
+ 
+ #if CONFIG_MACF
+ #include <security/mac_mach_internal.h>
++#if CONFIG_MACF
++static lck_mtx_t mac_filter_registration_lock;
++#endif
++#include <kern/syscall_sw.h>
+ #endif
+ 
+ #include <IOKit/IOBSD.h>
+@@ -783,6 +787,9 @@
+ 	lck_grp_init(&task_lck_grp, "task", &task_lck_grp_attr);
+ 	lck_attr_setdefault(&task_lck_attr);
+ 	lck_mtx_init(&tasks_threads_lock, &task_lck_grp, &task_lck_attr);
++#if CONFIG_MACF
++	lck_mtx_init(&mac_filter_registration_lock, &task_lck_grp, &task_lck_attr);
++#endif
+ 	lck_mtx_init(&tasks_corpse_lock, &task_lck_grp, &task_lck_attr);
+ 
+ 	task_zone = zinit(
+@@ -1401,6 +1408,11 @@
+ 
+ #if CONFIG_MACF
+ 	new_task->crash_label = NULL;
++	new_task->ravyn_mach_trap_filter_mask = NULL;
++	new_task->ravyn_mach_kobj_filter_mask = NULL;
++	if (parent_task != TASK_NULL) {
++		task_copy_filter_masks(new_task, parent_task);
++	}
+ #endif
+ 
+ #if CONFIG_MEMORYSTATUS
+@@ -7286,6 +7298,9 @@
+ task_copy_fields_for_exec(task_t dst_task, task_t src_task)
+ {
+ 	dst_task->vtimers = src_task->vtimers;
++#if CONFIG_MACF
++	task_copy_filter_masks(dst_task, src_task);
++#endif
+ }
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -7562,3 +7577,91 @@
+ 	return (bool)(flags & TF_PAC_EXC_FATAL);
+ }
+ #endif /* __has_feature(ptrauth_calls) */
++
++#if CONFIG_MACF
++struct ravyn_filter_callbacks {
++    mac_task_mach_filter_cbfunc_t mach;
++    mac_task_kobj_filter_cbfunc_t kobj;
++};
++/* At most two publications: one callback then the other, or both at once.
++ * Published slots are immutable, so lock-free readers cannot see a torn pair. */
++static struct ravyn_filter_callbacks mac_filter_configs[3];
++static const struct ravyn_filter_callbacks *mac_filter_active;
++static unsigned int mac_filter_generation;
++
++uint8_t *
++task_get_mach_trap_filter_mask(task_t task)
++{
++    return os_atomic_load(&task->ravyn_mach_trap_filter_mask, acquire);
++}
++
++uint8_t *
++task_get_mach_kobj_filter_mask(task_t task)
++{
++    return os_atomic_load(&task->ravyn_mach_kobj_filter_mask, acquire);
++}
++
++void
++mac_task_set_mach_filter_mask(task_t task, uint8_t *mask)
++{
++    os_atomic_store(&task->ravyn_mach_trap_filter_mask, mask, release);
++}
++
++void
++mac_task_set_kobj_filter_mask(task_t task, uint8_t *mask)
++{
++    os_atomic_store(&task->ravyn_mach_kobj_filter_mask, mask, release);
++}
++
++void
++task_copy_filter_masks(task_t new_task, task_t old_task)
++{
++    mac_task_set_mach_filter_mask(new_task, task_get_mach_trap_filter_mask(old_task));
++    mac_task_set_kobj_filter_mask(new_task, task_get_mach_kobj_filter_mask(old_task));
++}
++
++int
++mac_task_register_filter_callbacks(mac_task_mach_filter_cbfunc_t mach,
++    mac_task_kobj_filter_cbfunc_t kobj)
++{
++    int error = KERN_SUCCESS;
++    if (mach == NULL && kobj == NULL) return KERN_SUCCESS;
++    lck_mtx_lock(&mac_filter_registration_lock);
++    const struct ravyn_filter_callbacks *old = mac_filter_active;
++    if ((mach && old && old->mach) || (kobj && old && old->kobj)) {
++        error = KERN_FAILURE;
++        goto out;
++    }
++    assert(mac_filter_generation < 2);
++    struct ravyn_filter_callbacks *next = &mac_filter_configs[++mac_filter_generation];
++    next->mach = mach ? mach : old ? old->mach : NULL;
++    next->kobj = kobj ? kobj : old ? old->kobj : NULL;
++    os_atomic_store(&mac_filter_active, next, release);
++out:
++    lck_mtx_unlock(&mac_filter_registration_lock);
++    return error;
++}
++
++int
++mac_task_check_mach_filter(task_t task, struct proc *p, int number)
++{
++    if (number < 0 || number >= mach_trap_count) return KERN_INVALID_ARGUMENT;
++    uint8_t *mask = task_get_mach_trap_filter_mask(task);
++    if (mask == NULL || (mask[number >> 3] & (1U << (number & 7)))) return KERN_SUCCESS;
++    const struct ravyn_filter_callbacks *cbs = os_atomic_load(&mac_filter_active, acquire);
++    /* A configured evaluate bit must never become a bypass before registration. */
++    return cbs && cbs->mach ? cbs->mach(p, number) : KERN_NO_ACCESS;
++}
++
++int
++mac_task_check_kobj_filter(task_t task, struct proc *p, int message_id, int index)
++{
++    uint8_t *mask = task_get_mach_kobj_filter_mask(task);
++    if (mask == NULL) return KERN_SUCCESS;
++    /* Old native MIG routines absent from donor's mapping remain fail-closed. */
++    if (index < 0 || index >= mach_kobj_count) return KERN_NO_ACCESS;
++    if (mask[index >> 3] & (1U << (index & 7))) return KERN_SUCCESS;
++    const struct ravyn_filter_callbacks *cbs = os_atomic_load(&mac_filter_active, acquire);
++    return cbs && cbs->kobj ? cbs->kobj(p, message_id, index) : KERN_NO_ACCESS;
++}
++#endif /* CONFIG_MACF */
+--- a/security/mac_mach_internal.h
++++ b/security/mac_mach_internal.h
+@@ -71,6 +71,24 @@
+ void mac_thread_telemetry(struct thread *, int, const void *, size_t);
+ 
+ #if CONFIG_MACF
++
++/* Explicit task-filter backend. Masks remain policy-owned borrowed bitstrings,
++ * just as the legacy UNIX mask; owners must keep installed masks alive. */
++typedef int (*mac_task_mach_filter_cbfunc_t)(struct proc *, int);
++typedef int (*mac_task_kobj_filter_cbfunc_t)(struct proc *, int, int);
++extern int mach_kobj_count;
++extern int mach_trap_count;
++int ipc_kobject_set_kobjidx(int, int);
++void mac_task_set_mach_filter_mask(struct task *, uint8_t *);
++void mac_task_set_kobj_filter_mask(struct task *, uint8_t *);
++uint8_t *task_get_mach_trap_filter_mask(struct task *);
++uint8_t *task_get_mach_kobj_filter_mask(struct task *);
++void task_copy_filter_masks(struct task *, struct task *);
++int mac_task_register_filter_callbacks(mac_task_mach_filter_cbfunc_t,
++    mac_task_kobj_filter_cbfunc_t);
++int mac_task_check_mach_filter(struct task *, struct proc *, int);
++int mac_task_check_kobj_filter(struct task *, struct proc *, int, int);
++
+ void mac_policy_init(void);
+ void mac_policy_initmach(void);
+ 
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -167,6 +167,7 @@
+ 	mach_msg_id_t num;
+ 	mig_routine_t routine;
+ 	int size;
++	int kobjidx;
+ #if     MACH_COUNTERS
+ 	mach_counter_t callcount;
+ #endif
+@@ -181,6 +182,7 @@
+ 
+ static mig_hash_t mig_buckets[MAX_MIG_ENTRIES];
+ static int mig_table_max_displ;
++int mach_kobj_count;
+ static mach_msg_size_t mig_reply_size = sizeof(mig_reply_error_t);
+ 
+ static zone_t ipc_kobject_label_zone;
+@@ -230,6 +232,7 @@
+ 	unsigned int i, n = sizeof(mig_e) / sizeof(const struct mig_subsystem *);
+ 	int howmany;
+ 	mach_msg_id_t j, pos, nentry, range;
++	for (i = 0; i < MAX_MIG_ENTRIES; i++) mig_buckets[i].kobjidx = -1;
+ 
+ 	for (i = 0; i < n; i++) {
+ 		range = mig_e[i]->end - mig_e[i]->start;
+@@ -253,6 +256,7 @@
+ 					}
+ 				}
+ 
++				mach_kobj_count++;
+ 				mig_buckets[pos].num = nentry;
+ 				mig_buckets[pos].routine = mig_e[i]->routine[j].stub_routine;
+ 				if (mig_e[i]->routine[j].max_reply_msg) {
+@@ -265,7 +269,8 @@
+ 			}
+ 		}
+ 	}
+-	printf("mig_table_max_displ = %d\n", mig_table_max_displ);
++	mach_kobj_count += 32; /* pinned reference extension reserve */
++	printf("mig_table_max_displ = %d mach_kobj_count = %d\n", mig_table_max_displ, mach_kobj_count);
+ }
+ 
+ /*
+@@ -273,6 +278,22 @@
+  *	Purpose:
+  *		Deliver notifications to kobjects that care about them.
+  */
++
++kern_return_t
++ipc_kobject_set_kobjidx(int message_id, int index)
++{
++    if (index < 0 || index >= mach_kobj_count) return KERN_INVALID_ARGUMENT;
++    unsigned int position = (unsigned int)MIG_HASH(message_id);
++    int remaining = mig_table_max_displ;
++    mig_hash_t *entry;
++    do {
++        entry = &mig_buckets[position++ % MAX_MIG_ENTRIES];
++    } while (message_id != entry->num && entry->num && --remaining);
++    if (!entry->routine || message_id != entry->num) return KERN_INVALID_ARGUMENT;
++    os_atomic_store(&entry->kobjidx, index, release);
++    return KERN_SUCCESS;
++}
++
+ void
+ ipc_kobject_init(void)
+ {
+@@ -405,7 +426,16 @@
+ 				task = convert_port_to_task_with_exec_token(port, &exec_token);
+ 			}
+ 
+-			(*ptr->routine)(request->ikm_header, reply->ikm_header);
++#if CONFIG_MACF
++            int filter_error = mac_task_check_kobj_filter(current_task(),
++                current_proc(), request_msgh_id, os_atomic_load(&ptr->kobjidx, acquire));
++            if (filter_error != KERN_SUCCESS) {
++                ((mig_reply_error_t *)reply->ikm_header)->RetCode = filter_error;
++            } else
++#endif
++            {
++                (*ptr->routine)(request->ikm_header, reply->ikm_header);
++            }
+ 
+ 			/* Check if the exec token changed during the mig routine */
+ 			if (task != TASK_NULL) {
+--- a/osfmk/kern/ipc_kobject.h
++++ b/osfmk/kern/ipc_kobject.h
+@@ -153,6 +153,7 @@
+ 
+ /* initialization of kobject subsystem */
+ extern void ipc_kobject_init(void);
++extern kern_return_t ipc_kobject_set_kobjidx(int, int);
+ 
+ /* Dispatch a kernel server function */
+ extern ipc_kmsg_t ipc_kobject_server(
+--- a/osfmk/kern/syscall_sw.c
++++ b/osfmk/kern/syscall_sw.c
+@@ -382,3 +382,19 @@
+ 	}
+ 	return KERN_INVALID_ARGUMENT;
+ }
++
++/* Exact pinned reference port-return classification; trap table ABI unchanged. */
++int
++mac_mach_trap_returns_port(int number)
++{
++    switch (number) {
++    case 26: /* mach_reply_port */
++    case 27: /* thread_self_trap */
++    case 28: /* task_self_trap */
++    case 29: /* host_self_trap */
++    case 50: /* thread_get_special_reply_port */
++    case 91: /* mk_timer_create_trap */
++        return 1;
++    default: return 0;
++    }
++}
+--- a/osfmk/kern/syscall_sw.h
++++ b/osfmk/kern/syscall_sw.h
+@@ -89,6 +89,7 @@
+ 
+ extern const mach_trap_t	mach_trap_table[];
+ extern int			mach_trap_count;
++extern int mac_mach_trap_returns_port(int);
+ 
+ #if CONFIG_REQUIRES_U32_MUNGING || (__arm__ && (__BIGGEST_ALIGNMENT__ > 4))
+ 
+--- a/osfmk/i386/bsd_i386.c
++++ b/osfmk/i386/bsd_i386.c
+@@ -45,6 +45,7 @@
+ #include <kern/debug.h>
+ #include <kern/spl.h>
+ #include <kern/syscall_sw.h>
++#include <security/mac_mach_internal.h>
+ #include <ipc/ipc_port.h>
+ #include <vm/vm_kern.h>
+ #include <vm/pmap.h>
+@@ -552,7 +553,15 @@
+ 	    MACHDBG_CODE(DBG_MACH_EXCP_SC, (call_number)) | DBG_FUNC_START,
+ 	    args.arg1, args.arg2, args.arg3, args.arg4, 0);
+ 
+-	retval = mach_call(&args);
++#if CONFIG_MACF
++    retval = mac_task_check_mach_filter(current_task(), (struct proc *)get_bsdtask_info(current_task()), call_number);
++    if (retval != KERN_SUCCESS) {
++        if (mac_mach_trap_returns_port(call_number)) retval = MACH_PORT_NULL;
++    } else
++#endif
++    {
++        retval = mach_call(&args);
++    }
+ 
+ 	DEBUG_KPRINT_SYSCALL_MACH("mach_call_munger: retval=0x%x\n", retval);
+ 
+@@ -653,7 +662,15 @@
+ 	mach_kauth_cred_uthread_update();
+ #endif
+ 
+-	regs->rax = (uint64_t)mach_call((void *)&args);
++#if CONFIG_MACF
++    int filter_error = mac_task_check_mach_filter(current_task(), (struct proc *)get_bsdtask_info(current_task()), call_number);
++    if (filter_error != KERN_SUCCESS) {
++        regs->rax = mac_mach_trap_returns_port(call_number) ? MACH_PORT_NULL : filter_error;
++    } else
++#endif
++    {
++        regs->rax = (uint64_t)mach_call((void *)&args);
++    }
+ 
+ 	DEBUG_KPRINT_SYSCALL_MACH( "mach_call_munger64: retval=0x%llx\n", regs->rax);
+ 
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -517,6 +517,8 @@
+ _proc_pidversion
+ _proc_set_responsible_pid
+ _proc_set_syscall_filter_mask
++_proc_set_syscall_filter_callbacks
++_proc_set_syscall_filter_index
+ _proc_selfcsflags
+ _proc_task
+ _proc_uniqueid

@@ -1,0 +1,56 @@
+--- a/Kernel/xnu/osfmk/i386/trap.c
++++ b/Kernel/xnu/osfmk/i386/trap.c
+@@ -93,6 +93,9 @@
+ #include <kern/telemetry.h>
+ #endif
+ #include <sys/kdebug.h>
++/* BSD process helpers, matching the existing osfmk boundary declarations. */
++extern int proc_selfpid(void);
++extern void proc_selfname(char *, int);
+ #include <kperf/kperf.h>
+ #include <prng/random.h>
+ 
+@@ -1129,6 +1132,43 @@
+ 			 * If it does, we're leaking preemption disables somewhere in the kernel.
+ 			 */
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
++		}
++
++		/* Opt-in observation only: preserve the actual failed vm_fault result
++		 * before exception handlers can obscure the first failing boundary. */
++		int ravyn_faulttrace = 0;
++		if (PE_parse_boot_argn("ravyn_faulttrace", &ravyn_faulttrace,
++		    sizeof(ravyn_faulttrace)) && ravyn_faulttrace) {
++			char fault_name[32] = {0};
++			proc_selfname(fault_name, sizeof(fault_name));
++			if (ravyn_faulttrace > 1 || !strcmp(fault_name, "WindowServer")) {
++				printf("RAVYN-USER-FAULT pid=%d name=%s kr=%d addr=0x%llx rip=0x%llx prot=0x%x err=0x%x\n",
++				    proc_selfpid(), fault_name, kret,
++				    (unsigned long long)vaddr, (unsigned long long)rip,
++				    prot, err);
++				if (is_saved_state64(saved_state)) {
++					x86_saved_state64_t *regs = saved_state64(saved_state);
++					uint64_t frame = regs->rbp;
++					printf("RAVYN-USER-FAULT-ARGS pid=%d rdi=0x%llx rsi=0x%llx rbp=0x%llx rsp=0x%llx\n",
++					    proc_selfpid(), regs->rdi, regs->rsi, frame, regs->isf.rsp);
++					for (int index = 0; index < 16; index++) {
++						uint64_t pair[2];
++						if (frame < regs->isf.rsp || frame >= 0x0000800000000000ULL || (frame & 7)) {
++							break;
++						}
++						int error = copyin((user_addr_t)frame, pair, sizeof(pair));
++						if (error) {
++							printf("RAVYN-USER-FAULT-FRAME pid=%d index=%d copy_error=%d\n", proc_selfpid(), index, error);
++							break;
++						}
++						printf("RAVYN-USER-FAULT-FRAME pid=%d index=%d pc=0x%llx\n", proc_selfpid(), index, pair[1]);
++						if (pair[0] <= frame || pair[0] - frame > 0x100000) {
++							break;
++						}
++						frame = pair[0];
++					}
++				}
++			}
+ 		}
+ 
+ 		/* PAL debug hook (empty on x86) */

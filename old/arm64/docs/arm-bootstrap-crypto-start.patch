@@ -1,0 +1,19 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/bootstrap-before-static-crypto.cpp	2026-10-28 15:23:21.463058593 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/libsa/bootstrap.cpp	2026-10-28 15:34:39.446261525 -0500
+@@ -835,6 +835,7 @@
+ 
+ #if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+ extern "C" int ravyn_pthread_component_start(void);
++extern "C" int ravyn_bootstrap_crypto_start(void);
+ #endif
+ 
+ void
+@@ -843,6 +844,8 @@
+ #if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* This board links the actual pthread KEC into the kernel. Register it
+      * at the normal external-component phase, before BSD initialization. */
++    if (ravyn_bootstrap_crypto_start() != 0)
++        panic("Unable to initialize ARM bootstrap crypto provider");
+     if (ravyn_pthread_component_start() != 0)
+         panic("Unable to initialize static ARM pthread component");
+ #endif

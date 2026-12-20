@@ -1,0 +1,10 @@
+#pragma once
+// ROCK 3A CPU build: texture-formatting-unit fields for the unused V3D path (Mesa V3D 7.1 layout).
+#define V3D71_TFU_ICFG_OTYPE_SHIFT 16
+#define V3D71_TFU_ICFG_IFORMAT_SHIFT 23
+#define V3D71_TFU_ICFG_FORMAT_RASTER 0
+#define V3D71_TFU_IOC_FORMAT_SHIFT 12
+#define V3D71_TFU_IOC_FORMAT_UIF_NO_XOR 6
+#define V3D71_TFU_IOC_FORMAT_UIF_XOR 7
+#define V3D71_TFU_IOC_STRIDE_SHIFT 16
+#define V3D71_TFU_IOC_NUMMM_SHIFT 4

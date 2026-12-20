@@ -1,0 +1,343 @@
+diff --git a/Kernel/xnu/bsd/kern/kern_exit.c b/Kernel/xnu/bsd/kern/kern_exit.c
+index 7349f618f..e849600c2 100644
+--- a/Kernel/xnu/bsd/kern/kern_exit.c
++++ b/Kernel/xnu/bsd/kern/kern_exit.c
+@@ -759,6 +759,19 @@ int
+ abort_with_payload(struct proc *cur_proc, struct abort_with_payload_args *args,
+     __unused void *retval)
+ {
++	/* Read the caller's reason while its address space is still current. */
++	char diag_reason[192] = "";
++	size_t diag_copied = 0;
++	int diag_error = 0;
++	if (args->reason_string != USER_ADDR_NULL) {
++		diag_error = copyinstr(args->reason_string, diag_reason,
++		    sizeof(diag_reason), &diag_copied);
++		diag_reason[sizeof(diag_reason) - 1] = '\0';
++	}
++	printf("RAVYN-ABORT pid=%d name=%s namespace=%u code=0x%llx payload_bytes=%u flags=0x%llx reason_error=%d reason=%s\n",
++	    cur_proc->p_pid, cur_proc->p_comm, args->reason_namespace,
++	    (unsigned long long)args->reason_code, args->payload_size,
++	    (unsigned long long)args->reason_flags, diag_error, diag_reason);
+ 	abort_with_payload_internal(cur_proc, args->reason_namespace,
+ 	    args->reason_code, args->payload, args->payload_size,
+ 	    args->reason_string, args->reason_flags, 0);
+diff --git a/Kernel/xnu/osfmk/ipc/ipc_port.c b/Kernel/xnu/osfmk/ipc/ipc_port.c
+index b8cddf28a..76f68846b 100644
+--- a/Kernel/xnu/osfmk/ipc/ipc_port.c
++++ b/Kernel/xnu/osfmk/ipc/ipc_port.c
+@@ -660,6 +660,10 @@ ipc_port_init(
+ 
+ 	port->ip_premsg = IKM_NULL;
+ 	port->ip_context = 0;
++	port->ip_service_port_guard = 0;
++	port->ip_service_port_name = MACH_PORT_NULL;
++	port->ip_service_port = FALSE;
++	port->ip_service_port_pdnotification = FALSE;
+ 	port->ip_reply_context = 0;
+ 
+ 	port->ip_sprequests  = 0;
+@@ -977,6 +981,9 @@ ipc_port_destroy(ipc_port_t port)
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
+ 	if (pdrequest != IP_NULL) {
++		if (port->ip_service_port) {
++			port->ip_service_port_pdnotification = TRUE;
++		}
+ 		/* clear receiver, don't destroy the port */
+ 		(void)ipc_port_clear_receiver(port, FALSE);
+ 		assert(port->ip_in_pset == 0);
+diff --git a/Kernel/xnu/osfmk/ipc/ipc_port.h b/Kernel/xnu/osfmk/ipc/ipc_port.h
+index b9acef764..b1218c69e 100644
+--- a/Kernel/xnu/osfmk/ipc/ipc_port.h
++++ b/Kernel/xnu/osfmk/ipc/ipc_port.h
+@@ -145,6 +145,10 @@ struct ipc_port {
+ 	} kdata2;
+ 
+ 	mach_vm_address_t ip_context;
++	mach_vm_address_t ip_service_port_guard;
++	mach_port_name_t ip_service_port_name;
++	boolean_t ip_service_port;
++	boolean_t ip_service_port_pdnotification;
+ 
+ 	natural_t ip_sprequests:1,      /* send-possible requests outstanding */
+ 	    ip_spimportant:1,           /* ... at least one is importance donating */
+diff --git a/Kernel/xnu/osfmk/ipc/ipc_right.c b/Kernel/xnu/osfmk/ipc/ipc_right.c
+index 00a256e17..1c69440c9 100644
+--- a/Kernel/xnu/osfmk/ipc/ipc_right.c
++++ b/Kernel/xnu/osfmk/ipc/ipc_right.c
+@@ -90,6 +90,7 @@
+ #include <ipc/ipc_importance.h>
+ #include <security/mac_mach_internal.h>
+ 
++extern struct proc *initproc;
+ /*
+  *	Routine:	ipc_right_lookup_write
+  *	Purpose:
+@@ -2738,6 +2739,20 @@ ipc_right_copyout(
+ 			*context = port->ip_context;
+ 			*guard_flags = *guard_flags & ~MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND;
+ 		}
++		if (port->ip_service_port && port->ip_service_port_pdnotification) {
++			port->ip_service_port_pdnotification = FALSE;
++			if (current_task()->bsd_info == initproc) {
++				if (name != port->ip_service_port_name) {
++					panic("service port name 0x%x does not match launchd name 0x%x",
++					    name, port->ip_service_port_name);
++				}
++				if (port->ip_service_port_guard != 0) {
++					port->ip_guarded = 1;
++					port->ip_strict_guard = 1;
++					port->ip_context = port->ip_service_port_guard;
++				}
++			}
++		}
+ 
+ 		assert((bits & MACH_PORT_TYPE_RECEIVE) == 0);
+ 		if (bits & MACH_PORT_TYPE_SEND) {
+diff --git a/Kernel/xnu/osfmk/ipc/mach_port.c b/Kernel/xnu/osfmk/ipc/mach_port.c
+index af47faa37..c844bbfca 100644
+--- a/Kernel/xnu/osfmk/ipc/mach_port.c
++++ b/Kernel/xnu/osfmk/ipc/mach_port.c
+@@ -99,6 +99,8 @@
+ #include <kern/misc_protos.h>
+ #include <security/mac_mach_internal.h>
+ 
++extern struct proc *initproc;
++
+ #if IMPORTANCE_INHERITANCE
+ #include <ipc/ipc_importance.h>
+ #endif
+@@ -2383,7 +2385,7 @@ mach_port_unguard_locked(
+ void
+ mach_port_guard_exception(
+ 	mach_port_name_t        name,
+-	__unused uint64_t       inguard,
++	uint64_t                inguard,
+ 	uint64_t                        portguard,
+ 	unsigned                        reason)
+ {
+@@ -2399,6 +2401,10 @@ mach_port_guard_exception(
+ 	} else if (reason <= MAX_FATAL_kGUARD_EXC_CODE) {
+ 		fatal = TRUE;
+ 	}
++	if (fatal) {
++		printf("MACH_GUARD_FATAL name=%u reason=%u requested=0x%llx actual=0x%llx\n",
++		    name, reason, (unsigned long long)inguard, (unsigned long long)portguard);
++	}
+ 	thread_guard_violation(t, code, subcode, fatal);
+ }
+ 
+@@ -2507,6 +2513,16 @@ mach_port_construct(
+ 		return KERN_INVALID_TASK;
+ 	}
+ 
++	if (options->flags & MPO_SERVICE_PORT) {
++		if (current_task()->bsd_info != initproc) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		if ((options->flags & MPO_CONTEXT_AS_GUARD) &&
++		    !(options->flags & MPO_STRICT)) {
++			return KERN_INVALID_ARGUMENT;
++		}
++	}
++
+ 	if (options->flags & MPO_INSERT_SEND_RIGHT) {
+ 		init_flags |= IPC_PORT_INIT_MAKE_SEND_RIGHT;
+ 	}
+@@ -2518,6 +2534,13 @@ mach_port_construct(
+ 	}
+ 
+ 	/* Port locked and active */
++	if (options->flags & MPO_SERVICE_PORT) {
++		port->ip_service_port = TRUE;
++		port->ip_service_port_name = *name;
++		port->ip_service_port_guard =
++		    ((options->flags & (MPO_CONTEXT_AS_GUARD | MPO_STRICT)) ==
++		    (MPO_CONTEXT_AS_GUARD | MPO_STRICT)) ? context : 0;
++	}
+ 	if (options->flags & MPO_CONTEXT_AS_GUARD) {
+ 		uint64_t flags = 0;
+ 		if (options->flags & MPO_STRICT) {
+@@ -2857,3 +2880,62 @@ mach_port_swap_guard(
+ 
+ 	return KERN_SUCCESS;
+ }
++
++/*
++ * Assert attributes of a port. Monterey uses MACH_PORT_GUARD_INFO to
++ * validate a strict receive-right guard without changing the port.
++ */
++kern_return_t
++mach_port_assert_attributes(
++	ipc_space_t             space,
++	mach_port_name_t        name,
++	int                     flavor,
++	mach_port_info_t        info,
++	mach_msg_type_number_t  count)
++{
++	ipc_port_t              port;
++	kern_return_t           kr;
++
++	if (space == IS_NULL) {
++		return KERN_INVALID_TASK;
++	}
++
++	switch (flavor) {
++	case MACH_PORT_GUARD_INFO: {
++		mach_port_guard_info_t *guard_info = (mach_port_guard_info_t *)(void *)info;
++		uint64_t port_guard;
++
++		if (info == NULL || count < MACH_PORT_GUARD_INFO_COUNT) {
++			return KERN_FAILURE;
++		}
++		if (!MACH_PORT_VALID(name)) {
++			return KERN_INVALID_RIGHT;
++		}
++
++		kr = ipc_port_translate_receive(space, name, &port);
++		if (kr != KERN_SUCCESS) {
++			return kr;
++		}
++
++		if (!port->ip_guarded) {
++			ip_unlock(port);
++			mach_port_guard_exception(name, guard_info->mpgi_guard, 0,
++			    kGUARD_EXC_UNGUARDED);
++			return KERN_INVALID_ARGUMENT;
++		}
++
++		port_guard = port->ip_context;
++		if (!port->ip_strict_guard || port_guard != guard_info->mpgi_guard) {
++			ip_unlock(port);
++			mach_port_guard_exception(name, guard_info->mpgi_guard, port_guard,
++			    kGUARD_EXC_INCORRECT_GUARD);
++			return KERN_INVALID_ARGUMENT;
++		}
++
++		ip_unlock(port);
++		return KERN_SUCCESS;
++	}
++	default:
++		return KERN_INVALID_ARGUMENT;
++	}
++}
+diff --git a/Kernel/xnu/osfmk/kern/task.c b/Kernel/xnu/osfmk/kern/task.c
+index d34fc0839..d12f4a7a2 100644
+--- a/Kernel/xnu/osfmk/kern/task.c
++++ b/Kernel/xnu/osfmk/kern/task.c
+@@ -343,6 +343,7 @@ extern int      proc_pid(struct proc *p);
+ extern int      proc_selfpid(void);
+ extern struct proc *current_proc(void);
+ extern char     *proc_name_address(struct proc *p);
++extern void      proc_name_kdp(task_t t, char *buf, int size);
+ extern uint64_t get_dispatchqueue_offset_from_proc(void *);
+ extern int kevent_proc_copy_uptrs(void *proc, uint64_t *buf, int bufsize);
+ extern void workq_proc_suspended(struct proc *p);
+@@ -2080,10 +2081,16 @@ task_deliver_crash_notification(
+ 	mach_exception_data_type_t code[EXCEPTION_CODE_MAX];
+ 	ipc_port_t task_port, old_notify;
+ 
++	char procname[32] = "<unknown>";
++	int pid;
++
+ 	if (crash_info == NULL) {
+ 		return KERN_FAILURE;
+ 	}
+ 
++	pid = task_pid(task);
++	proc_name_kdp(task, procname, sizeof(procname));
++
+ 	task_lock(task);
+ 	if (task_is_a_corpse_fork(task)) {
+ 		/* Populate code with EXC_{RESOURCE,GUARD} for corpse fork */
+@@ -2126,12 +2133,10 @@ task_deliver_crash_notification(
+                 printf("  CS:%08x DS:%08x ES:%08x FS:%08x GS:%08x\n",
+                         ss->isf.cs, ss->ds, ss->es, ss->fs, ss->gs);
+ 
+-                printf("Stack:\n");
+-                uint64_t* frame = (uint64_t *)(ss->rbp);
+-                for (int i = 0; frame && i < 8; ++i) {
+-                        printf("%016llx\n", *(frame + 1)); // ret addr
+-                        frame = (uint64_t *)(*frame);
+-                }
++                /* RBP belongs to the dying user task. Direct dereferences here
++                 * fault under SMAP, and a corpse need not use the current map.
++                 * Keep saved-register diagnostics without walking user memory
++                 * while holding the task lock. */
+         }
+         task_unlock(task);
+ 
+@@ -2147,7 +2152,9 @@ task_deliver_crash_notification(
+ 	wsave = thread_interrupt_level(THREAD_UNINT);
+ 	kr = exception_triage_thread(EXC_CORPSE_NOTIFY, code, EXCEPTION_CODE_MAX, thread);
+ 	if (kr != KERN_SUCCESS) {
+-		printf("Failed to send exception EXC_CORPSE_NOTIFY. error code: %d for pid %d\n", kr, task_pid(task));
++		printf("Failed to send exception EXC_CORPSE_NOTIFY. error=%d pid=%d name=%s etype=%d subcode=0x%llx corpse_code=0x%llx/0x%llx\n",
++		    kr, pid, procname, etype, (unsigned long long)subcode,
++		    (unsigned long long)code[0], (unsigned long long)code[1]);
+ 	}
+ 
+ 	(void)thread_interrupt_level(wsave);
+diff --git a/Kernel/xnu/osfmk/mach/mach_port.defs b/Kernel/xnu/osfmk/mach/mach_port.defs
+index d62095ad7..205945218 100644
+--- a/Kernel/xnu/osfmk/mach/mach_port.defs
++++ b/Kernel/xnu/osfmk/mach/mach_port.defs
+@@ -673,4 +673,14 @@ routine	mach_port_kobject_description(
+ 	out	object_addr	: mach_vm_address_t;
+ 	out     description     : kobject_description_t);
+ 
++/* Keep Monterey post-Darwin-19 message IDs stable. */
++skip; /* mach_port_is_connection_for_service (3240) */
++skip; /* mach_port_get_service_port_info (3241) */
++
++routine mach_port_assert_attributes(
++		task		: ipc_space_t;
++		name		: mach_port_name_t;
++		flavor		: mach_port_flavor_t;
++		info		: mach_port_info_t);
++
+ /* vim: set ft=c : */
+diff --git a/Kernel/xnu/osfmk/mach/port.h b/Kernel/xnu/osfmk/mach/port.h
+index 2eb09af2e..7418edd06 100644
+--- a/Kernel/xnu/osfmk/mach/port.h
++++ b/Kernel/xnu/osfmk/mach/port.h
+@@ -356,9 +356,13 @@ typedef struct mach_port_info_ext {
+ 	uint32_t                reserved[6];
+ } mach_port_info_ext_t;
+ 
++typedef struct mach_port_guard_info {
++	uint64_t                mpgi_guard;      /* guard value */
++} mach_port_guard_info_t;
++
+ typedef integer_t *mach_port_info_t;            /* varying array of natural_t */
+ 
+-/* Flavors for mach_port_get/set_attributes() */
++/* Flavors for mach_port_get/set/assert_attributes() */
+ typedef int     mach_port_flavor_t;
+ #define MACH_PORT_LIMITS_INFO           1       /* uses mach_port_limits_t */
+ #define MACH_PORT_RECEIVE_STATUS        2       /* uses mach_port_status_t */
+@@ -367,12 +371,15 @@ typedef int     mach_port_flavor_t;
+ #define MACH_PORT_IMPORTANCE_RECEIVER   5       /* indicates recieve right accepts priority donation */
+ #define MACH_PORT_DENAP_RECEIVER        6       /* indicates receive right accepts de-nap donation */
+ #define MACH_PORT_INFO_EXT              7       /* uses mach_port_info_ext_t */
++#define MACH_PORT_GUARD_INFO            8       /* asserts a strict receive-right guard */
+ 
+ #define MACH_PORT_LIMITS_INFO_COUNT     ((natural_t) \
+ 	(sizeof(mach_port_limits_t)/sizeof(natural_t)))
+ #define MACH_PORT_RECEIVE_STATUS_COUNT  ((natural_t) \
+ 	(sizeof(mach_port_status_t)/sizeof(natural_t)))
+ #define MACH_PORT_DNREQUESTS_SIZE_COUNT 1
++#define MACH_PORT_GUARD_INFO_COUNT      ((natural_t) \
++	(sizeof(mach_port_guard_info_t)/sizeof(natural_t)))
+ #define MACH_PORT_INFO_EXT_COUNT        ((natural_t) \
+ 	(sizeof(mach_port_info_ext_t)/sizeof(natural_t)))
+ /*
+@@ -402,6 +409,7 @@ typedef struct mach_port_qos {
+ #define MPO_STRICT              0x20    /* Apply strict guarding for port */
+ #define MPO_DENAP_RECEIVER      0x40    /* Mark the port as App de-nap receiver */
+ #define MPO_IMMOVABLE_RECEIVE   0x80    /* Mark the port as immovable; protected by the guard context */
++#define MPO_SERVICE_PORT        0x400   /* Enable launchd service-port guard restoration */
+ /*
+  * Structure to define optional attributes for a newly
+  * constructed port.

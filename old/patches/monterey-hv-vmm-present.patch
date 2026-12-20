@@ -1,0 +1,31 @@
+diff --git a/Kernel/xnu/bsd/kern/kern_sysctl.c b/Kernel/xnu/bsd/kern/kern_sysctl.c
+index a6702441c..29e4233b7 100644
+--- a/Kernel/xnu/bsd/kern/kern_sysctl.c
++++ b/Kernel/xnu/bsd/kern/kern_sysctl.c
+@@ -1967,6 +1967,26 @@ SYSCTL_PROC(_kern, OID_AUTO, kernelcacheuuid,
+     kernelcache_uuid_string, sizeof(kernelcache_uuid_string),
+     sysctl_kernelcacheuuid, "A", "");
+ 
++#if defined(__i386__) || defined(__x86_64__)
++/*
++ * Monterey's watchdogd tolerates a missing virtual watchdog service when it
++ * can identify a hypervisor. Report the existing CPUID VMM bit through the
++ * same read-only sysctl exposed by newer XNU.
++ */
++STATIC int
++sysctl_hv_vmm_present(__unused struct sysctl_oid *oidp,
++    __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int hv_vmm_present = (cpuid_features() & CPUID_FEATURE_VMM) ? 1 : 0;
++
++	return SYSCTL_OUT(req, &hv_vmm_present, sizeof(hv_vmm_present));
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, hv_vmm_present,
++    CTLTYPE_INT | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_hv_vmm_present, "I", "");
++#endif
++
+ SYSCTL_INT(_kern, KERN_MAXFILES, maxfiles,
+     CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     &maxfiles, 0, "");

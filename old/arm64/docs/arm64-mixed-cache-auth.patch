@@ -1,0 +1,23 @@
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -2669,6 +2669,20 @@
+ 		goto done;
+ 	}
+ 
++#if !defined(HAS_APPLE_PAC) && defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * A plain arm64 main executable can use the arm64e dyld shared cache.
++	 * The validated v3 slide information describes the signed pointers in
++	 * that cache independently of the executable's shared-region subtype.
++	 */
++	extern boolean_t ravyn_arm64e_reference_enabled(void);
++	if (!si->si_ptrauth && sr->sr_cpu_type == CPU_TYPE_ARM64 &&
++	    si->slide_info_entry->version == 3 && ravyn_arm64e_reference_enabled()) {
++		si->si_ptrauth = TRUE;
++		printf("RAVYN ARM CACHE: arm64 task authenticates v3 rebases slide=0x%x\n", slide);
++	}
++#endif
++
+ 	object = memory_object_control_to_vm_object(file_control);
+ 	if (object == VM_OBJECT_NULL || object->internal) {
+ 		kr = KERN_INVALID_ADDRESS;

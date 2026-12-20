@@ -1,0 +1,108 @@
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -78,6 +78,9 @@
+ #include <vm/vm_object.h>
+ #include <vm/vm_map.h>
+ #include <libkern/OSMalloc.h>
++#include <libkern/OSDebug.h>
++#include <pexpert/pexpert.h>
++#include <machine/machine_routines.h>
+ #include <sys/kdebug.h>
+ 
+ #include <san/kasan.h>
+@@ -383,10 +386,68 @@
+ static vm_map_t ravyn_data_map;
+ static vm_offset_t ravyn_data_min, ravyn_data_max;
+ 
++/* Opt-in data-heap ownership history. No allocation in record/dump paths.
++ * This records allocator ownership transitions, not the corrupting writer. */
++#define RAVYN_DATA_HISTORY_COUNT 4096
++#define RAVYN_DATA_HISTORY_FRAMES 8
++static boolean_t ravyn_data_history_enabled;
++decl_simple_lock_data(static, ravyn_data_history_lock);
++struct ravyn_data_history_event {
++    uint64_t sequence;
++    void *address;
++    vm_size_t size;
++    unsigned int frames;
++    char operation;
++    void *trace[RAVYN_DATA_HISTORY_FRAMES];
++};
++static struct ravyn_data_history_event ravyn_data_history[RAVYN_DATA_HISTORY_COUNT];
++static uint64_t ravyn_data_history_sequence;
++
++static void
++ravyn_data_history_record(void *address, vm_size_t size, char operation)
++{
++    if (!ravyn_data_history_enabled || !address || size > 16) return;
++    struct ravyn_data_history_event event = {0};
++    event.address = address;
++    event.size = size;
++    event.operation = operation;
++    event.frames = OSBacktrace(event.trace, RAVYN_DATA_HISTORY_FRAMES);
++    boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
++    simple_lock(&ravyn_data_history_lock, LCK_GRP_NULL);
++    event.sequence = ++ravyn_data_history_sequence;
++    ravyn_data_history[(event.sequence - 1) % RAVYN_DATA_HISTORY_COUNT] = event;
++    simple_unlock(&ravyn_data_history_lock);
++    ml_set_interrupts_enabled(interrupts);
++}
++
++void
++ravyn_data_history_dump(void *address)
++{
++    if (!ravyn_data_history_enabled) return;
++    printf("RAVYN_DATA_HISTORY address=%p capacity=%u\n", address, RAVYN_DATA_HISTORY_COUNT);
++    for (unsigned int i = 0; i < RAVYN_DATA_HISTORY_COUNT; i++) {
++        struct ravyn_data_history_event event;
++        boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
++        simple_lock(&ravyn_data_history_lock, LCK_GRP_NULL);
++        event = ravyn_data_history[i];
++        simple_unlock(&ravyn_data_history_lock);
++        ml_set_interrupts_enabled(interrupts);
++        if (!event.sequence || event.address != address) continue;
++        printf("RAVYN_DATA_EVENT seq=%llu op=%c size=%lu frames=%u\n",
++            event.sequence, event.operation, (unsigned long)event.size, event.frames);
++        for (unsigned int j = 0; j < event.frames; j++)
++            printf("RAVYN_DATA_FRAME seq=%llu frame=%u pc=%p\n", event.sequence, j, event.trace[j]);
++    }
++}
++
+ static void
+ ravyn_kalloc_data_init(vm_size_t map_size, vm_map_kernel_flags_t vmk_flags)
+ {
+     vm_offset_t minimum;
++    simple_lock_init(&ravyn_data_history_lock, 0);
++    int history_requested = 0;
++    if (PE_parse_boot_argn("ravyn_datatrace", &history_requested, sizeof(history_requested)))
++        ravyn_data_history_enabled = history_requested != 0;
+     /* Reserve VA only; pages are committed as actual allocations are made.
+      * A physical-memory-sized map bounds the data heap without mixing it
+      * into the pointer heap on exhaustion. */
+@@ -1183,6 +1244,7 @@
+         }
+     }
+     if (address && (flags & Z_ZERO)) bzero(address, size);
++    ravyn_data_history_record(address, size, 'A');
+     return address;
+ }
+ 
+@@ -1214,6 +1276,7 @@
+         zone_t zone = ravyn_kalloc_data_zone(size);
+         assert(zone != ZONE_NULL);
+         zone_require(address, zone);
++        ravyn_data_history_record(address, size, 'F');
+         zfree(zone, address);
+         return;
+     }
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -1234,6 +1234,8 @@
+     vm_offset_t   expected,
+     vm_offset_t   offset)
+ {
++    extern void ravyn_data_history_dump(void *address);
++    ravyn_data_history_dump((void *)element);
+ 	panic("a freed zone element has been modified in zone %s: expected %p but found %p, bits changed %p, at offset %d of %d in element %p, cookies %p %p",
+ 	    zone->zone_name,
+ 	    (void *)   expected,

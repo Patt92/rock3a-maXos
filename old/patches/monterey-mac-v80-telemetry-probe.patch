@@ -1,0 +1,175 @@
+--- a/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -9,9 +9,10 @@
+ #include <sys/attr.h>
+ #include <sys/fcntl.h>
+ #include <sys/systm.h>
+-#include <libkern/OSAtomic.h>
+-extern uint64_t proc_uniqueid(proc_t);
++#include <libkern/OSAtomic.h>
++extern uint64_t proc_uniqueid(proc_t);
+ extern int proc_pidversion(proc_t);
++extern int mac_schedule_telemetry(void);
+ }
+ class RavynMacPolicyProbe : public IOService {
+     OSDeclareDefaultStructors(RavynMacPolicyProbe)
+@@ -110,6 +111,141 @@
+  IOLog("RAVYN-MACV80_EXPOSE_TASK flavor=%u target=%d self=%d error=%d\n",flavor,id.pid,self,error);return error;
+ }
+ 
++#define STACKSHOT_MAX_THREAD_NAME_SIZE 64
++#define STACKSHOT_IO_NUM_PRIORITIES 4
++struct probe_micro_snapshot {
++	uint32_t                snapshot_magic;
++	uint32_t                ms_cpu;  /* cpu number this snapshot was recorded on */
++	uint64_t                ms_time; /* time at sample (seconds) */
++	uint64_t                ms_time_microsecs;
++	uint8_t                 ms_flags;
++	uint16_t                ms_opaque_flags;        /* managed by external entity, e.g. fdrmicrod */
++} __attribute__ ((packed));
++struct probe_task_snapshot {
++	uint32_t snapshot_magic;
++	int32_t pid;
++	uint64_t                uniqueid;
++	uint64_t                user_time_in_terminated_threads;
++	uint64_t                system_time_in_terminated_threads;
++	uint8_t                 shared_cache_identifier[16];
++	uint64_t                shared_cache_slide;
++	uint32_t                nloadinfos;
++	int                     suspend_count;
++	int                     task_size;      /* pages */
++	int                     faults;         /* number of page faults */
++	int                     pageins;        /* number of actual pageins */
++	int                     cow_faults;     /* number of copy-on-write faults */
++	uint32_t                ss_flags;
++	uint64_t                p_start_sec;    /* from the bsd proc struct */
++	uint64_t                p_start_usec;   /* from the bsd proc struct */
++
++	/*
++	 * We restrict ourselves to a statically defined
++	 * (current as of 2009) length for the
++	 * p_comm string, due to scoping issues (osfmk/bsd and user/kernel
++	 * binary compatibility).
++	 */
++	char                    p_comm[17];
++	uint32_t                was_throttled;
++	uint32_t                did_throttle;
++	uint32_t                latency_qos;
++	/*
++	 * I/O Statistics
++	 * XXX: These fields must be together.
++	 */
++	uint64_t                disk_reads_count;
++	uint64_t                disk_reads_size;
++	uint64_t                disk_writes_count;
++	uint64_t                disk_writes_size;
++	uint64_t                io_priority_count[STACKSHOT_IO_NUM_PRIORITIES];
++	uint64_t                io_priority_size[STACKSHOT_IO_NUM_PRIORITIES];
++	uint64_t                paging_count;
++	uint64_t                paging_size;
++	uint64_t                non_paging_count;
++	uint64_t                non_paging_size;
++	uint64_t                data_count;
++	uint64_t                data_size;
++	uint64_t                metadata_count;
++	uint64_t                metadata_size;
++	/* XXX: I/O Statistics end */
++
++	uint32_t                donating_pid_count;
++} __attribute__ ((packed));
++struct probe_thread_snapshot {
++	uint32_t                snapshot_magic;
++	uint32_t                nkern_frames;
++	uint32_t                nuser_frames;
++	uint64_t                wait_event;
++	uint64_t                continuation;
++	uint64_t                thread_id;
++	uint64_t                user_time;
++	uint64_t                system_time;
++	int32_t                 state;
++	int32_t                 priority;    /*	static priority */
++	int32_t                 sched_pri;   /* scheduled (current) priority */
++	int32_t                 sched_flags; /* scheduler flags */
++	char                    ss_flags;
++	char                    ts_qos;      /* effective qos */
++	char                    ts_rqos;     /* requested qos */
++	char                    ts_rqos_override; /* requested qos override */
++	char                    io_tier;
++	char                    _reserved[3]; /* pad for 4 byte alignement packing */
++
++	/*
++	 * I/O Statistics
++	 * XXX: These fields must be together
++	 */
++	uint64_t                disk_reads_count;
++	uint64_t                disk_reads_size;
++	uint64_t                disk_writes_count;
++	uint64_t                disk_writes_size;
++	uint64_t                io_priority_count[STACKSHOT_IO_NUM_PRIORITIES];
++	uint64_t                io_priority_size[STACKSHOT_IO_NUM_PRIORITIES];
++	uint64_t                paging_count;
++	uint64_t                paging_size;
++	uint64_t                non_paging_count;
++	uint64_t                non_paging_size;
++	uint64_t                data_count;
++	uint64_t                data_size;
++	uint64_t                metadata_count;
++	uint64_t                metadata_size;
++	/* XXX: I/O Statistics end */
++
++	uint64_t                voucher_identifier; /* obfuscated voucher identifier */
++	uint64_t                total_syscalls;
++	char                    pth_name[STACKSHOT_MAX_THREAD_NAME_SIZE];
++} __attribute__((packed));
++
++static volatile SInt32 telemetry_callbacks,telemetry_valid,telemetry_errors,telemetry_frames;
++static uint64_t telemetry_expected_unique;
++static pid_t telemetry_expected_pid;
++static void modern_telemetry(struct thread *,int error,const void *data,size_t length) {
++ if(!target_self())return;
++ OSIncrementAtomic(&telemetry_callbacks);
++ bool valid=false;uint32_t frames=0;
++ if(error==0&&data&&length>=sizeof(probe_micro_snapshot)+sizeof(probe_task_snapshot)){
++  const unsigned char *bytes=(const unsigned char *)data;
++  probe_micro_snapshot micro;probe_task_snapshot task;
++  memcpy(&micro,bytes,sizeof(micro));memcpy(&task,bytes+sizeof(micro),sizeof(task));
++  valid=micro.snapshot_magic==0x31c54011&&(micro.ms_flags&0x20)&&task.snapshot_magic==0xdecafbad&&task.pid==telemetry_expected_pid&&task.uniqueid==telemetry_expected_unique;
++  /* Load-info word size is fixed by the sampled task's kUser64_p flag0x1. */
++  size_t uuid_size=(task.ss_flags&1)?24:20;
++  size_t offset=sizeof(micro)+sizeof(task)+(size_t)task.nloadinfos*uuid_size;
++  if(offset<=length&&length-offset>=sizeof(probe_thread_snapshot)){
++   probe_thread_snapshot thread;memcpy(&thread,bytes+offset,sizeof(thread));
++   valid=valid&&thread.snapshot_magic==0xfeedface&&thread.nuser_frames>0;frames=thread.nuser_frames;
++   size_t frame_size=(thread.ss_flags&1)?8:4;
++   size_t start=offset+sizeof(thread)+((thread.ss_flags&4)?8:0);
++   valid=valid&&thread.nkern_frames==0&&start<=length&&frames<=(length-start)/frame_size&&start+(size_t)frames*frame_size==length;
++   if(valid)for(uint32_t i=0;i<frames;i++){uint64_t address=0;memcpy(&address,bytes+start+(size_t)i*frame_size,frame_size);if(address==0||address>=UINT64_C(0x800000000000))valid=false;}
++
++  }else valid=false;
++ }
++ if(valid)OSIncrementAtomic(&telemetry_valid);else OSIncrementAtomic(&telemetry_errors);
++ SInt32 prior=OSAddAtomic(0,&telemetry_frames);if((SInt32)frames>prior)OSAddAtomic((SInt32)frames-prior,&telemetry_frames);
++ IOLog("RAVYN-MACV80_TELEMETRY error=%d length=%llu valid=%d frames=%u\n",error,(unsigned long long)length,valid,frames);
++}
++
+ static volatile SInt32 syscall_effects;
+ static int modern_mac_syscall(struct proc *p,const char *policy,int callnum) {
+     if(!target(p))return 0;
+@@ -119,6 +255,9 @@
+ }
+ static int legacy_policy_syscall(struct proc *p,int callnum,user_addr_t arg) {
+     if(!target(p))return EPERM;
++    if(callnum==720){telemetry_expected_unique=proc_uniqueid(p);telemetry_expected_pid=proc_pid(p);return mac_schedule_telemetry();}
++    if(callnum==721){SInt32 results[4]={OSAddAtomic(0,&telemetry_callbacks),OSAddAtomic(0,&telemetry_valid),OSAddAtomic(0,&telemetry_errors),OSAddAtomic(0,&telemetry_frames)};return copyout(results,arg,sizeof(results));}
++
+     if(callnum>=710&&callnum<=712){OSAddAtomic(-OSAddAtomic(0,&task_gate),&task_gate);OSAddAtomic(callnum==710?1:callnum==712?2:0,&task_gate);return 0;}
+     if(callnum==701||callnum==702)OSIncrementAtomic(&syscall_effects);
+     else if(callnum!=700)return ENOTSUP;
+@@ -136,6 +275,7 @@
+     old_conf.mpc_name="ravyn_v80_lab_legacy";old_conf.mpc_fullname="ravyn lab legacy policy";
+     old_conf.mpc_ops=&old_ops;old_conf.mpc_loadtime_flags=MPC_LOADTIME_FLAG_UNLOADOK;
+     new_ops.mpo_proc_check_signal=modern_signal;
++    new_ops.mpo_thread_telemetry=modern_telemetry;
+     new_ops.mpo_mount_check_quotactl=modern_quota;
+     new_ops.mpo_vnode_check_copyfile=modern_copyfile;
+     new_ops.mpo_necp_check_open=modern_necp_open;

@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "qa/**", "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-verify:
+    name: Host Audit, Lint, Unit Tests & Freestanding AArch64 Cross-Compile
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned AArch64 freestanding toolchains & linters
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            clang-format \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            python3-pip
+          python3 -m pip install --break-system-packages ruff==0.9.6
+
+      - name: Print toolchain versions
+        run: |
+          python3 --version
+          ruff --version
+          clang++ --version | head -n 1
+          ld.lld --version | head -n 1
+          llvm-objcopy --version | head -n 1
+          aarch64-linux-gnu-gcc --version | head -n 1
+
+      - name: Run repository verification suite
+        env:
+          MALUM_DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: ./scripts/check.sh
+
+  air2v3d-ctest:
+    name: AIR2V3D Shader Compiler (LLVM + Pinned Mesa V3D 7.1 CTest)
+    runs-on: ubuntu-24.04
+    env:
+      MESA_COMMIT: 268dce7bc11e4780723a9cb0a6c2a41e1058dd4a
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM, Clang, Ninja, Meson & Mesa build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm-dev \
+            cmake \
+            ninja-build \
+            python3-pip \
+            python3-mako \
+            python3-yaml \
+            bison \
+            flex \
+            pkg-config \
+            libzstd-dev \
+            zlib1g-dev \
+            libexpat1-dev \
+            libdrm-dev
+          python3 -m pip install --break-system-packages meson==1.7.0
+
+      - name: Cache compiled Mesa Broadcom V3D/NIR static archives
+        id: mesa-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/mesa-v3d
+          key: mesa-v3d-ubuntu2404-v1-${{ env.MESA_COMMIT }}
+
+      - name: Fetch and build pinned Mesa Broadcom V3D compiler archives
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/mesa-v3d
+          cd /tmp/mesa-v3d
+          git init
+          git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch --depth 1 origin "${MESA_COMMIT}"
+          git checkout --detach FETCH_HEAD
+          CC=clang CXX=clang++ meson setup build \
+            -Dbuildtype=release \
+            -Dplatforms= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=broadcom \
+            -Dshader-cache=disabled \
+            -Dllvm=disabled \
+            -Dzstd=enabled \
+            -Dvalgrind=disabled \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dbuild-tests=false
+          ninja -C build -j"$(nproc)" \
+            src/broadcom/compiler/libbroadcom_compiler.a \
+            src/broadcom/qpu/libbroadcom_qpu.a \
+            src/broadcom/libbroadcom_v3d.a \
+            src/broadcom/libbroadcom-v71.a \
+            src/broadcom/cle/libbroadcom_cle.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/util/libmesa_util_simd.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/util/blake3/libblake3.a
+
+      - name: Build malum-air2v3d and execute CTest suite
+        env:
+          MESA_SRC_DIR: /tmp/mesa-v3d
+          MESA_BUILD_DIR: /tmp/mesa-v3d/build
+          BUILD_DIR: /tmp/air2v3d-build
+        run: bash malum-air2v3d/build_air2v3d.sh

@@ -1,0 +1,73 @@
+--- a/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
+@@ -1961,18 +1961,40 @@
+ 	const struct io_filter_callbacks *callbacks = gIOUCFilterCallbacks;
+ 	IOUCFilterTaskIdentity identity;
+ 	io_filter_policy_t policy;
+-
++	const bool traceFramebuffer = RavynFramebufferTraceEnabled(getService());
++
++	if (traceFramebuffer) {
++		IOLog("RavynFBTrace: filter begin pid=%d client=%p type=%u selector=%u\n",
++		    proc_selfpid(), this, (unsigned)type, selector);
++	}
+ 	if (!callbacks || !callbacks->io_filter_applier) {
++		if (traceFramebuffer) {
++			IOLog("RavynFBTrace: filter done result=0x%08x reason=no-applier\n",
++			    kIOReturnSuccess);
++		}
+ 		return kIOReturnSuccess;
+ 	}
+ 	if (!reserved || !reserved->filterLock ||
+ 	    !iouc_filter_task_identity(task, &identity)) {
++		if (traceFramebuffer) {
++			IOLog("RavynFBTrace: filter done result=0x%08x reason=no-identity\n",
++			    kIOReturnNotReady);
++		}
+ 		return kIOReturnNotReady;
+ 	}
+ 	policy = iouc_filter_for_identity(reserved->filterLock,
+ 	    &reserved->filterPolicies, &identity);
+ 	if (policy) {
+-		return callbacks->io_filter_applier(this, policy, type, selector);
++		IOReturn result = callbacks->io_filter_applier(this, policy, type, selector);
++		if (traceFramebuffer) {
++			IOLog("RavynFBTrace: filter done result=0x%08x reason=applied policy=%p\n",
++			    result, policy);
++		}
++		return result;
++	}
++	if (traceFramebuffer) {
++		IOLog("RavynFBTrace: filter done result=0x%08x reason=no-policy\n",
++		    kIOReturnSuccess);
+ 	}
+ 	return kIOReturnSuccess;
+ }
+--- a/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IOFramebufferUserClient.cpp
++++ b/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IOFramebufferUserClient.cpp
+@@ -174,8 +174,15 @@
+ // user space RPCs.
+ IOReturn IOFramebufferUserClient::clientClose( void )
+ {
++    const bool traceFramebuffer = RavynFramebufferTraceEnabled(fOwner);
++    if (traceFramebuffer) {
++        IOLog("RavynFBTrace: clientClose begin client=%p owner=%p\n", this, fOwner);
++    }
+     DEBG(fName, "\n");
+     terminate();
++    if (traceFramebuffer) {
++        IOLog("RavynFBTrace: clientClose done client=%p\n", this);
++    }
+     return (kIOReturnSuccess);
+ }
+ 
+@@ -241,6 +248,9 @@
+ IOService * IOFramebufferUserClient::getService( void )
+ {
+     IOFBUC_START(getService,0,0,0);
++    if (RavynFramebufferTraceEnabled(fOwner)) {
++        IOLog("RavynFBTrace: getService client=%p owner=%p\n", this, fOwner);
++    }
+     DEBG(fName, "\n");
+     IOFBUC_END(getService,0,0,0);
+     return (fOwner);

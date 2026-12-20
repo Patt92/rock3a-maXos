@@ -1,0 +1,2 @@
+extern long write(int,const void *,unsigned long); extern int snprintf(char *,unsigned long,const char *,...); extern void *dlopen(const char *,int); extern void *dlsym(void *,const char *);
+__attribute__((constructor)) static void resolve(void){void *h=dlopen("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",2);void *p=h?dlsym(h,"CFArrayApplyFunction"):0;char b[128];int n=snprintf(b,sizeof(b),"ODARRAYRESOLVE cf=%p apply=%p\n",h,p);if(n>0)(void)write(2,b,(unsigned long)n);}

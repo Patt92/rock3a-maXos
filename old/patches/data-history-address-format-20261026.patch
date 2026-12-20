@@ -1,0 +1,20 @@
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -424,7 +424,7 @@
+ ravyn_data_history_dump(void *address)
+ {
+     if (!ravyn_data_history_enabled) return;
+-    printf("RAVYN_DATA_HISTORY address=%p capacity=%u\n", address, RAVYN_DATA_HISTORY_COUNT);
++    printf("RAVYN_DATA_HISTORY address=0x%016llx capacity=%u\n", (uint64_t)(uintptr_t)address, RAVYN_DATA_HISTORY_COUNT);
+     for (unsigned int i = 0; i < RAVYN_DATA_HISTORY_COUNT; i++) {
+         struct ravyn_data_history_event event;
+         boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+@@ -436,7 +436,7 @@
+         printf("RAVYN_DATA_EVENT seq=%llu op=%c size=%lu frames=%u\n",
+             event.sequence, event.operation, (unsigned long)event.size, event.frames);
+         for (unsigned int j = 0; j < event.frames; j++)
+-            printf("RAVYN_DATA_FRAME seq=%llu frame=%u pc=%p\n", event.sequence, j, event.trace[j]);
++            printf("RAVYN_DATA_FRAME seq=%llu frame=%u pc=0x%016llx\n", event.sequence, j, (uint64_t)(uintptr_t)event.trace[j]);
+     }
+ }
+ 

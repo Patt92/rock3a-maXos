@@ -1,0 +1,28 @@
+--- a/tools/prelink-drivers.py
++++ b/tools/prelink-drivers.py
+@@ -16,6 +16,7 @@
+ parser.add_argument("--apple-smc", action="store_true")
+ parser.add_argument("--apple-acpi", action="store_true")
+ parser.add_argument("--apple-keystore", action="store_true")
++parser.add_argument("--mac-v80-probe", action="store_true", help="Include explicit version80 policy ABI lab driver and implemented registration KPI")
+ parser.add_argument("--monterey-proc-ident", action="store_true", help="Export implemented Monterey process-identity KPIs through legacy interfaces")
+ parser.add_argument("--kernel",type=Path,default=root/"images/demo-kernel-bare.macho")
+ parser.add_argument("--cache-name")
+@@ -63,6 +64,8 @@
+                 names += ["_proc_is_translated", "_proc_isinitproc"]
+         elif info["CFBundleIdentifier"] == "com.apple.kpi.bsd" and options.monterey_proc_ident:
+             names += ["_proc_find_ident"]
++        if info["CFBundleIdentifier"] == "com.apple.kpi.dsep" and options.mac_v80_probe:
++            names += ["_mac_policy_register_v80"]
+         if names:
+             # These real x86 kernel implementations are absent from the demo's
+             # private-KPI whitelist. Extend only its undefined-symbol interface;
+@@ -119,6 +122,8 @@
+     drivers.remove("IOACPIFamily/IOACPIFamily")
+     drivers.append("IOACPIFamily-platform/RavynACPIPlatform")
+ paths = [root / "build/obj" / (driver + ".kext") for driver in drivers]
++if options.mac_v80_probe:
++    paths.append(root / "build/obj/RavynMacPolicyProbe/RavynMacPolicyProbe.kext")
+ if options.apple_acpi:
+     paths.append(root / "build/apple-acpi-reference/IOACPIFamily.kext")
+ if options.apple_diskimages:

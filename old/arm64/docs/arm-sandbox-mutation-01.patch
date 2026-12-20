@@ -1,0 +1,314 @@
+--- a/Kernel/xnu/bsd/kern/kern_ravyn_rootless.c
++++ b/Kernel/xnu/bsd/kern/kern_ravyn_rootless.c
+@@ -3,13 +3,17 @@
+  * This is not a replacement for Apple's Sandbox policy. It implements only
+  * the file-write-data denial query used by rootless_check_trusted_fd(), backed
+  * by vnode write denial for SF_RESTRICTED files, and root-only process-info
+- * inspection used by launchd. Every other Sandbox operation stays unsupported.
++ * inspection and root-only job creation used by launchd. All other Sandbox
++ * operations stay unsupported.
+  */
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <sys/file_internal.h>
++#include <sys/fcntl.h>
++#include <sys/mman.h>
++#include <mach/vm_prot.h>
+ #include <sys/proc.h>
+ #include <sys/proc_info.h>
+ #include <sys/kauth.h>
+@@ -76,10 +80,13 @@
+  * A process may ask about itself; only launchd may broker a query for another
+  * subject. Evaluate kernel credentials and MAC proc-info policy, never claimed
+  * audit-token UIDs or an executable name. This limited policy grants only root
+- * read-only process inspection; it does not load or claim Sandbox profiles.
++ * process inspection and service creation; it does not load or claim Sandbox
++ * profiles. A job-creation answer is this experiment's root-only rule, not an
++ * emulation of Apple's private profile/entitlement policy.
+  */
+ static int
+-ravyn_process_info_query(struct proc *p, struct ravyn_rootless_query *query)
++ravyn_audit_query(struct proc *p, struct ravyn_rootless_query *query,
++	int process_info)
+ {
+ 	proc_t subject;
+ 	kauth_cred_t cred;
+@@ -113,11 +120,25 @@
+ 	}
+ 	cred = kauth_cred_proc_ref(subject);
+ 	if (kauth_cred_issuser(cred)) {
+-		/* Preserve the existing MAC authorization for inspecting the broker. */
+-		error = mac_proc_check_proc_info(subject, p,
+-		    PROC_INFO_CALL_PIDINFO, PROC_PIDTBSDINFO);
+-		if (error == 0) {
+-			denied = 0;
++		if (process_info) {
++			/* Preserve the existing MAC check for inspecting the broker. */
++			error = mac_proc_check_proc_info(subject, p,
++			    PROC_INFO_CALL_PIDINFO, PROC_PIDTBSDINFO);
++			if (error == 0) {
++				denied = 0;
++			}
++		} else {
++			kauth_cred_t broker_cred = kauth_cred_proc_ref(p);
++
++			/*
++			 * A privileged submitter may ask a privileged launchd to
++			 * create a service. This advisory query never authorizes
++			 * fork/exec or changes the service's rootless trust.
++			 */
++			if (kauth_cred_issuser(broker_cred)) {
++				denied = 0;
++			}
++			kauth_cred_unref(&broker_cred);
+ 		}
+ 	}
+ 	kauth_cred_unref(&cred);
+@@ -162,7 +183,11 @@
+ 	}
+ 	if (copied == sizeof("process-info-pidinfo") &&
+ 	    strcmp(operation, "process-info-pidinfo") == 0) {
+-		return ravyn_process_info_query(p, &query);
++		return ravyn_audit_query(p, &query, 1);
++	}
++	if (copied == sizeof("job-creation") &&
++	    strcmp(operation, "job-creation") == 0) {
++		return ravyn_audit_query(p, &query, 0);
+ 	}
+ 	if (query.pid != 1 || query.filter != RAVYN_ROOTLESS_QUERY_FILTER ||
+ 	    query.flags != RAVYN_ROOTLESS_QUERY_FLAGS) {
+@@ -204,16 +229,18 @@
+ 	return error;
+ }
+ 
+-static int
+-ravyn_vnode_check_write(kauth_cred_t active_cred, kauth_cred_t file_cred,
+-	struct vnode *vp, struct label *label)
++/*
++ * The seeded restricted bit is an integrity boundary in this limited policy.
++ * Guard each mutation route at its documented MAC hook. In particular, vnode
++ * write checks do not cover truncation, metadata, rename, or shared mmap.
++ * This does not implement Apple's rootless exceptions or Sandbox profiles.
++ */
++static int
++ravyn_vnode_check_mutation(struct vnode *vp)
+ {
+ 	uint32_t vnode_flags = 0;
+ 	int error;
+ 
+-	(void)active_cred;
+-	(void)file_cred;
+-	(void)label;
+ 	if (!ravyn_rootless_protection_active()) {
+ 		return 0;
+ 	}
+@@ -224,8 +251,207 @@
+ 	return (vnode_flags & SF_RESTRICTED) != 0 ? EPERM : 0;
+ }
+ 
++static int
++ravyn_vnode_check_write(kauth_cred_t active_cred __unused,
++	kauth_cred_t file_cred __unused, struct vnode *vp,
++	struct label *label __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_open(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, int acc_mode)
++{
++	/* Compound open may truncate before the standalone truncate hook. */
++	return (acc_mode & O_TRUNC) != 0 ? ravyn_vnode_check_mutation(vp) : 0;
++}
++
++static int
++ravyn_vnode_check_setflags(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, u_long flags)
++{
++	if (!ravyn_rootless_protection_active()) {
++		return 0;
++	}
++	/* Only the offline root builder seeds trust in this experiment. */
++	if ((flags & SF_RESTRICTED) != 0) {
++		return EPERM;
++	}
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_setattrlist(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, struct attrlist *alist __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_setacl(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, struct kauth_acl *acl __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_setextattr(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, const char *name __unused,
++	struct uio *uio __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_deleteextattr(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, const char *name __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_setmode(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, mode_t mode __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_setowner(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, uid_t uid __unused, gid_t gid __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_setutimes(kauth_cred_t cred __unused, struct vnode *vp,
++	struct label *label __unused, struct timespec atime __unused,
++	struct timespec mtime __unused)
++{
++	return ravyn_vnode_check_mutation(vp);
++}
++
++static int
++ravyn_vnode_check_create(kauth_cred_t cred __unused, struct vnode *dvp,
++	struct label *dlabel __unused, struct componentname *cnp __unused,
++	struct vnode_attr *vap)
++{
++	int error;
++
++	error = ravyn_vnode_check_mutation(dvp);
++	if (error != 0) {
++		return error;
++	}
++	if (ravyn_rootless_protection_active() && vap != NULL &&
++	    VATTR_IS_ACTIVE(vap, va_flags) &&
++	    (vap->va_flags & SF_RESTRICTED) != 0) {
++		return EPERM;
++	}
++	return 0;
++}
++
++static int
++ravyn_vnode_check_namespace(kauth_cred_t cred __unused, struct vnode *dvp,
++	struct label *dlabel __unused, struct vnode *vp,
++	struct label *label __unused, struct componentname *cnp __unused)
++{
++	int error;
++
++	error = ravyn_vnode_check_mutation(dvp);
++	if (error == 0 && vp != NULL) {
++		error = ravyn_vnode_check_mutation(vp);
++	}
++	return error;
++}
++
++static int
++ravyn_vnode_check_clone(kauth_cred_t cred __unused, struct vnode *dvp,
++	struct label *dlabel __unused, struct vnode *vp __unused,
++	struct label *label __unused, struct componentname *cnp __unused)
++{
++	/* The VFS strips SF_RESTRICTED from source flags on a new clone. */
++	return ravyn_vnode_check_mutation(dvp);
++}
++
++static int
++ravyn_vnode_check_rename(kauth_cred_t cred __unused, struct vnode *dvp,
++	struct label *dlabel __unused, struct vnode *vp,
++	struct label *label __unused, struct componentname *cnp __unused,
++	struct vnode *tdvp, struct label *tdlabel __unused, struct vnode *tvp,
++	struct label *tlabel __unused, struct componentname *tcnp __unused)
++{
++	int error;
++
++	error = ravyn_vnode_check_mutation(dvp);
++	if (error == 0) {
++		error = ravyn_vnode_check_mutation(vp);
++	}
++	if (error == 0) {
++		error = ravyn_vnode_check_mutation(tdvp);
++	}
++	if (error == 0 && tvp != NULL) {
++		error = ravyn_vnode_check_mutation(tvp);
++	}
++	return error;
++}
++
++static int
++ravyn_vnode_check_exchangedata(kauth_cred_t cred __unused, struct vnode *v1,
++	struct label *vl1 __unused, struct vnode *v2,
++	struct label *vl2 __unused)
++{
++	int error;
++
++	error = ravyn_vnode_check_mutation(v1);
++	return error != 0 ? error : ravyn_vnode_check_mutation(v2);
++}
++
++static int
++ravyn_file_check_mmap(kauth_cred_t cred __unused, struct fileglob *fg,
++	struct label *label __unused, int prot, int flags,
++	uint64_t file_pos __unused, int *maxprot)
++{
++	uint32_t vnode_flags = 0;
++	int error;
++
++	if (!ravyn_rootless_protection_active() || (flags & MAP_SHARED) == 0 ||
++	    FILEGLOB_DTYPE(fg) != DTYPE_VNODE) {
++		return 0;
++	}
++	/* mmap() holds an iocount on this fileglob's vnode across this hook. */
++	error = ravyn_vnode_is_restricted((vnode_t)fg->fg_data, &vnode_flags);
++	if (error != 0) {
++		return error;
++	}
++	if ((vnode_flags & SF_RESTRICTED) == 0) {
++		return 0;
++	}
++	/* Prevent a read-only shared mapping being upgraded by mprotect(). */
++	*maxprot &= ~VM_PROT_WRITE;
++	return (prot & VM_PROT_WRITE) != 0 ? EPERM : 0;
++}
++
+ static SECURITY_READ_ONLY_EARLY(struct mac_policy_ops) ravyn_rootless_ops = {
+ 	.mpo_policy_syscall = ravyn_rootless_policy_syscall,
++	.mpo_file_check_mmap = ravyn_file_check_mmap,
++	.mpo_vnode_check_create = ravyn_vnode_check_create,
++	.mpo_vnode_check_clone = ravyn_vnode_check_clone,
++	.mpo_vnode_check_deleteextattr = ravyn_vnode_check_deleteextattr,
++	.mpo_vnode_check_exchangedata = ravyn_vnode_check_exchangedata,
++	.mpo_vnode_check_link = ravyn_vnode_check_namespace,
++	.mpo_vnode_check_open = ravyn_vnode_check_open,
++	.mpo_vnode_check_rename = ravyn_vnode_check_rename,
++	.mpo_vnode_check_setacl = ravyn_vnode_check_setacl,
++	.mpo_vnode_check_setattrlist = ravyn_vnode_check_setattrlist,
++	.mpo_vnode_check_setextattr = ravyn_vnode_check_setextattr,
++	.mpo_vnode_check_setflags = ravyn_vnode_check_setflags,
++	.mpo_vnode_check_setmode = ravyn_vnode_check_setmode,
++	.mpo_vnode_check_setowner = ravyn_vnode_check_setowner,
++	.mpo_vnode_check_setutimes = ravyn_vnode_check_setutimes,
++	.mpo_vnode_check_truncate = ravyn_vnode_check_write,
++	.mpo_vnode_check_unlink = ravyn_vnode_check_namespace,
++	.mpo_vnode_check_uipc_bind = ravyn_vnode_check_create,
+ 	.mpo_vnode_check_write = ravyn_vnode_check_write,
+ };
+ 

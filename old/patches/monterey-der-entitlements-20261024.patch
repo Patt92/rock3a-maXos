@@ -1,0 +1,232 @@
+--- a/Kernel/xnu/bsd/sys/codesign.h
++++ b/Kernel/xnu/bsd/sys/codesign.h
+@@ -59,6 +59,7 @@
+ #define CS_OPS_CLEARPLATFORM 13 /* clear platform binary status (DEVELOPMENT-only) */
+ #define CS_OPS_TEAMID       14  /* get team id */
+ #define CS_OPS_CLEAR_LV     15  /* clear the library validation flag */
++#define CS_OPS_DER_ENTITLEMENTS_BLOB 16 /* get signed DER entitlements blob */
+ 
+ #define CS_MAX_TEAMID_LEN       64
+ 
+@@ -125,6 +126,7 @@
+ int csproc_hardened_runtime(struct proc* p);
+ 
+ int             csblob_get_entitlements(struct cs_blob *, void **, size_t *);
++int             csblob_get_der_entitlements(struct cs_blob *, void **, size_t *);
+ 
+ const CS_GenericBlob *
+     csblob_find_blob(struct cs_blob *, uint32_t, uint32_t);
+--- a/Kernel/xnu/osfmk/kern/cs_blobs.h
++++ b/Kernel/xnu/osfmk/kern/cs_blobs.h
+@@ -90,6 +90,7 @@
+ 	CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0, /* embedded form of signature data */
+ 	CSMAGIC_EMBEDDED_SIGNATURE_OLD = 0xfade0b02,    /* XXX */
+ 	CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xfade7171,     /* embedded entitlements */
++	CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xfade7172, /* DER encoded entitlements */
+ 	CSMAGIC_DETACHED_SIGNATURE = 0xfade0cc1, /* multi-arch collection of embedded signatures */
+ 	CSMAGIC_BLOBWRAPPER = 0xfade0b01,       /* CMS Signature, among other things */
+ 
+@@ -104,6 +105,7 @@
+ 	CSSLOT_RESOURCEDIR = 3,
+ 	CSSLOT_APPLICATION = 4,
+ 	CSSLOT_ENTITLEMENTS = 5,
++	CSSLOT_DER_ENTITLEMENTS = 7,
+ 
+ 	CSSLOT_ALTERNATE_CODEDIRECTORIES = 0x1000, /* first alternate CodeDirectory, if any */
+ 	CSSLOT_ALTERNATE_CODEDIRECTORY_MAX = 5,         /* max number of alternate CD slots */
+--- a/Kernel/xnu/bsd/kern/kern_proc.c
++++ b/Kernel/xnu/bsd/kern/kern_proc.c
+@@ -2327,6 +2327,7 @@
+ 	case CS_OPS_CDHASH:
+ 	case CS_OPS_PIDOFFSET:
+ 	case CS_OPS_ENTITLEMENTS_BLOB:
++	case CS_OPS_DER_ENTITLEMENTS_BLOB:
+ 	case CS_OPS_IDENTITY:
+ 	case CS_OPS_BLOB:
+ 	case CS_OPS_TEAMID:
+@@ -2496,6 +2497,30 @@
+ 		}
+ 
+ 		error = csops_copy_token(start, length, usize, uaddr);
++		break;
++	}
++	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
++		void *start;
++		size_t length;
++		struct cs_blob *blob;
++
++		/* Keep the existing audit-token, MAC and process-validity checks. */
++		proc_lock(pt);
++		if ((pt->p_csflags & (CS_VALID | CS_DEBUGGED)) == 0) {
++			proc_unlock(pt);
++			error = EINVAL;
++			break;
++		}
++		blob = csproc_get_blob(pt);
++		proc_unlock(pt);
++		if (blob == NULL) {
++			error = EBADEXEC;
++			break;
++		}
++		error = csblob_get_der_entitlements(blob, &start, &length);
++		if (error == 0) {
++			error = csops_copy_token(start, length, usize, uaddr);
++		}
+ 		break;
+ 	}
+ 	case CS_OPS_MARKRESTRICT:
+--- a/Kernel/xnu/bsd/kern/ubc_subr.c
++++ b/Kernel/xnu/bsd/kern/ubc_subr.c
+@@ -524,6 +524,7 @@
+ 		const CS_SuperBlob *sb;
+ 		uint32_t n, count;
+ 		const CS_CodeDirectory *best_cd = NULL;
++		const CS_GenericBlob *der_entitlements = NULL;
+ 		unsigned int best_rank = 0;
+ #if PLATFORM_WatchOS
+ 		const CS_CodeDirectory *sha1_cd = NULL;
+@@ -601,6 +602,12 @@
+ 					return EBADEXEC;
+ 				}
+ 				*rentitlements = subBlob;
++			} else if (type == CSSLOT_DER_ENTITLEMENTS) {
++				if (ntohl(subBlob->magic) != CSMAGIC_EMBEDDED_DER_ENTITLEMENTS ||
++				    der_entitlements != NULL) {
++					return EBADEXEC;
++				}
++				der_entitlements = subBlob;
+ 			}
+ 		}
+ 
+@@ -747,6 +754,60 @@
+ 		entitlements = csblob->csb_entitlements_blob;
+ 	}
+ 	embedded_hash = find_special_slot(code_dir, csblob->csb_hashtype->cs_size, CSSLOT_ENTITLEMENTS);
++
++	if (embedded_hash == NULL) {
++		if (entitlements) {
++			return EBADEXEC;
++		}
++		return 0;
++	} else if (entitlements == NULL) {
++		if (memcmp(embedded_hash, cshash_zero, csblob->csb_hashtype->cs_size) != 0) {
++			return EBADEXEC;
++		} else {
++			return 0;
++		}
++	}
++
++	csblob->csb_hashtype->cs_init(&context);
++	csblob->csb_hashtype->cs_update(&context, entitlements, ntohl(entitlements->length));
++	csblob->csb_hashtype->cs_final(computed_hash, &context);
++
++	if (memcmp(computed_hash, embedded_hash, csblob->csb_hashtype->cs_size) != 0) {
++		return EBADEXEC;
++	}
++
++	*out_start = __DECONST(void *, entitlements);
++	*out_length = ntohl(entitlements->length);
++
++	return 0;
++}
++
++/* Monterey read-only ABI; validate the DER blob against signed slot 7. */
++int
++csblob_get_der_entitlements(struct cs_blob *csblob, void **out_start, size_t *out_length)
++{
++	uint8_t computed_hash[CS_HASH_MAX_SIZE];
++	const CS_GenericBlob *entitlements;
++	const CS_CodeDirectory *code_dir;
++	const uint8_t *embedded_hash;
++	union cs_hash_union context;
++
++	*out_start = NULL;
++	*out_length = 0;
++
++	if (csblob->csb_hashtype == NULL || csblob->csb_hashtype->cs_digest_size > sizeof(computed_hash)) {
++		return EBADEXEC;
++	}
++
++	code_dir = csblob->csb_cd;
++
++	if ((csblob->csb_flags & CS_VALID) == 0) {
++		entitlements = NULL;
++	} else {
++		entitlements = csblob_find_blob(csblob, CSSLOT_DER_ENTITLEMENTS,
++		    CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
++	}
++	embedded_hash = find_special_slot(code_dir, csblob->csb_hashtype->cs_size, CSSLOT_DER_ENTITLEMENTS);
+ 
+ 	if (embedded_hash == NULL) {
+ 		if (entitlements) {
+@@ -3080,7 +3141,7 @@
+ {
+ 	const CS_CodeDirectory  *old_cd, *cd;
+ 	CS_CodeDirectory        *new_cd;
+-	const CS_GenericBlob *entitlements;
++	const CS_GenericBlob *entitlements, *der_entitlements;
+ 	vm_offset_t     new_blob_addr;
+ 	vm_size_t       new_blob_size;
+ 	vm_size_t       new_cdsize;
+@@ -3088,6 +3149,8 @@
+ 	int                             error;
+ 
+ 	old_cd = blob->csb_cd;
++	der_entitlements = csblob_find_blob_bytes((const uint8_t *)blob->csb_mem_kaddr,
++	    blob->csb_mem_size, CSSLOT_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
+ 
+ 	new_cdsize = optional_new_cd_size != 0 ? optional_new_cd_size : htonl(old_cd->length);
+ 
+@@ -3099,6 +3162,10 @@
+ 		/* We need to add a slot for the entitlements */
+ 		new_blob_size += sizeof(CS_BlobIndex);
+ 		new_blob_size += ntohl(blob->csb_entitlements_blob->length);
++	}
++
++	if (der_entitlements) {
++		new_blob_size += sizeof(CS_BlobIndex) + ntohl(der_entitlements->length);
+ 	}
+ 
+ 	kr = ubc_cs_blob_allocate(&new_blob_addr, &new_blob_size);
+@@ -3115,23 +3182,28 @@
+ 	new_superblob = (CS_SuperBlob *)new_blob_addr;
+ 	new_superblob->magic = htonl(CSMAGIC_EMBEDDED_SIGNATURE);
+ 	new_superblob->length = htonl((uint32_t)new_blob_size);
+-	if (blob->csb_entitlements_blob) {
+-		vm_size_t                       ent_offset, cd_offset;
+-
+-		cd_offset  = sizeof(CS_SuperBlob) + 2 * sizeof(CS_BlobIndex);
+-		ent_offset = cd_offset +  new_cdsize;
+-
+-		new_superblob->count = htonl(2);
++	if (blob->csb_entitlements_blob || der_entitlements) {
++		uint32_t count = 1 + (blob->csb_entitlements_blob != NULL) + (der_entitlements != NULL);
++		vm_size_t cd_offset = sizeof(CS_SuperBlob) + count * sizeof(CS_BlobIndex);
++		vm_size_t offset = cd_offset + new_cdsize;
++		uint32_t index = 1;
++		new_superblob->count = htonl(count);
+ 		new_superblob->index[0].type = htonl(CSSLOT_CODEDIRECTORY);
+ 		new_superblob->index[0].offset = htonl((uint32_t)cd_offset);
+-		new_superblob->index[1].type = htonl(CSSLOT_ENTITLEMENTS);
+-		new_superblob->index[1].offset = htonl((uint32_t)ent_offset);
+-
+-		memcpy((void *)(new_blob_addr + ent_offset), blob->csb_entitlements_blob, ntohl(blob->csb_entitlements_blob->length));
+-
++		if (blob->csb_entitlements_blob) {
++			vm_size_t size = ntohl(blob->csb_entitlements_blob->length);
++			new_superblob->index[index].type = htonl(CSSLOT_ENTITLEMENTS);
++			new_superblob->index[index++].offset = htonl((uint32_t)offset);
++			memcpy((void *)(new_blob_addr + offset), blob->csb_entitlements_blob, size);
++			offset += size;
++		}
++		if (der_entitlements) {
++			new_superblob->index[index].type = htonl(CSSLOT_DER_ENTITLEMENTS);
++			new_superblob->index[index].offset = htonl((uint32_t)offset);
++			memcpy((void *)(new_blob_addr + offset), der_entitlements, ntohl(der_entitlements->length));
++		}
+ 		new_cd = (CS_CodeDirectory *)(new_blob_addr + cd_offset);
+ 	} else {
+-		// Blob is the code directory, directly.
+ 		new_cd = (CS_CodeDirectory *)new_blob_addr;
+ 	}
+ 

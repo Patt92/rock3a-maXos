@@ -1,0 +1,2846 @@
+diff --git a/BSD/share/mk/rvn.kext.mk b/BSD/share/mk/rvn.kext.mk
+index 2be083689..b6a838338 100644
+--- a/BSD/share/mk/rvn.kext.mk
++++ b/BSD/share/mk/rvn.kext.mk
+@@ -14,9 +14,13 @@ SDKROOT = ${RAVYN_SDKROOT}
+ SRCS += kmod_info.c
+ OBJS = ${SRCS:C/\..*$/.o/}
+ 
+-CFLAGS += -DKERNEL --sysroot=${SDKROOT} -I${SDKROOT}/usr/include \
++CFLAGS += -DKERNEL --sysroot=${SDKROOT} \
++	-I${SDKROOT}/System/Library/Frameworks/Kernel.framework/Headers \
++	-I${SDKROOT}/usr/include \
+ 	-I${SDKROOT}/usr/local/include -I${SDKROOT}/usr/local/include/kernel
+-CXXFLAGS += -fapple-kext ${CFLAGS}
++# Keep kernel destructor sections; LLVM otherwise rewrites them to userland atexit.
++CXXFLAGS += -fapple-kext -fno-use-cxa-atexit \
++	-mllvm -disable-atexit-based-global-dtor-lowering ${CFLAGS}
+ LDFLAGS += -nostdlib -Wl,-bundle -Wl,-undefined,dynamic_lookup \
+ 	-Wl,-kext -Wl,-segalign,0x1000
+ 
+@@ -59,7 +63,7 @@ all: ${_KEXT_LIB}
+ ${_KEXT_FOLDER}:
+ 	mkdir -p ${.TARGET}/Contents/MacOS
+ 
+-${_KEXT_FOLDER}/Contents/Info.plist: ${.CURDIR}/${INFO_PLIST}
++${_KEXT_FOLDER}/Contents/Info.plist: ${_KEXT_FOLDER} ${.CURDIR}/${INFO_PLIST}
+ 	sed -e 's/@BUNDLE_IDENTIFIER@/${BUNDLE_IDENTIFIER}/' \
+ 	    -e 's/@BUNDLE_VERSION@/${BUNDLE_VERSION}/' \
+ 	    ${.CURDIR}/${INFO_PLIST} >${.TARGET}
+@@ -73,7 +77,7 @@ ${_KEXT_LIB}: ${SDKROOT}/usr/local/lib/kernel/libkmod.a
+ .endif
+ 
+ kmod_info.c: ${.OBJDIR}/kmod_info.c
+-${.OBJDIR}/kmod_info.c:
++${.OBJDIR}/kmod_info.c: ${.MAKE.MAKEFILES}
+ 	(echo '#include <mach/kmod.h>'; \
+ 	 echo 'extern kern_return_t _start(kmod_info_t *ki, void *data);'; \
+ 	 echo 'extern kern_return_t _stop(kmod_info_t *ki, void *data);'; \
+diff --git a/Kernel/Extensions/AppleFileSystemDriver/AppleFileSystemDriver.cpp b/Kernel/Extensions/AppleFileSystemDriver/AppleFileSystemDriver.cpp
+index 4cd31d519..67d2b6fa9 100644
+--- a/Kernel/Extensions/AppleFileSystemDriver/AppleFileSystemDriver.cpp
++++ b/Kernel/Extensions/AppleFileSystemDriver/AppleFileSystemDriver.cpp
+@@ -275,12 +275,14 @@ AppleFileSystemDriver::mediaNotificationHandler(
+         
+         // only IOMedia's with content hints are interesting
+         contentHint = OSDynamicCast( OSString, media->getProperty(kIOMediaContentHintKey) );
+-        if (contentHint == NULL)  break;
+-        contentStr = contentHint->getCStringNoCopy();
+-        if (contentStr == NULL)  break;
++        // Whole raw HFS media has no partition-scheme content hint. Probe its
++        // real volume header instead of depending on a fabricated partition.
++        contentStr = contentHint ? contentHint->getCStringNoCopy() : "";
++        if (contentStr == NULL) contentStr = "";
+         
+         // probe based on content hint
+-        if ( strcmp(contentStr, "Apple_HFS" ) == 0 ||
++        if ( (!contentStr[0] && media->isWhole()) ||
++             strcmp(contentStr, "Apple_HFS" ) == 0 ||
+              strcmp(contentStr, "Apple_HFSX" ) == 0 ||
+              strcmp(contentStr, "Apple_Boot" ) == 0 ||
+              strcmp(contentStr, "Apple_Recovery" ) == 0 ||
+diff --git a/Kernel/Extensions/AppleFileSystemDriver/Info.plist b/Kernel/Extensions/AppleFileSystemDriver/Info.plist
+index 8da68355d..ec246fda4 100644
+--- a/Kernel/Extensions/AppleFileSystemDriver/Info.plist
++++ b/Kernel/Extensions/AppleFileSystemDriver/Info.plist
+@@ -88,6 +88,12 @@
+ 						<key>Leaf</key>
+ 						<true/>
+ 					</dict>
++					<dict>
++						<key>Whole</key>
++						<true/>
++						<key>Leaf</key>
++						<true/>
++					</dict>
+ 				</array>
+ 			</dict>
+ 		</dict>
+diff --git a/Kernel/Extensions/AppleIntelPIIXATA/Info.plist b/Kernel/Extensions/AppleIntelPIIXATA/Info.plist
+index f3f152255..36101ca08 100644
+--- a/Kernel/Extensions/AppleIntelPIIXATA/Info.plist
++++ b/Kernel/Extensions/AppleIntelPIIXATA/Info.plist
+@@ -174,6 +174,23 @@
+ 			<key>Supported Transfer Modes</key>
+ 			<string>0x00061d</string>
+ 		</dict>
++		<key>PIIX4 ATA Controller</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.apple.driver.AppleIntelPIIXATA</string>
++			<key>Controller Name</key>
++			<string>PIIX4</string>
++			<key>IOClass</key>
++			<string>AppleIntelPIIXATARoot</string>
++			<key>IOPCIPrimaryMatch</key>
++			<string>0x71118086</string>
++			<key>IOProbeScore</key>
++			<integer>2000</integer>
++			<key>IOProviderClass</key>
++			<string>IOPCIDevice</string>
++			<key>Supported Transfer Modes</key>
++			<string>0x00061d</string>
++		</dict>
+ 		<key>Parallel ATA Channel Driver</key>
+ 		<dict>
+ 			<key>CFBundleIdentifier</key>
+diff --git a/Kernel/Extensions/ApplePS2Controller/ApplePS2Controller.cpp b/Kernel/Extensions/ApplePS2Controller/ApplePS2Controller.cpp
+index 789a808b3..d1767afdd 100644
+--- a/Kernel/Extensions/ApplePS2Controller/ApplePS2Controller.cpp
++++ b/Kernel/Extensions/ApplePS2Controller/ApplePS2Controller.cpp
+@@ -201,6 +201,7 @@ void ApplePS2Controller::free(void)
+ 
+ bool ApplePS2Controller::start(IOService * provider)
+ {
++  kprintf("ApplePS2Controller: start\n");
+   //
+   // The driver has been instructed to start.  Allocate all our resources.
+   //
+@@ -230,9 +231,11 @@ bool ApplePS2Controller::start(IOService * provider)
+   // port routines directly, since no other thread will conflict with us.
+   //
+ 
++  kprintf("ApplePS2Controller: configuring controller\n");
+   UInt8 commandByte;
+   writeCommandPort(kCP_GetCommandByte);
+   commandByte  =  readDataPort(kDT_Keyboard);
++  IOLog("ApplePS2Controller: firmware command byte 0x%02x\n", commandByte);
+   commandByte &= ~(kCB_EnableMouseIRQ | kCB_DisableMouseClock);
+   writeCommandPort(kCP_SetCommandByte);
+   writeDataPort(commandByte);
+@@ -249,6 +252,7 @@ bool ApplePS2Controller::start(IOService * provider)
+   // the work loop.
+   //
+ 
++  kprintf("ApplePS2Controller: draining controller\n");
+   while ( inb(kCommandPort) & kOutputReady )
+   {
+     IODelay(kDataDelay);
+@@ -260,6 +264,7 @@ bool ApplePS2Controller::start(IOService * provider)
+   // Use a spin lock to protect the client async request queue.
+   //
+ 
++  kprintf("ApplePS2Controller: creating work loop\n");
+   _requestQueueLock = IOSimpleLockAlloc();
+   if (!_requestQueueLock) goto fail;
+ 
+@@ -317,6 +322,7 @@ bool ApplePS2Controller::start(IOService * provider)
+   // and should they exist, will attach themselves to the nub as clients.
+   //
+ 
++  kprintf("ApplePS2Controller: creating keyboard device\n");
+   _keyboardDevice = new ApplePS2KeyboardDevice;
+ 
+   if ( !_keyboardDevice               ||
+@@ -329,6 +335,7 @@ bool ApplePS2Controller::start(IOService * provider)
+        !_mouseDevice->init()       ||
+        !_mouseDevice->attach(this) )  goto fail;
+ 
++  kprintf("ApplePS2Controller: publishing devices\n");
+   gApplePS2Controller = this;
+ 
+   _keyboardDevice->registerService();
+diff --git a/Kernel/Extensions/ApplePS2Controller/ApplePS2Keyboard.cpp b/Kernel/Extensions/ApplePS2Controller/ApplePS2Keyboard.cpp
+index d3b189153..96609f426 100644
+--- a/Kernel/Extensions/ApplePS2Controller/ApplePS2Keyboard.cpp
++++ b/Kernel/Extensions/ApplePS2Controller/ApplePS2Keyboard.cpp
+@@ -116,6 +116,8 @@ void ApplePS2Keyboard::stop(IOService * provider)
+ void ApplePS2Keyboard::interruptOccurred(void * target, UInt8 data)
+ {
+     ApplePS2Keyboard * self = (ApplePS2Keyboard *)target;
++    static unsigned logged = 0;
++    if (logged++ < 8) IOLog("ApplePS2Keyboard: input byte 0x%02x\n", data);
+ 
+     if (data == kSC_Extend) {        /* 0xE0 prefix */
+         self->_extendCount = true;
+diff --git a/Kernel/Extensions/ApplePS2Controller/Info.plist b/Kernel/Extensions/ApplePS2Controller/Info.plist
+index 601e92088..f04c13a66 100644
+--- a/Kernel/Extensions/ApplePS2Controller/Info.plist
++++ b/Kernel/Extensions/ApplePS2Controller/Info.plist
+@@ -35,7 +35,7 @@
+ 			<key>IOProviderClass</key>
+ 			<string>IOPlatformDevice</string>
+ 		</dict>
+-                <key>ApplePS2Keyboard</key>
++		<key>ApplePS2Keyboard</key>
+ 		<dict>
+ 			<key>CFBundleIdentifier</key>
+ 			<string>com.apple.driver.ApplePS2Controller</string>
+@@ -44,6 +44,15 @@
+ 			<key>IOProviderClass</key>
+ 			<string>ApplePS2KeyboardDevice</string>
+ 		</dict>
++		<key>ApplePS2Mouse</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.apple.driver.ApplePS2Controller</string>
++			<key>IOClass</key>
++			<string>ApplePS2Mouse</string>
++			<key>IOProviderClass</key>
++			<string>ApplePS2MouseDevice</string>
++		</dict>
+ 	</dict>
+ 	<key>NSHumanReadableCopyright</key>
+ 	<string>Copyright © 2018 PureDarwin.</string>
+@@ -51,8 +60,8 @@
+ 	<string>1.1.0</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+-                <key>com.apple.iokit.IOHIDFamily</key>
+-                <string>1.5.2</string>
++		<key>com.apple.iokit.IOHIDFamily</key>
++		<string>1.5.2</string>
+ 		<key>com.apple.kpi.iokit</key>
+ 		<string>1.1</string>
+ 		<key>com.apple.kpi.libkern</key>
+diff --git a/Kernel/Extensions/ApplePS2Controller/Makefile b/Kernel/Extensions/ApplePS2Controller/Makefile
+index 79e4e2462..ed6116ec6 100644
+--- a/Kernel/Extensions/ApplePS2Controller/Makefile
++++ b/Kernel/Extensions/ApplePS2Controller/Makefile
+@@ -9,12 +9,15 @@ KERNEL_PRIVATE = yes
+ SRCS =  ApplePS2Controller.cpp \
+         ApplePS2KeyboardDevice.cpp \
+         ApplePS2MouseDevice.cpp \
+-        ApplePS2Keyboard.cpp
++        ApplePS2Keyboard.cpp \
++        ApplePS2Mouse.cpp \
++        VMwarePointer.cpp
+ 
+ CFLAGS += -I${.CURDIR}/../../xnu/iokit -I${.CURDIR}/../../xnu/osfmk \
+ 	-I${.CURDIR}/../../xnu/bsd -I${.CURDIR}/../../xnu/libkern \
+ 	-I${.OBJDIR}/../../xnu/EXPORT_HDRS/osfmk \
+         -I${.CURDIR:H}/IOHIDFamily/IOHIDSystem \
++        -I${.CURDIR:H}/IOGraphics/IOGraphicsFamily \
+ 	-mmacos-version-min=${MACOS_VERSION_MIN} \
+ 	-Wno-implicit-int-conversion -Wno-sign-conversion -Wno-cast-qual
+ CXXFLAGS += -std=c++11 ${CFLAGS}
+diff --git a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
+index 5e92e4186..ab8fc761e 100644
+--- a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
++++ b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
+@@ -26,6 +26,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/assert.h>
+ #include <IOKit/system.h>
++#include <IOKit/rtc/IORTCController.h>
+ #include <IOKit/IORegistryEntry.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/platform/ApplePlatformExpert.h>
+@@ -44,39 +45,45 @@ extern "C" {
+ 
+ #include "ACPIPlatformExpert.h"
+ 
++#ifndef RAVYN_APPLE_ACPI_INTERFACE
+ const IORegistryPlane * gIOACPIPlane           = 0;
+ const OSSymbol *        gIOACPIHardwareIDKey   = 0;
+ const OSSymbol *        gIOACPIUniqueIDKey     = 0;
+ const OSSymbol *        gIOACPIAddressKey      = 0;
+ const OSSymbol *        gIOACPIDeviceStatusKey = 0;
++#endif
+ 
+ extern "C" void lapic_end_of_interrupt( void );
+ 
+ static IOLock *ResourceLock;
+ 
+-static IOACPIPlatformExpertGlobals gIOACPIPlatformExpertGlobals;
++static RavynACPIPlatformGlobals gRavynACPIPlatformGlobals;
+ 
+-IOACPIPlatformExpertGlobals::IOACPIPlatformExpertGlobals()
++RavynACPIPlatformGlobals::RavynACPIPlatformGlobals()
+ {
++#ifndef RAVYN_APPLE_ACPI_INTERFACE
+     gIOACPIPlane           = IORegistryEntry::makePlane("IOACPIPlane");
+     gIOACPIHardwareIDKey   = OSSymbol::withCString("_HID");
+     gIOACPIUniqueIDKey     = OSSymbol::withCString("_UID");
+     gIOACPIAddressKey      = OSSymbol::withCString("_ADR");
+     gIOACPIDeviceStatusKey = OSSymbol::withCString("_STA");
++#endif
+     ResourceLock = IOLockAlloc();
+     isInitialized = false;
+ }
+ 
+-IOACPIPlatformExpertGlobals::~IOACPIPlatformExpertGlobals()
++RavynACPIPlatformGlobals::~RavynACPIPlatformGlobals()
+ {
+     if (ResourceLock) IOLockFree(ResourceLock);
++#ifndef RAVYN_APPLE_ACPI_INTERFACE
+     if (gIOACPIHardwareIDKey)   gIOACPIHardwareIDKey->release();
+     if (gIOACPIUniqueIDKey)     gIOACPIUniqueIDKey->release();
+     if (gIOACPIAddressKey)      gIOACPIAddressKey->release();
+     if (gIOACPIDeviceStatusKey) gIOACPIDeviceStatusKey->release();
++#endif
+ }
+ 
+-bool IOACPIPlatformExpertGlobals::isValid() const
++bool RavynACPIPlatformGlobals::isValid() const
+ {
+     return ( gIOACPIPlane           &&
+              gIOACPIHardwareIDKey   &&
+@@ -87,17 +94,17 @@ bool IOACPIPlatformExpertGlobals::isValid() const
+ 
+ #pragma mark -
+ 
+-#define super IOPlatformExpert
++#define super RAVYN_ACPI_SUPER
+ 
+-OSDefineMetaClassAndStructors(ACPIPlatformExpert, IOPlatformExpert);
++OSDefineMetaClassAndStructors(ACPIPlatformExpert, RAVYN_ACPI_SUPER);
+ 
+ IOService *ACPIPlatformExpert::probe(IOService *provider, SInt32 *score) {
+-    if (gIOACPIPlatformExpertGlobals.isInitialized) {
++    if (gRavynACPIPlatformGlobals.isInitialized) {
+         PE_Log("ACPIPlatformExpert::probe called more than once!");
+         return NULL;
+     }
+     if (score != 0) *score = 10000;
+-    gIOACPIPlatformExpertGlobals.isInitialized = true;
++    gRavynACPIPlatformGlobals.isInitialized = true;
+     return this;
+ }
+ 
+@@ -111,6 +118,35 @@ bool ACPIPlatformExpert::init(OSDictionary *properties) {
+     return true;
+ }
+ 
++// The calendar reads time through the platform expert, not directly through
++// the IORTC resource. Forward to the actual RTC published by its driver.
++// IOKitInitializeTime waits for that resource before calendar initialization.
++static IORTC *copyPlatformRTC(void)
++{
++    IOService *resources = IOService::getResourceService();
++    OSObject *object = resources ? resources->copyProperty("IORTC") : NULL;
++    IORTC *rtc = OSDynamicCast(IORTC, object);
++    if (!rtc && object) object->release();
++    return rtc; // Owns the copyProperty reference when the cast succeeded.
++}
++
++long ACPIPlatformExpert::getGMTTimeOfDay(void)
++{
++    IORTC *rtc = copyPlatformRTC();
++    if (!rtc) return 0;
++    long seconds = rtc->getGMTTimeOfDay();
++    rtc->release();
++    return seconds;
++}
++
++void ACPIPlatformExpert::setGMTTimeOfDay(long seconds)
++{
++    IORTC *rtc = copyPlatformRTC();
++    if (!rtc) return;
++    rtc->setGMTTimeOfDay(seconds);
++    rtc->release();
++}
++
+ IOService *
+ ACPIPlatformExpert::createNub(OSDictionary *dict) {
+     IOService *nub = 0;
+@@ -122,7 +158,7 @@ ACPIPlatformExpert::createNub(OSDictionary *dict) {
+         if (nub)
+             nub->init(dict);
+     } else {
+-        nub = super::createNub(dict);
++        nub = IOPlatformExpert::createNub(dict);
+     }
+     if (osName)
+         nub->setName(osName->getCStringNoCopy());
+@@ -319,7 +355,7 @@ bool ACPIPlatformExpert::configure(IOService *provider) {
+     OSDictionary *dict;
+     IOService * nub;
+ 
+-    if (!super::configure(provider)) return false;
++    if (!IOPlatformExpert::configure(provider)) return false;
+ 
+     parseACPI(this);
+     return true;
+@@ -679,7 +715,7 @@ IOReturn ACPIPlatformExpert::handleInterrupt(void *refCon, IOService *nub, int s
+         OSObject *obj;
+         while ((obj = iter->getNextObject()) != NULL) {
+             IOService *io = OSDynamicCast(IOService, obj);
+-            if (io && !strcmp("io-apic@0", io->getName())) {
++            if (io && _interruptControllerName->isEqualTo(io->getName())) {
+                 OSIterator *subiter = io->getChildIterator(gIOServicePlane);
+                 _apic = OSDynamicCast(AppleAPICInterruptController, subiter->getNextObject());
+                 subiter->release();
+diff --git a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.h b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.h
+index b2ed87411..4c51e682d 100644
+--- a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.h
++++ b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.h
+@@ -27,6 +27,12 @@
+ #define _IOKIT_APPLEI386PLATFORM_H
+ 
+ #include <IOKit/IOPlatformExpert.h>
++#ifdef RAVYN_APPLE_ACPI_INTERFACE
++#include "include/apple-acpi/IOACPIPlatformExpert.h"
++#define RAVYN_ACPI_SUPER IOACPIPlatformExpert
++#else
++#define RAVYN_ACPI_SUPER IOPlatformExpert
++#endif
+ #include <IOKit/acpi/IOACPIPlatformDevice.h>
+ #include <IOKit/acpi/IOACPITypes.h>
+ 
+@@ -95,15 +101,15 @@ enum {
+ 	kSystemIRQCount = 128
+ };
+ 
+-class IOACPIPlatformExpertGlobals {
++class RavynACPIPlatformGlobals {
+ public:
+     bool isInitialized;
+-    IOACPIPlatformExpertGlobals();
+-    ~IOACPIPlatformExpertGlobals();
++    RavynACPIPlatformGlobals();
++    ~RavynACPIPlatformGlobals();
+     inline bool isValid() const;
+ };
+ 
+-class ACPIPlatformExpert : public IOPlatformExpert {
++class ACPIPlatformExpert : public RAVYN_ACPI_SUPER {
+     OSDeclareDefaultStructors(ACPIPlatformExpert)
+     friend class IOACPIPlatformDevice;
+ 
+@@ -202,6 +208,8 @@ public:
+     virtual bool setNubInterruptVectors(IOService *nub, const UInt32 vectors[], UInt32 vectorCount);
+     virtual bool setNubInterruptVector(IOService *nub, UInt32 vector);
+     virtual IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
++    virtual long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++    virtual void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+     virtual bool getModelName(char *name, int maxLengh) APPLE_KEXT_OVERRIDE;
+     virtual bool getMachineName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
+     virtual void setupAPIC(IOService *nub);
+diff --git a/Kernel/Extensions/IOACPIFamily/Makefile b/Kernel/Extensions/IOACPIFamily/Makefile
+index 441ead6fa..ae186163d 100644
+--- a/Kernel/Extensions/IOACPIFamily/Makefile
++++ b/Kernel/Extensions/IOACPIFamily/Makefile
+@@ -1,8 +1,15 @@
+ MK_WERROR = no
+ SUBDIR =
++ACPI_COMPONENT ?= combined
++.if ${ACPI_COMPONENT} == "platform"
++KEXT = RavynACPIPlatform
++INFO_PLIST = Info-PlatformOnly.plist
++BUNDLE_IDENTIFIER = com.ravynos.driver.ACPIPlatform
++.else
+ KEXT = IOACPIFamily
+-INFO_PLIST = Info.plist
+-BUNDLE_IDENTIFIER = com.apple.iokit.IOACPIFamily
++.endif
++INFO_PLIST ?= Info.plist
++BUNDLE_IDENTIFIER ?= com.apple.iokit.IOACPIFamily
+ BUNDLE_VERSION = 1.0.0
+ KERNEL_PRIVATE = yes
+ 
+@@ -14,6 +21,10 @@ SRCS = ACPIRTC.cpp \
+ 	IOACPIPlatformDevice.cpp \
+ 	util.cpp
+ 
++.if ${ACPI_COMPONENT} == "platform"
++SRCS := ${SRCS:NIOACPIPlatformDevice.cpp}
++.endif
++
+ CFLAGS = -Wno-implicit-int-conversion -Wno-sign-conversion \
+ 	-I${.CURDIR}/include \
+ 	-I${ROOT_SOURCE_DIR}/Kernel/xnu/iokit \
+@@ -28,6 +39,10 @@ CFLAGS = -Wno-implicit-int-conversion -Wno-sign-conversion \
+ 	-I${.CURDIR:H}/RavynAHCIPort \
+ 	-I${.CURDIR:H}/ApplePS2Controller
+ 
++.if ${ACPI_COMPONENT} == "platform"
++CFLAGS += -DRAVYN_APPLE_ACPI_INTERFACE=1
++.endif
++
+ LDFLAGS = -mmacos-version-min=${MACOS_VERSION_MIN} --sysroot=${RAVYN_SDKROOT} \
+ 	-fuse-ld=${LD}
+ 
+diff --git a/Kernel/Extensions/IOACPIFamily/util.cpp b/Kernel/Extensions/IOACPIFamily/util.cpp
+index 6a72f7db0..86b70e6f6 100644
+--- a/Kernel/Extensions/IOACPIFamily/util.cpp
++++ b/Kernel/Extensions/IOACPIFamily/util.cpp
+@@ -209,6 +209,16 @@ ACPIPlatformExpert::parseAPIC(void * table, IOService * nub)
+                                 OSNumber::withNumber(apic->address, 32));
+ 
+                 sprintf(buf, "io-apic@%d", apic->io_apic_id);
++                // ISA interrupt sources belong to the IOAPIC whose GSI range
++                // starts at zero. Its firmware ID need not be zero (VMware
++                // uses ID 2 with this guest's two virtual CPUs).
++                if (apic->gsi_base == 0) {
++                    const OSSymbol *isaController = OSSymbol::withCString(buf);
++                    if (isaController) {
++                        if (_interruptControllerName) _interruptControllerName->release();
++                        _interruptControllerName = isaController;
++                    }
++                }
+                 dict->setObject("InterruptControllerName", OSSymbol::withCString(buf));
+                 dict->setObject("name", OSString::withCString(buf));
+                 dict->setObject("compatible", OSString::withCString("io-apic"));
+diff --git a/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp b/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
+index 12208b5bc..379ce2763 100644
+--- a/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
++++ b/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
+@@ -25,7 +25,7 @@
+ #include "IOGOPFramebuffer.h"
+ 
+ #define kDisplayModeID 1
+-#define kDepth         32 /* GOP is always 32 */
++#define kDepthIndex    0  /* One 32-bit pixel format, at depth index zero. */
+ 
+ #define DEBUG(x, ...) kprintf("IOGOPFramebuffer: " x, ##__VA_ARGS__)
+ 
+@@ -150,8 +150,9 @@ IOReturn
+ IOGOPFramebuffer::getCurrentDisplayMode(IODisplayModeID * displayMode,
+                                         IOIndex         * depth)
+ {
+-    *displayMode = kDisplayModeID;
+-    *depth = kDepth;
++    if (displayMode) *displayMode = kDisplayModeID;
++    if (depth) *depth = kDepthIndex;
++    DEBUG("current mode=%u depth-index=%u\n", kDisplayModeID, kDepthIndex);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -159,7 +160,8 @@ IOReturn
+ IOGOPFramebuffer::setDisplayMode(IODisplayModeID displayMode,
+                                  IOIndex depth)
+ {
+-    return kIOReturnSuccess;
++    return (displayMode == kDisplayModeID && depth == kDepthIndex)
++        ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+ }
+ 
+ IODeviceMemory *
+@@ -181,16 +183,17 @@ IOGOPFramebuffer::getInformationForDisplayMode(IODisplayModeID,
+     info->nominalHeight = height;
+     info->refreshRate   = 60 << 16;
+ 
+-    info->maxDepthIndex = kDepth;
++    info->maxDepthIndex = kDepthIndex;
+ 
+     return kIOReturnSuccess;
+ }
+ 
+ UInt64
+-IOGOPFramebuffer::getPixelFormatsForDisplayMode(IODisplayModeID,
+-                                                IOIndex)
++IOGOPFramebuffer::getPixelFormatsForDisplayMode(IODisplayModeID displayMode,
++                                                IOIndex depth)
+ {
+-    return (UInt64)(uintptr_t)getPixelFormats();
++    // Bit zero selects the first format returned by getPixelFormats().
++    return (displayMode == kDisplayModeID && depth == kDepthIndex) ? 1ULL : 0ULL;
+ }
+ 
+ IOItemCount
+diff --git a/Kernel/Extensions/IOGraphics/makefile b/Kernel/Extensions/IOGraphics/makefile
+index 4509a7ce3..4a05c6831 100644
+--- a/Kernel/Extensions/IOGraphics/makefile
++++ b/Kernel/Extensions/IOGraphics/makefile
+@@ -29,6 +29,7 @@ CFLAGS = -DKERNEL -DPRIVATE \
+         -Wno-implicit-int-conversion -Wno-sign-conversion \
+ 	-Wno-c++11-narrowing \
+         -I${.CURDIR}/IOGraphicsFamily \
++        -I${.CURDIR:H}/IOHIDFamily/IOHIDSystem \
+         -I${.CURDIR}/IOGraphicsFamily/IOKit/graphics/tl \
+ 	-I${ROOT_SOURCE_DIR}/Kernel/xnu/iokit \
+ 	-I${ROOT_SOURCE_DIR}/Kernel/xnu/osfmk \
+@@ -45,7 +46,23 @@ CFLAGS = -DKERNEL -DPRIVATE \
+ 	-I${ROOT_SOURCE_DIR}/Kernel/xnu/EXTERNAL_HEADERS
+ CFLAGS += -include${.CURDIR}/shims.h
+ 
+-#SUBDIR = IOGraphicsFamily IONDRVSupport
++# Keep the combined bootstrap driver available, but provide a proper family
++# and hardware-driver split for Apple's graphics clients and dependent kexts.
++GRAPHICS_COMPONENT ?= combined
++.if ${GRAPHICS_COMPONENT} == "family"
++KEXT = IOGraphicsFamily
++INFO_PLIST = IOGraphicsFamily/Info.plist
++BUNDLE_IDENTIFIER = com.apple.iokit.IOGraphicsFamily
++BUNDLE_VERSION = 576.1
++SRCS := ${SRCS:NIOGOPFramebuffer.cpp}
++SRCS += IODisplayWranglerUserClients.cpp GMetric/GMetric.cpp
++.elif ${GRAPHICS_COMPONENT} == "gop"
++INFO_PLIST = Info-IOGOPOnly.plist
++SRCS = IOGOPFramebuffer.cpp
++.undef MAIN_FUNCTION
++.elif ${GRAPHICS_COMPONENT} != "combined"
++.error Unsupported GRAPHICS_COMPONENT
++.endif
+ 
+ .include <rvn.kext.mk>
+ .include <bsd.subdir.mk>
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDFamily/AppleHIDUsageTables.h b/Kernel/Extensions/IOHIDFamily/IOHIDFamily/AppleHIDUsageTables.h
+index 03f275775..a82a57b63 100644
+--- a/Kernel/Extensions/IOHIDFamily/IOHIDFamily/AppleHIDUsageTables.h
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDFamily/AppleHIDUsageTables.h
+@@ -30,9 +30,10 @@
+  * ****************************************************************************************** */
+ 
+ 
++#include "IOHIDUsageTables.h"
++
+ /* Usage Pages */
+ enum {
+-    kHIDPage_AppleVendor                        = 0xFF00,
+     kHIDPage_AppleVendorKeyboard                = 0xFF01,
+     kHIDPage_AppleVendorMouse                   = 0xFF02,
+     kHIDPage_AppleVendorAccelerometer           = 0xFF03,
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDFamily/IOHIDEventServiceQueue.cpp b/Kernel/Extensions/IOHIDFamily/IOHIDFamily/IOHIDEventServiceQueue.cpp
+index 185fe6b78..cd21c77e8 100644
+--- a/Kernel/Extensions/IOHIDFamily/IOHIDFamily/IOHIDEventServiceQueue.cpp
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDFamily/IOHIDEventServiceQueue.cpp
+@@ -49,6 +49,8 @@ IOHIDEventServiceQueue *IOHIDEventServiceQueue::withCapacity(UInt32 size, UInt32
+         }
+     }
+ 
++    if (!dataQueue) return NULL;
++
+     dataQueue->_options = options;
+     dataQueue->_notificationCount = 0;
+ 
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp
+index 0255373f2..7c11ebd84 100644
+--- a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDSystem.cpp
+@@ -49,6 +49,7 @@
+ #include <kern/clock.h>
+ #include "IOHIDShared.h"
+ #include "IOHIDSystem.h"
++#include "IOHIPointing.h"
+ //#include "IOHIDEventService.h"
+ //#include "IOHIDPointing.h"
+ //#include "IOHIDKeyboard.h"
+@@ -59,7 +60,7 @@
+ #include "IOHIDKeyboardDevice.h"
+ #include "IOHIDPrivate.h"
+ #include "IOHIDPrivateKeys.h"
+-//#include "IOHIDEventServiceQueue.h"
++#include "IOHIDEventServiceQueue.h"
+ #include "IOLLEvent.h"
+ #include "IOHIDPointingEventDevice.h"
+ #include "IOHIDKeyboardEventDevice.h"
+@@ -337,6 +338,12 @@ struct IOHIDSystem::ExpansionData
+     OSArray                 *delayedNotificationArray;
+     thread_call_t           delayedNotificationThread;
+     
++    UInt64                  legacyClickTime[2];
++    IOGPoint                legacyClickLocation[2];
++    UInt32                  legacyClickCount[2];
++    SInt16                  legacyButtonEvent[2];
++    UInt32                  legacyPointerLogged;
++
+     UInt32                  onScreenPinMask;
+     IOGBounds               onScreenBounds[EV_MAX_SCREENS];
+     
+@@ -1596,16 +1603,16 @@ void IOHIDSystem::dispatchEvent(IOHIDEvent *event, IOOptionBits options __unused
+         return;
+ 
+     OSCollectionIterator *      iterator    = OSCollectionIterator::withCollection(dataQueueSet);
+-#ifdef NEW_HID
+     IOHIDEventServiceQueue *    dataQueue   = NULL;
+ 
+     if ( !iterator )
+         return;
+ 
+     while ((dataQueue = OSDynamicCast(IOHIDEventServiceQueue, iterator->getNextObject()))) {
+-        dataQueue->enqueueEvent(event);
++        bool delivered = dataQueue->enqueueEvent(event);
++        static unsigned logged = 0;
++        if (logged++ < 12) IOLog("IOHIDSystem: queue event type=%u size=%u accepted=%d\n", event->getType(), (unsigned)event->getLength(), delivered);
+     }
+-#endif
+ 
+     iterator->release();
+ 
+@@ -1736,6 +1743,8 @@ void IOHIDSystem::postEvent(int           what,
+     nxEvent.payload.flags        = eventFlags();
+ 
+    
++    static unsigned postedLogged = 0;
++    if (postedLogged++ < 12) IOLog("IOHIDSystem: posting NX type=%d location=%d,%d source=%llu\n", what, nxEvent.payload.location.x, nxEvent.payload.location.y, nxEvent.payload.service_id);
+     proc_t process =  proc_self();
+     if (process) {
+         kauth_cred_t cred = kauth_cred_proc_ref(process);
+@@ -2179,6 +2188,8 @@ IOReturn IOHIDSystem::updateParamPropertiesGated(IOService * source) {
+ // Try to get ownership of the device. If we get it, add it to
+ // the list.
+ //
++#include "IOHIDLegacyPointer.inc"
++
+ bool IOHIDSystem::registerEventSource(IOService * source)
+ {
+     bool success = true;
+@@ -2190,6 +2201,10 @@ bool IOHIDSystem::registerEventSource(IOService * source)
+                     (KeyboardEventCallback)        _keyboardEvent,
+                     (KeyboardSpecialEventCallback) _keyboardSpecialEvent,
+                     (UpdateEventFlagsCallback)     _updateEventFlags);
++    } else if (OSDynamicCast(IOHIPointing, source)) {
++      success = static_cast<IOHIPointing *>(source)->open(this, kIOServiceSeize, 0,
++                    legacyRelativePointer, legacyAbsolutePointer, legacyScrollWheel);
++      IOLog("IOHIDSystem: pointing source %s open=%d\n", source->getName(), success);
+     }
+ 
+     if ( success )
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDUserClient.cpp b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDUserClient.cpp
+index dc1b78e02..c2fb4c502 100644
+--- a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDUserClient.cpp
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDUserClient.cpp
+@@ -524,11 +524,13 @@ IOReturn IOHIDEventSystemUserClient::createEventQueueGated(void*p1,void*p2,void*
+     require_action(owner, exit, ret = kIOReturnOffline);
+     require_action(!kernelQueue, exit, *pToken = kIOHIDEventSystemKernelQueueID; ret = kIOReturnSuccess);
+     
+-    kernelQueue = 0; //IOHIDEventServiceQueue::withCapacity(this, (UInt32)size);
++    kernelQueue = IOHIDEventServiceQueue::withCapacity(this, (UInt32)size);
+     require_action(kernelQueue, exit, ret = kIOReturnNoMemory);
+     
+     kernelQueue->setState(true);
++    setProperty("KernelEventQueue", kernelQueue);
+     owner->registerEventQueue(kernelQueue);
++    IOLog("IOHIDEventSystemUserClient: created kernel event queue, capacity %u\n", (unsigned)size);
+     *pToken = kIOHIDEventSystemKernelQueueID;
+     ret = kIOReturnSuccess;
+     
+@@ -559,6 +561,7 @@ IOReturn IOHIDEventSystemUserClient::destroyEventQueueGated(void*p1,void*p2,void
+         owner->unregisterEventQueue(kernelQueue);
+     }
+     
++    removeProperty("KernelEventQueue");
+     kernelQueue->release();
+     kernelQueue = NULL;
+     ret = kIOReturnSuccess;
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIPointing.cpp b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIPointing.cpp
+index 43e27dffc..a7c7e9392 100644
+--- a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIPointing.cpp
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIPointing.cpp
+@@ -470,7 +470,9 @@ IOReturn IOHIPointing::message( UInt32 type, IOService * provider,
+     switch(type)
+     {
+         case kIOHIDSystemDeviceSeizeRequestMessage:
+-            if (OSDynamicCast(IOHIDDevice, provider))
++            // Resolve the optional modern HID provider by class name so legacy
++            // pointing devices do not require its separate implementation.
++            if (OSMetaClass::checkMetaCastWithName("IOHIDDevice", provider))
+             {
+                 _isSeized = (bool)argument;
+             }
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOKit/hidsystem/IOHIDSystem.h b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOKit/hidsystem/IOHIDSystem.h
+index f671e116c..f5781ed85 100644
+--- a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOKit/hidsystem/IOHIDSystem.h
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOKit/hidsystem/IOHIDSystem.h
+@@ -219,6 +219,12 @@ private:
+           /* processKEQ*/bool         processKEQ = true,
+           /* options*/   UInt32       options    = 0
+                           );
++  // Native legacy pointing-device callbacks, serialized on the HID work loop.
++  struct LegacyPointerEvent;
++  static void legacyRelativePointer(OSObject *, int, int, int, AbsoluteTime, OSObject *, void *);
++  static void legacyAbsolutePointer(OSObject *, int, IOGPoint *, IOGBounds *, bool, int, int, AbsoluteTime, OSObject *, void *);
++  static void legacyScrollWheel(OSObject *, short, short, short, IOFixed, IOFixed, IOFixed, SInt32, SInt32, SInt32, SInt32, AbsoluteTime, OSObject *, void *);
++  static IOReturn legacyPointerGated(OSObject *, void *, void *, void *, void *);
+   /* Dispatch mechanisms for screen state changes */
+   void evDispatch(
+             /* command */ EvCmd evcmd);
+diff --git a/Kernel/Extensions/IOHIDFamily/Makefile b/Kernel/Extensions/IOHIDFamily/Makefile
+index 4d70cbe49..fb31a318a 100644
+--- a/Kernel/Extensions/IOHIDFamily/Makefile
++++ b/Kernel/Extensions/IOHIDFamily/Makefile
+@@ -9,6 +9,7 @@ KERNEL_PRIVATE = yes
+ SRCS = \
+         IOHIDSystem/IOHIDevice.cpp \
+         IOHIDSystem/IOHIKeyboard.cpp \
++        IOHIDSystem/IOHIPointing.cpp \
+         IOHIDSystem/IOHIKeyboardMapper.cpp \
+         IOHIDSystem/IOBSDConsole.cpp \
+         IOHIDSystem/IOFixed64.cpp \
+@@ -20,11 +21,13 @@ SRCS = \
+         IOHIDSystem/IOHIDWorkLoop.cpp \
+         \
+         IOHIDFamily/IOHIDEvent.cpp \
++        IOHIDFamily/IOHIDEventServiceQueue.cpp \
+         IOHIDFamily/IOHIDFamilyPrivate.cpp \
+         IOHIDFamily/IOHIDResource.cpp
+ 
+ CSTD = none
+ CXXSTD = none
++CXXFLAGS += -nostdinc++
+ 
+ SLF = /System/Library/Frameworks
+ CFLAGS = -Wno-implicit-int-conversion -Wno-sign-conversion \
+@@ -32,6 +35,7 @@ CFLAGS = -Wno-implicit-int-conversion -Wno-sign-conversion \
+ 	-DAVAILABLE_MAC_OS_X_VERSION_10_13_AND_LATER="" -DPRIVATE \
+         -DOMITPENDINGKEYCAPS \
+ 	-I${.CURDIR}/IOHIDSystem -I${.CURDIR} -I${.CURDIR}/IOHIDFamily \
++	-I${.CURDIR:H}/IOGraphics/IOGraphicsFamily \
+ 	-I${.CURDIR}/IOHIDSystem/IOKit/hidsystem \
+         -I${RAVYN_SDKROOT}/usr/local/include/kernel \
+ 	-I${ROOT_BINARY_DIR}${ROOT_SOURCE_DIR}/Kernel/xnu/EXPORT_HDRS/iokit \
+@@ -41,6 +45,11 @@ CFLAGS = -Wno-implicit-int-conversion -Wno-sign-conversion \
+ 	-I${ROOT_BINARY_DIR}${ROOT_SOURCE_DIR}/Kernel/xnu/EXPORT_HDRS/san \
+ 	-I${ROOT_BINARY_DIR}${ROOT_SOURCE_DIR}/Kernel/xnu/EXPORT_HDRS/security \
+ 	-I${ROOT_SOURCE_DIR}/Kernel/xnu/osfmk \
++	-I${ROOT_SOURCE_DIR}/Kernel/xnu/iokit \
++	-I${ROOT_SOURCE_DIR}/Kernel/xnu/libkern \
++	-I${ROOT_SOURCE_DIR}/Kernel/xnu/bsd \
++	-I${ROOT_SOURCE_DIR}/Kernel/xnu \
++	-include${ROOT_SOURCE_DIR}/Kernel/xnu/libkern/libkern/OSBase.h \
+ 	-include${RAVYN_SDKROOT}/usr/include/i386/endian.h \
+ 	-include${RAVYN_SDKROOT}/usr/local/include/kernel/os/object.h \
+ 	${CFLAGS.${.TARGET}}
+@@ -54,7 +63,8 @@ CFLAGS.IOHIDDevice.o = -include${.CURDIR}/IOHIDFamily/IOHIDDevice.h
+ all: copyheaders
+ 
+ copyheaders:
+-	cp -fv ${.CURDIR}/IOHIDFamily/IOHIDInterface.h \
++	mkdir -p ${RAVYN_SDKROOT}${SLF}/IOKit.framework/Headers/hid
++	cp -fv ${.CURDIR}/IOHIDFamily/IOHID*.h \
+ 	    ${RAVYN_SDKROOT}${SLF}/IOKit.framework/Headers/hid/
+ 	mkdir -p ${RAVYN_SDKROOT}${SLF}/IOKit.framework/Headers/usb
+ 	touch ${RAVYN_SDKROOT}${SLF}/IOKit.framework/Headers/usb/IOUSBHostFamily.h
+@@ -69,3 +79,9 @@ SUBDIR = IOHIDSystem
+ .include <rvn.kext.mk>
+ 
+ 
++
++# Generated/copied framework headers must exist before parallel compilation.
++${OBJS}: copyheaders
++
++# Recompile the native pointer adapter when its included implementation changes.
++IOHIDSystem/IOHIDSystem.o: ${.CURDIR}/IOHIDSystem/IOHIDLegacyPointer.inc
+diff --git a/Kernel/Extensions/RavynAHCIPort/RavynAHCIPort.cpp b/Kernel/Extensions/RavynAHCIPort/RavynAHCIPort.cpp
+index c7132e953..5215844e6 100644
+--- a/Kernel/Extensions/RavynAHCIPort/RavynAHCIPort.cpp
++++ b/Kernel/Extensions/RavynAHCIPort/RavynAHCIPort.cpp
+@@ -884,6 +884,11 @@ RavynAHCIPort::identifyDevice(PortState &portState, uint16_t *identifyWords512)
+         // Not fatal on all HBAs; some devices are already link-up and ready.
+         AHCI_Log("warning: port %u reset did not complete, continuing", portState.port);
+ 
++    // COMRESET may clear PxCMD.ST (observed on VMware's AHCI controller).
++    // Restart the engine after link reset before submitting IDENTIFY.
++    if (!startPortEngine(portState.port))
++        return false;
++
+     if (!waitWhileBusy(portState.port, 1000))
+         return false;
+ 
+diff --git a/Kernel/Extensions/corecrypto/makefile b/Kernel/Extensions/corecrypto/makefile
+index 2202201cb..7b0db2444 100644
+--- a/Kernel/Extensions/corecrypto/makefile
++++ b/Kernel/Extensions/corecrypto/makefile
+@@ -35,7 +35,7 @@ SRCS = \
+     algorithms/pdcrypto_digest_update.c \
+     algorithms/pdcrypto_dummy.c
+ 
+-CFLAGS = -DXNU_KERNEL_PRIVATE=1 -DPRIVATE=1 -DCC_KERNEL=1 \
++CFLAGS = -ffreestanding -DXNU_KERNEL_PRIVATE=1 -DPRIVATE=1 -DCC_KERNEL=1 \
+ 	-Wno-sign-conversion -Wno-int-conversion \
+ 	-Wno-implicit-function-declaration \
+ 	-Wno-incompatible-library-redeclaration \
+diff --git a/Kernel/Extensions/msdosfs/Makefile b/Kernel/Extensions/msdosfs/Makefile
+index 3fd9fd138..f32993b85 100644
+--- a/Kernel/Extensions/msdosfs/Makefile
++++ b/Kernel/Extensions/msdosfs/Makefile
+@@ -5,6 +5,8 @@ KERNEL_PRIVATE = yes
+ INFO_PLIST = Info-msdosfs_kext.plist
+ BUNDLE_IDENTIFIER = com.apple.filesystems.msdosfs
+ BUNDLE_VERSION = 1.10.0
++MAIN_FUNCTION = msdosfs_module_start
++ANTIMAIN_FUNCTION = msdosfs_module_stop
+ 
+ .PATH: ${.CURDIR}/msdosfs.kextproj/msdosfs.kmodproj
+ SRCS = 	msdosfs_conv.c \
+diff --git a/Kernel/xnu/bsd/kern/kern_shutdown.c b/Kernel/xnu/bsd/kern/kern_shutdown.c
+index 1e0027f95..3afd72fa6 100644
+--- a/Kernel/xnu/bsd/kern/kern_shutdown.c
++++ b/Kernel/xnu/bsd/kern/kern_shutdown.c
+@@ -69,6 +69,7 @@
+ #include <kern/clock.h>                 /* for delay_for_interval() */
+ #include <libkern/OSAtomic.h>
+ #include <IOKit/IOPlatformExpert.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -208,6 +209,14 @@ reboot_kernel(int howto, char *message)
+ 	} else if ((howto & RB_NOSYNC) == 0) {
+ 		int iter, nbusy;
+ 
++		int ravynShutdownTrace = 0;
++		PE_parse_boot_argn("ravyn-shutdown-stackshot", &ravynShutdownTrace,
++		    sizeof(ravynShutdownTrace));
++		if (ravynShutdownTrace) {
++			extern void ravynScheduleShutdownStackshot(void);
++			ravynScheduleShutdownStackshot();
++		}
++
+ 		printf("syncing disks... ");
+ 
+ 		/*
+@@ -222,10 +231,13 @@ reboot_kernel(int howto, char *message)
+ 
+ #if CONFIG_AUDIT
+ 		startTime = mach_absolute_time();
++		if (ravynShutdownTrace) printf("RAVYN_SHUTDOWN audit begin\n");
+ 		audit_shutdown();
++		if (ravynShutdownTrace) printf("RAVYN_SHUTDOWN audit end\n");
+ 		halt_log_enter("audit_shutdown", 0, mach_absolute_time() - startTime);
+ #endif
+ 
++		if (ravynShutdownTrace) printf("RAVYN_SHUTDOWN pre-hook\n");
+ 		if (unmountroot_pre_hook != NULL) {
+ 			unmountroot_pre_hook();
+ 		}
+@@ -233,13 +245,16 @@ reboot_kernel(int howto, char *message)
+ 		startTime = mach_absolute_time();
+ 		sync((proc_t)NULL, (void *)NULL, (int *)NULL);
+ 
++		if (ravynShutdownTrace) printf("RAVYN_SHUTDOWN sync end\n");
+ 		if (kdebug_enable) {
+ 			startTime = mach_absolute_time();
+ 			kdbg_dump_trace_to_file("/var/log/shutdown/shutdown.trace");
+ 			halt_log_enter("shutdown.trace", 0, mach_absolute_time() - startTime);
+ 		}
+ 
++		if (ravynShutdownTrace) printf("RAVYN_SHUTDOWN trace end\n");
+ 		IOSystemShutdownNotification(kIOSystemShutdownNotificationStageRootUnmount);
++		if (ravynShutdownTrace) printf("RAVYN_SHUTDOWN root notification end\n");
+ 
+ 		/*
+ 		 * Unmount filesystems
+diff --git a/Kernel/xnu/bsd/vfs/vfs_subr.c b/Kernel/xnu/bsd/vfs/vfs_subr.c
+index 08459f529..abf2b53fc 100644
+--- a/Kernel/xnu/bsd/vfs/vfs_subr.c
++++ b/Kernel/xnu/bsd/vfs/vfs_subr.c
+@@ -1142,7 +1142,17 @@ vfs_mountroot(void)
+ 			continue;
+ 		}
+ 
+-		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
++		/* IOFindBSDRoot has already resolved UUID roots to a BSD device.
++		 * Preserve that real name so userspace can update the root mount.
++		 */
++		extern char rootdevice[];
++		char root_device_path[MAXPATHLEN];
++		const char *root_mount_source = "root_device";
++		if (rootdevice[0] != '\0') {
++			snprintf(root_device_path, sizeof(root_device_path), "/dev/%s", rootdevice);
++			root_mount_source = root_device_path;
++		}
++		mp = vfs_rootmountalloc_internal(vfsp, root_mount_source);
+ 		mp->mnt_devvp = rootvp;
+ 
+ 		if (vfsp->vfc_mountroot) {
+diff --git a/Kernel/xnu/iokit/Kernel/IOPlatformExpert.cpp b/Kernel/xnu/iokit/Kernel/IOPlatformExpert.cpp
+index 437ad2c5f..b5dde05dc 100644
+--- a/Kernel/xnu/iokit/Kernel/IOPlatformExpert.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOPlatformExpert.cpp
+@@ -98,6 +98,7 @@ OSMetaClassDefineReservedUnused(IOPlatformExpert, 10);
+ OSMetaClassDefineReservedUnused(IOPlatformExpert, 11);
+ 
+ static IOPlatformExpert * gIOPlatform;
++static void IOPublishPlatformUUID(IOPlatformExpert *platform);
+ static OSDictionary * gIOInterruptControllers;
+ static IOLock * gIOInterruptControllersLock;
+ static IODTNVRAM *gIOOptionsEntry;
+@@ -187,7 +188,10 @@ IOPlatformExpert::start( IOService * provider )
+ 	PE_parse_boot_argn("enforce_quiesce_safety", &gEnforceQuiesceSafety,
+ 	    sizeof(gEnforceQuiesceSafety));
+ 
+-	return configure(provider);
++	if (!configure(provider)) return false;
++	// Stable machine identity is available independently of NVRAM registration.
++	IOPublishPlatformUUID(this);
++	return true;
+ }
+ 
+ bool
+@@ -1308,8 +1312,8 @@ PEGetCoprocessorVersion( void )
+ }
+ } /* extern "C" */
+ 
+-void
+-IOPlatformExpert::registerNVRAMController(IONVRAMController * caller)
++static void
++IOPublishPlatformUUID(IOPlatformExpert *platform)
+ {
+ 	OSData *          data;
+ 	IORegistryEntry * entry;
+@@ -1409,12 +1413,18 @@ IOPlatformExpert::registerNVRAMController(IONVRAMController * caller)
+ 	}
+ 
+ 	if (string) {
+-		getProvider()->setProperty( kIOPlatformUUIDKey, string );
+-		publishResource( kIOPlatformUUIDKey, string );
++		platform->getProvider()->setProperty( kIOPlatformUUIDKey, string );
++		IOService::publishResource( kIOPlatformUUIDKey, string );
+ 
+ 		string->release();
+ 	}
+ 
++}
++
++void
++IOPlatformExpert::registerNVRAMController(IONVRAMController *caller)
++{
++	IOPublishPlatformUUID(this);
+ 	publishResource("IONVRAM");
+ }
+ 
+diff --git a/Kernel/xnu/iokit/Kernel/IOService.cpp b/Kernel/xnu/iokit/Kernel/IOService.cpp
+index 86fb22c1c..817df6cd4 100644
+--- a/Kernel/xnu/iokit/Kernel/IOService.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOService.cpp
+@@ -4413,7 +4413,15 @@ skip_log:
+ 		clock_get_uptime(&startTime);
+ 	}
+ 
++	int ravynTrace = 0;
++	PE_parse_boot_argn("ravyn-root-stackshot", &ravynTrace, sizeof(ravynTrace));
++	if (ravynTrace && this == gIOResources) {
++		kprintf("RAVYN_RESOURCE_START %s\n", service->getName());
++	}
+ 	ok = service->start(this);
++	if (ravynTrace && this == gIOResources) {
++		kprintf("RAVYN_RESOURCE_DONE %s result=%d\n", service->getName(), ok);
++	}
+ 
+ 	if (kIOLogStart & gIOKitDebug) {
+ 		clock_get_uptime(&endTime);
+@@ -4551,6 +4559,11 @@ IOService::checkResource( OSObject * matching )
+ 		LOG("config(%p): stalling %s\n", IOSERVICE_OBFUSCATE(IOThreadSelf()), getName());
+ 	}
+ 
++	int ravynTrace = 0;
++	PE_parse_boot_argn("ravyn-root-stackshot", &ravynTrace, sizeof(ravynTrace));
++	if (ravynTrace && str) {
++		kprintf("RAVYN_RESOURCE_WAIT %s key=%s\n", getName(), str->getCStringNoCopy());
++	}
+ 	waitForService( table );
+ 
+ 	if (gIOKitDebug & kIOLogConfig) {
+diff --git a/Kernel/xnu/iokit/bsddev/IOKitBSDInit.cpp b/Kernel/xnu/iokit/bsddev/IOKitBSDInit.cpp
+index 0ec9674a4..e9f9755f8 100644
+--- a/Kernel/xnu/iokit/bsddev/IOKitBSDInit.cpp
++++ b/Kernel/xnu/iokit/bsddev/IOKitBSDInit.cpp
+@@ -38,6 +38,12 @@ extern "C" {
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <kern/debug.h>
++#include <kern/thread.h>
++#include <sys/stackshot.h>
++
++extern kern_return_t kern_stack_snapshot_internal(int, void *, size_t, boolean_t);
++extern void *kernel_stackshot_buf;
++extern int kernel_stackshot_buf_size;
+ #include <mach/machine.h>
+ #include <uuid/uuid.h>
+ #include <sys/vnode_internal.h>
+@@ -382,6 +388,54 @@ IOOFPathMatching( const char * path, char * buf, int maxLen )
+ static int didRam = 0;
+ enum { kMaxPathBuf = 512, kMaxBootVar = 128 };
+ 
++// Explicit diagnostic profile only: capture kernel waits before a userspace
++// observer can run. Existing stackshot code freezes CPUs and records real stacks;
++// the bounded serial hex stream is decoded and integrity-checked on the host.
++static void
++ravynRootStackshot(void *, wait_result_t)
++{
++    IOSleep(15000);
++    stackshot_config_t config = {};
++    config.sc_pid = -1;
++    config.sc_flags = STACKSHOT_SAVE_IN_KERNEL_BUFFER | STACKSHOT_KCDATA_FORMAT |
++        STACKSHOT_SAVE_LOADINFO | STACKSHOT_THREAD_WAITINFO | STACKSHOT_NO_IO_STATS;
++    kern_return_t result = kern_stack_snapshot_internal(STACKSHOT_CONFIG_TYPE,
++        &config, sizeof(config), FALSE);
++    kprintf("RAVYN_ROOT_STACKSHOT result=%d bytes=%d\n", result, kernel_stackshot_buf_size);
++    if (result == KERN_SUCCESS && kernel_stackshot_buf &&
++        kernel_stackshot_buf_size > 0 && kernel_stackshot_buf_size <= 1024 * 1024) {
++        const unsigned char *bytes = static_cast<const unsigned char *>(kernel_stackshot_buf);
++        unsigned hash = 2166136261U;
++        for (int i = 0; i < kernel_stackshot_buf_size; ++i)
++            hash = (hash ^ bytes[i]) * 16777619U;
++        kprintf("RAVYN_KCDATA_BEGIN bytes=%d fnv=%08x\n", kernel_stackshot_buf_size, hash);
++        static const char hex[] = "0123456789abcdef";
++        for (int offset = 0; offset < kernel_stackshot_buf_size; offset += 48) {
++            char line[97];
++            int count = kernel_stackshot_buf_size - offset;
++            if (count > 48) count = 48;
++            for (int i = 0; i < count; ++i) {
++                line[i * 2] = hex[bytes[offset + i] >> 4];
++                line[i * 2 + 1] = hex[bytes[offset + i] & 15];
++            }
++            line[count * 2] = 0;
++            kprintf("RAVYN_KCDATA:%08x:%s\n", offset, line);
++        }
++        kprintf("RAVYN_KCDATA_END\n");
++    }
++    thread_terminate(current_thread());
++}
++
++// Optional shutdown diagnosis uses the same bounded, verified capture path.
++extern "C" void
++ravynScheduleShutdownStackshot(void)
++{
++    thread_t worker = THREAD_NULL;
++    kern_return_t result = kernel_thread_start(ravynRootStackshot, NULL, &worker);
++    kprintf("RAVYN_SHUTDOWN_STACKSHOT worker=%d\n", result);
++    if (result == KERN_SUCCESS) thread_deallocate(worker);
++}
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -409,6 +463,18 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 
+ 	int xchar, dchar;
+ 
++    static bool diagnosticStarted = false;
++    unsigned diagnostic = 0;
++    if (!diagnosticStarted &&
++        PE_parse_boot_argn("ravyn-root-stackshot", &diagnostic, sizeof(diagnostic)) && diagnostic) {
++        thread_t worker = THREAD_NULL;
++        kern_return_t result = kernel_thread_start(ravynRootStackshot, NULL, &worker);
++        kprintf("RAVYN_ROOT_STACKSHOT worker=%d\n", result);
++        if (result == KERN_SUCCESS) {
++            diagnosticStarted = true;
++            thread_deallocate(worker);
++        }
++    }
+     kprintf("IOFindBSDRoot: looking for root device\n");
+ 	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
+ 	matching = IOService::serviceMatching(gIOResourcesKey);
+diff --git a/Kernel/xnu/libsa/bootstrap.cpp b/Kernel/xnu/libsa/bootstrap.cpp
+index a45ca6afd..1194ed186 100644
+--- a/Kernel/xnu/libsa/bootstrap.cpp
++++ b/Kernel/xnu/libsa/bootstrap.cpp
+@@ -977,8 +977,20 @@ KLDBootstrap::readBuiltinPersonalities(void)
+ 		    "Adding personalities for built-in driver %s:",
+ 		    moduleName->getCStringNoCopy());
+ 
++		/* plktool also embeds prelinked personalities in __BUILTIN.
++		 * Honor the Intel override just as OSKext::copyPersonalitiesArray
++		 * does, otherwise generic and x86_64 matches enter the catalogue
++		 * together and can start a driver before its platform resource.
++		 */
++		personalities = NULL;
++#if defined(__x86_64__)
+ 		personalities = OSDynamicCast(OSDictionary,
+-		    infoDict->getObject("IOKitPersonalities"));
++		    infoDict->getObject("IOKitPersonalities_x86_64"));
++#endif
++		if (!personalities) {
++			personalities = OSDynamicCast(OSDictionary,
++			    infoDict->getObject("IOKitPersonalities"));
++		}
+ 		if (!personalities) {
+ 			continue;
+ 		}
+diff --git a/Kernel/xnu/makedefs/MakeInc.kernel b/Kernel/xnu/makedefs/MakeInc.kernel
+index 14f281c6f..9b98aa1bd 100644
+--- a/Kernel/xnu/makedefs/MakeInc.kernel
++++ b/Kernel/xnu/makedefs/MakeInc.kernel
+@@ -1,3 +1,5 @@
++CLANG_PROFILE_RUNTIME ?= -L$(OBJROOT)/../../Libraries/llvm_target/compiler-rt/lib/ravynos -lclang_rt.profile_osx
++
+ # -*- mode: makefile;-*-
+ #
+ # Copyright (C) 1999-2016 Apple Inc. All rights reserved.
+@@ -141,7 +143,7 @@ ifeq ($(PRE_LTO),1)
+ else
+ 	$(call makelog,$(ColorL)LD$(Color0)  $(ColorLF)$(@F)$(Color0))
+ 	$(_v)$(CAT) $(filter %.filelist,$+) < /dev/null > link.filelist
+-	$(_v)$(LD) $(LDFLAGS_KERNEL) $(LDFLAGS_KERNEL_EXPORTS) -filelist link.filelist version.o $(filter %.o,$+) -o $@ $(LD_KERNEL_LIBS) $(LD_KERNEL_ARCHIVES) -L$(OBJROOT)/../../Libraries/llvm_target/compiler-rt/lib/ravynos -lclang_rt.profile_osx
++	$(_v)$(LD) $(LDFLAGS_KERNEL) $(LDFLAGS_KERNEL_EXPORTS) -filelist link.filelist version.o $(filter %.o,$+) -o $@ $(LD_KERNEL_LIBS) $(LD_KERNEL_ARCHIVES) $(CLANG_PROFILE_RUNTIME)
+ endif
+ 
+ 
+diff --git a/Kernel/xnu/osfmk/i386/AT386/model_dep.c b/Kernel/xnu/osfmk/i386/AT386/model_dep.c
+index a1b2bbbe7..67fe3429f 100644
+--- a/Kernel/xnu/osfmk/i386/AT386/model_dep.c
++++ b/Kernel/xnu/osfmk/i386/AT386/model_dep.c
+@@ -539,7 +539,11 @@ efi_init(void)
+ 				    (void *) (uintptr_t) mptr->VirtualStart,
+ 				    (void *) vm_addr,
+ 				    (void *) vm_size);
+-				pmap_map_bd(vm_addr, phys_addr, phys_addr + round_page(vm_size),
++				/* VM is initialized at machine_init. Allocate missing page tables
++				 * for runtime aliases reserved by kmem_init, rather than assuming
++				 * firmware supplied a pre-expanded static kernel mapping.
++				 */
++				pmap_map(vm_addr, phys_addr, phys_addr + round_page(vm_size),
+ 				    (mptr->Type == kEfiRuntimeServicesCode) ? VM_PROT_READ | VM_PROT_EXECUTE : VM_PROT_READ | VM_PROT_WRITE,
+ 				    (mptr->Type == EfiMemoryMappedIO)       ? VM_WIMG_IO   : VM_WIMG_USE_DEFAULT);
+ 			}
+diff --git a/Kernel/xnu/osfmk/kern/task.c b/Kernel/xnu/osfmk/kern/task.c
+index d34fc0839..47f0f3736 100644
+--- a/Kernel/xnu/osfmk/kern/task.c
++++ b/Kernel/xnu/osfmk/kern/task.c
+@@ -2126,12 +2126,10 @@ task_deliver_crash_notification(
+                 printf("  CS:%08x DS:%08x ES:%08x FS:%08x GS:%08x\n",
+                         ss->isf.cs, ss->ds, ss->es, ss->fs, ss->gs);
+ 
+-                printf("Stack:\n");
+-                uint64_t* frame = (uint64_t *)(ss->rbp);
+-                for (int i = 0; frame && i < 8; ++i) {
+-                        printf("%016llx\n", *(frame + 1)); // ret addr
+-                        frame = (uint64_t *)(*frame);
+-                }
++                /* RBP belongs to the dying user task. Direct dereferences here
++                 * fault under SMAP, and a corpse need not use the current map.
++                 * Keep saved-register diagnostics without walking user memory
++                 * while holding the task lock. */
+         }
+         task_unlock(task);
+ 
+diff --git a/Kernel/xnu/osfmk/vm/vm_kern.c b/Kernel/xnu/osfmk/vm/vm_kern.c
+index 62dfb35f5..56d5aed57 100644
+--- a/Kernel/xnu/osfmk/vm/vm_kern.c
++++ b/Kernel/xnu/osfmk/vm/vm_kern.c
+@@ -86,6 +86,13 @@
+ #include <sys/kdebug.h>
+ 
+ #include <san/kasan.h>
++#if defined(__x86_64__)
++#include <pexpert/pexpert.h>
++#include <pexpert/i386/boot.h>
++#include <pexpert/i386/efi.h>
++#include <i386/machine_routines.h>
++#endif
++
+ 
+ /*
+  *	Variables exported by this module.
+@@ -1497,6 +1504,40 @@ kmem_init(
+ 	}
+ #endif
+ 
++#if defined(__x86_64__)
++	/* Firmware runtime aliases may lie beyond the boot image reservation.
++	 * Reserve them before any kernel heap can claim their virtual addresses.
++	 * Regions below map_start are already covered by the bootstrap entry.
++	 */
++	boot_args *efi_args = (boot_args *)PE_state.bootArgs;
++	unsigned int efi_stride = efi_args->MemoryMapDescriptorSize;
++	if (efi_stride >= sizeof(EfiMemoryRange) &&
++	    efi_args->MemoryMapSize % efi_stride == 0) {
++		EfiMemoryRange *efi_map = (EfiMemoryRange *)ml_static_ptovirt(efi_args->MemoryMap);
++		for (unsigned int off = 0; off < efi_args->MemoryMapSize; off += efi_stride) {
++			EfiMemoryRange *region = (EfiMemoryRange *)((char *)efi_map + off);
++			if (!(region->Attribute & EFI_MEMORY_RUNTIME) || !region->NumberOfPages) continue;
++			vm_map_offset_t lo = region->VirtualStart;
++			if (lo < VM_MIN_KERNEL_ADDRESS) lo |= VM_MIN_KERNEL_ADDRESS;
++			if (region->NumberOfPages > (~(vm_map_offset_t)0 >> PAGE_SHIFT))
++				panic("EFI runtime region size overflow");
++			vm_map_size_t bytes = region->NumberOfPages << PAGE_SHIFT;
++			vm_map_offset_t hi = lo + bytes;
++			if (hi < lo || lo < VM_MIN_KERNEL_AND_KEXT_ADDRESS || hi > map_end)
++				panic("EFI runtime alias outside kernel map");
++			if (hi <= map_start) continue;
++			if (lo < map_start) lo = map_start;
++			vm_map_kernel_flags_t efi_flags = VM_MAP_KERNEL_FLAGS_NONE;
++			efi_flags.vmkf_permanent = TRUE;
++			efi_flags.vmkf_no_pmap_check = TRUE;
++			kern_return_t efi_kr = vm_map_enter(kernel_map, &lo, hi - lo, 0,
++			    VM_FLAGS_FIXED, efi_flags, VM_KERN_MEMORY_IOKIT, VM_OBJECT_NULL,
++			    0, FALSE, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_DEFAULT);
++			if (efi_kr != KERN_SUCCESS)
++				panic("EFI runtime alias reservation failed: %d", efi_kr);
++		}
++	}
++#endif
+ 	kmem_set_user_wire_limits();
+ }
+ 
+diff --git a/Kernel/Extensions/ApplePS2Controller/ApplePS2Mouse.cpp b/Kernel/Extensions/ApplePS2Controller/ApplePS2Mouse.cpp
+new file mode 100644
+index 000000000..74e94a8b5
+--- /dev/null
++++ b/Kernel/Extensions/ApplePS2Controller/ApplePS2Mouse.cpp
+@@ -0,0 +1,822 @@
++/*
++ * Copyright (c) 1998-2000 Apple Computer, Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * The contents of this file constitute Original Code as defined in and
++ * are subject to the Apple Public Source License Version 1.1 (the
++ * "License").  You may not use this file except in compliance with the
++ * License.  Please obtain a copy of the License at
++ * http://www.apple.com/publicsource and read it before using this file.
++ * 
++ * This Original Code and all software distributed under the License are
++ * distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE OR NON-INFRINGEMENT.  Please see the
++ * License for the specific language governing rights and limitations
++ * under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted and modified from apple-oss-distributions/ApplePS2Mouse
++ * (031c262b4ee1d7c48bfe962c8395d3266cf91917) for ravynOS macOS bring-up
++ * (2026-10-19 to 2026-11-15) under APSL-2.0 clause 2.2(b).
++ */
++
++#include <IOKit/assert.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/hidsystem/IOHIDParameter.h>
++#include "ApplePS2Mouse.h"
++#include "VMwarePointer.h"
++
++// =============================================================================
++// ApplePS2Mouse Class Implementation
++//
++
++#define super IOHIPointing
++OSDefineMetaClassAndStructors(ApplePS2Mouse, IOHIPointing);
++
++UInt32 ApplePS2Mouse::deviceType()  { return NX_EVS_DEVICE_TYPE_MOUSE; };
++UInt32 ApplePS2Mouse::interfaceID() { return NX_EVS_DEVICE_INTERFACE_BUS_ACE; };
++
++IOItemCount ApplePS2Mouse::buttonCount() { return _buttonCount; };
++IOFixed     ApplePS2Mouse::resolution()  { return _resolution; };
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++bool ApplePS2Mouse::init(OSDictionary * properties)
++{
++  //
++  // Initialize this object's minimal state.  This is invoked right after this
++  // object is instantiated.
++  //
++
++  if (!super::init(properties))  return false;
++
++  _device                    = 0;
++  _powerControlHandlerInstalled = false;
++  _mouseResetCount = 0;
++  _packetsLogged = 0;
++  _vmwarePacketsLogged = 0;
++  _vmwarePointer = false;
++  _interruptHandlerInstalled = false;
++  _packetByteCount           = 0;
++  _packetLength              = kPacketLengthStandard;
++  _resolution                = (150) << 16; // (default is 150 dpi; 6 counts/mm)
++  _type                      = kMouseTypeStandard;
++  _buttonCount               = 3;
++  _mouseInfoBytes            = (UInt32)-1;
++
++  return true;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++ApplePS2Mouse * ApplePS2Mouse::probe(IOService * provider, SInt32 * score)
++{ 
++
++  //
++  // The driver has been instructed to verify the presence of the actual
++  // hardware we represent. We are guaranteed by the controller that the
++  // mouse clock is enabled and the mouse itself is disabled (thus it
++  // won't send any asynchronous mouse data that may mess up the
++  // responses expected by the commands we send it).
++  //
++
++  ApplePS2MouseDevice * device  = (ApplePS2MouseDevice *)provider;
++  PS2Request *          request = device->allocateRequest();
++  bool                  success;
++
++  if (!super::probe(provider, score))  return 0;
++
++  //
++  // Check to see if acknowledges are being received for commands to the mouse.
++  //
++
++  // (get information command)
++  request->commands[0].command = kPS2C_WriteCommandPort;
++  request->commands[0].inOrOut = kCP_TransmitToMouse;
++  request->commands[1].command = kPS2C_WriteDataPort;
++  request->commands[1].inOrOut = kDP_GetMouseInformation;
++  request->commands[2].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[2].inOrOut = kSC_Acknowledge;
++  request->commands[3].command = kPS2C_ReadDataPort;
++  request->commands[3].inOrOut = 0;
++  request->commands[4].command = kPS2C_ReadDataPort;
++  request->commands[4].inOrOut = 0;
++  request->commands[5].command = kPS2C_ReadDataPort;
++  request->commands[5].inOrOut = 0;
++  request->commandsCount = 6;
++  device->submitRequestAndBlock(request);
++
++  // (free the request)
++  success = (request->commandsCount == 6);
++  device->freeRequest(request);
++
++  return (success) ? this : 0;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++bool ApplePS2Mouse::start(IOService * provider)
++{ 
++  //
++  // The driver has been instructed to start. This is called after a
++  // successful probe and match.
++  //
++
++  if (!super::start(provider)) return false;
++
++  //
++  // Maintain a pointer to and retain the provider object.
++  //
++
++  _device = (ApplePS2MouseDevice *)provider;
++  _device->retain();
++
++  //
++  // Reset and enable the mouse.
++  //
++
++  resetMouse();
++
++  //
++  // Install our driver's interrupt handler, for asynchronous data delivery.
++  //
++
++  _device->installInterruptAction(this,
++    &ApplePS2Mouse::interruptAction);
++  _interruptHandlerInstalled = true;
++
++  //
++  // Install our power control handler.
++  //
++
++  _device->installPowerControlAction( this,
++           &ApplePS2Mouse::powerAction );
++  _powerControlHandlerInstalled = true;
++  _vmwarePointer = VMwarePointerEnable();
++  IOLog("ApplePS2Mouse: started, packet length %u, VMware absolute %s\n", _packetLength, _vmwarePointer ? "enabled" : "unavailable");
++
++  return true;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::stop(IOService * provider)
++{
++  //
++  // The driver has been instructed to stop.  Note that we must break all
++  // connections to other service objects now (ie. no registered actions,
++  // no pointers and retains to objects, etc), if any.
++  //
++
++  assert(_device == provider);
++  if (_vmwarePointer) { VMwarePointerDisable(); _vmwarePointer = false; }
++
++  //
++  // Disable the mouse itself, so that it may stop reporting mouse events.
++  //
++
++  setMouseEnable(false);
++
++  //
++  // Disable the mouse clock and the mouse IRQ line.
++  //
++
++  setCommandByte(kCB_DisableMouseClock, kCB_EnableMouseIRQ);
++
++  //
++  // Uninstall the interrupt handler.
++  //
++
++  if ( _interruptHandlerInstalled )  _device->uninstallInterruptAction();
++  _interruptHandlerInstalled = false;
++
++  //
++  // Uninstall the power control handler.
++  //
++
++  if ( _powerControlHandlerInstalled ) _device->uninstallPowerControlAction();
++  _powerControlHandlerInstalled = false;
++
++  //
++  // Release the pointer to the provider object.
++  //
++
++  _device->release();
++  _device = 0;
++
++  super::stop(provider);
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::resetMouse()
++{
++  PS2MouseId type;
++
++  //
++  // Reset the mouse to its default state.
++  //
++
++  PS2Request * request = _device->allocateRequest();
++  if (request)
++  {
++    request->commands[0].command = kPS2C_SendMouseCommandAndCompareAck;
++    request->commands[0].inOrOut = kDP_SetDefaults;
++    request->commandsCount = 1;
++    _device->submitRequestAndBlock(request);
++    _device->freeRequest(request);
++  }
++
++  //
++  // Obtain our mouse's resolution and sampling rate.
++  //
++
++  if (_mouseInfoBytes == (UInt32)-1)
++  {
++    _mouseInfoBytes = getMouseInformation();
++    switch (_mouseInfoBytes & 0x00FF00)
++    {
++        case 0x0000: _resolution = (25)  << 16; break; //  25 dpi
++        case 0x0100: _resolution = (50)  << 16; break; //  50 dpi
++        case 0x0200: _resolution = (100) << 16; break; // 100 dpi
++        case 0x0300: _resolution = (200) << 16; break; // 200 dpi
++        default:     _resolution = (150) << 16; break; // 150 dpi
++    }
++  }
++  else
++  {
++    setMouseResolution(_mouseInfoBytes >> 8);
++  }
++
++  //
++  // Enable the Intellimouse mode, should this be an Intellimouse.
++  //
++
++  if ( (type = setIntellimouseMode()) != kMouseTypeStandard )
++  {
++    _packetLength = kPacketLengthIntellimouse;
++    _type         = type;
++
++    if (_type == kMouseTypeIntellimouseExplorer)
++      _buttonCount = 5;
++    else
++      _buttonCount = 3;
++
++    //
++    // Report the resolution of the scroll wheel. This property must
++    // be present to enable acceleration for Z-axis movement.
++    //
++    setProperty(kIOHIDScrollResolutionKey, (10 << 16), 32);
++  }
++  else
++  {
++    _packetLength = kPacketLengthStandard;
++    _type         = kMouseTypeStandard;
++    _buttonCount  = 3;
++
++    removeProperty(kIOHIDScrollResolutionKey);
++  }
++
++  _packetByteCount = 0;
++
++  //
++  // Enable the mouse clock (should already be so) and the mouse IRQ line.
++  //
++
++  setCommandByte(kCB_EnableMouseIRQ, kCB_DisableMouseClock);
++
++  //
++  // Finally, we enable the mouse itself, so that it may start reporting
++  // mouse events.
++  //
++
++  setMouseEnable(true);
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::scheduleMouseReset()
++{
++  //
++  // Request the mouse to stop. A 0xF5 command is issued.
++  //
++
++  setMouseEnable(false);
++
++  //
++  // Reset the mouse (synchronous).
++  //
++
++  resetMouse();
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::interruptAction(void *target, UInt8 data)
++{
++  static_cast<ApplePS2Mouse *>(target)->interruptOccurred(data);
++}
++
++void ApplePS2Mouse::powerAction(void *target, UInt32 state)
++{
++  static_cast<ApplePS2Mouse *>(target)->setDevicePowerState(state);
++}
++
++void ApplePS2Mouse::interruptOccurred(UInt8 data)      // PS2InterruptAction
++{
++  if (_vmwarePointer) {
++    // PS/2 bytes notify us that the separate absolute-pointer queue has data.
++    // Bound each drain to keep the controller work loop available to keyboard.
++    for (unsigned count = 0; count < 64; ++count) {
++      VMwarePointerEvent event;
++      int result = VMwarePointerRead(&event);
++      if (result == 0) break;
++      if (result < 0) {
++        IOLog("ApplePS2Mouse: VMware queue error; reverting to PS/2 packets\n");
++        VMwarePointerDisable(); _vmwarePointer = false; _packetByteCount = 0;
++        break;
++      }
++      UInt32 buttons = ((event.flags & 0x20) ? 1 : 0) |
++                       ((event.flags & 0x10) ? 2 : 0) |
++                       ((event.flags & 0x08) ? 4 : 0);
++      AbsoluteTime now; clock_get_uptime(&now);
++      if (_vmwarePacketsLogged++ < 8)
++        IOLog("ApplePS2Mouse: VMware event flags=%x x=%u y=%u buttons=%u\n", event.flags, event.x, event.y, buttons);
++      if (event.flags & 0x10000) {
++        dispatchRelativePointerEvent(static_cast<SInt32>(event.x),
++                                     -static_cast<SInt32>(event.y), buttons, now);
++      } else {
++        if (event.x > 65535 || event.y > 65535) continue;
++        // IOGPoint/IOGBounds use signed 16-bit coordinates.
++        IOGPoint position = {static_cast<SInt16>(event.x >> 1), static_cast<SInt16>(event.y >> 1)};
++        IOGBounds bounds = {0, 32767, 0, 32767};
++        dispatchAbsolutePointerEvent(&position, &bounds, buttons, true, 0, 0, 1, 0, now);
++      }
++      if (event.wheel) dispatchScrollWheelEvent(-event.wheel, 0, 0, now);
++    }
++    return;
++  }
++
++  //
++  // This will be invoked automatically from our device when asynchronous mouse
++  // needs to be delivered.  Process the mouse data.
++  //
++  // We ignore all bytes until we see the start of a packet, otherwise the mouse
++  // packets may get out of sequence and things will get very confusing.
++  //
++  if (_packetByteCount == 0 && ((data == kSC_Acknowledge) || !(data & 0x08)))
++  {
++    IOLog("%s: Unexpected data from PS/2 controller.\n", getName());
++
++    //
++    // Reset the mouse when packet synchronization is lost. Limit the number
++    // of consecutive resets to guard against flaky hardware.
++    //
++
++    if (_mouseResetCount < 5)
++    {
++        _mouseResetCount++;
++        scheduleMouseReset();
++    }
++    return;
++  }
++
++  //
++  // Add this byte to the packet buffer.  If the packet is complete, that is,
++  // we have the three (or four) bytes, dispatch this packet for processing.
++  //
++
++  _packetBuffer[_packetByteCount++] = data;
++
++  if (_packetByteCount == _packetLength)
++  {
++    dispatchRelativePointerEventWithPacket(_packetBuffer, _packetLength);
++    _packetByteCount = 0;
++    _mouseResetCount = 0;
++  }
++  else if (_packetByteCount == 2 && _packetBuffer[0] == 0xAA)
++  {
++    //
++    // "0xAA 0x00" 2-byte packet is sent following a mouse hardware reset.
++    // This can happen if the user removed and then inserted the same or a
++    // different mouse to the mouse port. Reset the mouse and hope for the
++    // best. KVM switches should not trigger this when switching stations.
++    //
++
++    scheduleMouseReset();
++  }
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::dispatchRelativePointerEventWithPacket(UInt8 * packet,
++                                                           UInt32  packetSize)
++{
++  //
++  // Process the three byte mouse packet that was retreived from the mouse.
++  // The format of the bytes is as follows:
++  //
++  // 7  6  5  4  3  2  1  0
++  // YO XO YS XS 1  M  R  L
++  // X7 X6 X5 X4 X3 X3 X1 X0
++  // Y7 Y6 Y5 Y4 Y3 Y2 Y1 Y0
++  // Z7 Z6 Z5 Z4 Z3 Z2 Z1 Z0 <- fourth byte returned only for Intellimouse type
++  //
++  //  0  0 B5 B4 Z3 Z2 Z1 Z0 <- fourth byte for 5-button wheel mouse mode
++  //
++
++  UInt32       buttons = 0;
++  SInt32       dx;
++  SInt32       dy;
++  SInt16       dz = 0;
++  AbsoluteTime now;
++
++  if ( (packet[0] & 0x1) ) buttons |= 0x1;  // left button   (bit 0 in packet)
++  if ( (packet[0] & 0x2) ) buttons |= 0x2;  // right button  (bit 1 in packet)
++  if ( (packet[0] & 0x4) ) buttons |= 0x4;  // middle button (bit 2 in packet)
++
++  dx = ((packet[0] & 0x10) ? 0xffffff00 : 0 ) | packet[1];
++  dy = -(((packet[0] & 0x20) ? 0xffffff00 : 0 ) | packet[2]);
++
++  clock_get_uptime(&now);
++  if (_packetsLogged++ < 4)
++    IOLog("ApplePS2Mouse: packet dx=%d dy=%d buttons=%u bytes=%u\n", dx, dy, buttons, packetSize);
++
++  if ( packetSize > 3 )
++  {
++    // Pull out fourth and fifth buttons.
++    if (_type == kMouseTypeIntellimouseExplorer)
++    {
++      if (packet[3] & 0x10) buttons |= 0x8;  // fourth button (bit 4 in packet)
++      if (packet[3] & 0x20) buttons |= 0x10; // fifth button  (bit 5 in packet)
++    }
++    dispatchRelativePointerEvent(dx, dy, buttons, now);
++
++    //
++    // We treat the 4th byte in the packet as a 8-bit signed Z value.
++    // There are mice that can report only 4-bits for the Z data, and
++    // use two of the remaining 4 bits for buttons 4 and 5. To enable
++    // the 5-button mouse mode, the command sequence should be:
++    //
++    // setMouseSampleRate(200);
++    // setMouseSampleRate(200);
++    // setMouseSampleRate(80);
++    //
++    // Those devices will return 0x04 for the device ID.
++    //
++    // %%KCD - As it turns out, the valid range for scroll data from
++    // PS2 mice is -8 to +7, thus the upper four bits are just a sign
++    // bit.  If we just sign extend the lower four bits, the scroll
++    // calculation works for normal scrollwheel mice and five button mice.
++    dz = (SInt16)(((SInt8)(packet[3] << 4)) >> 4);
++    if ( dz )
++    {
++      //
++      // The Z counter is negative on an upwards scroll (away from the user),
++      // and positive when scrolling downwards. Invert this before passing to
++      // HID/CG.
++      //
++      dispatchScrollWheelEvent(-dz, 0, 0, now);
++    }
++  }
++  else
++  {
++    dispatchRelativePointerEvent(dx, dy, buttons, now);
++  }
++
++  return;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::setMouseEnable(bool enable)
++{
++  //
++  // Instructs the mouse to start or stop the reporting of mouse events.
++  // Be aware that while the mouse is enabled, asynchronous mouse events
++  // may arrive in the middle of command sequences sent to the controller,
++  // and may get confused for expected command responses.
++  //
++  // It is safe to issue this request from the interrupt/completion context.
++  //
++
++  PS2Request * request = _device->allocateRequest();
++
++  // (mouse enable/disable command)
++  request->commands[0].command = kPS2C_WriteCommandPort;
++  request->commands[0].inOrOut = kCP_TransmitToMouse;
++  request->commands[1].command = kPS2C_WriteDataPort;
++  request->commands[1].inOrOut = (enable)?kDP_Enable:kDP_SetDefaultsAndDisable;
++  request->commands[2].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[2].inOrOut = kSC_Acknowledge;
++  request->commandsCount = 3;
++  _device->submitRequestAndBlock(request);
++  _device->freeRequest(request);
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::setMouseSampleRate(UInt8 sampleRate)
++{
++  //
++  // Instructs the mouse to change its sampling rate to the given value, in
++  // reports per second.
++  //
++  // It is safe to issue this request from the interrupt/completion context.
++  //
++
++  PS2Request * request = _device->allocateRequest();
++
++  // (set mouse sample rate command)
++  request->commands[0].command = kPS2C_WriteCommandPort;
++  request->commands[0].inOrOut = kCP_TransmitToMouse;
++  request->commands[1].command = kPS2C_WriteDataPort;
++  request->commands[1].inOrOut = kDP_SetMouseSampleRate;
++  request->commands[2].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[2].inOrOut = kSC_Acknowledge;
++  request->commands[3].command = kPS2C_WriteCommandPort;
++  request->commands[3].inOrOut = kCP_TransmitToMouse;
++  request->commands[4].command = kPS2C_WriteDataPort;
++  request->commands[4].inOrOut = sampleRate;
++  request->commands[5].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[5].inOrOut = kSC_Acknowledge;
++  request->commandsCount = 6;
++  _device->submitRequest(request); // asynchronous, auto-free'd
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::setMouseResolution(UInt8 resolution)
++{
++  //
++  // Instructs the mouse to change its resolution given the following
++  // resolution codes:
++  //
++  // 0 =  25 dpi
++  // 1 =  50 dpi
++  // 2 = 100 dpi
++  // 3 = 200 dpi
++  //
++  // It is safe to issue this request from the interrupt/completion context.
++  //
++
++  PS2Request * request = _device->allocateRequest();
++
++  // (set mouse resolution command)
++  request->commands[0].command = kPS2C_WriteCommandPort;
++  request->commands[0].inOrOut = kCP_TransmitToMouse;
++  request->commands[1].command = kPS2C_WriteDataPort;
++  request->commands[1].inOrOut = kDP_SetMouseResolution;
++  request->commands[2].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[2].inOrOut = kSC_Acknowledge;
++  request->commands[3].command = kPS2C_WriteCommandPort;
++  request->commands[3].inOrOut = kCP_TransmitToMouse;
++  request->commands[4].command = kPS2C_WriteDataPort;
++  request->commands[4].inOrOut = resolution;
++  request->commands[5].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[5].inOrOut = kSC_Acknowledge;
++  request->commandsCount = 6;
++  _device->submitRequest(request); // asynchronous, auto-free'd
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++PS2MouseId ApplePS2Mouse::setIntellimouseMode()
++{
++  //
++  // Determines whether this mouse is a Microsoft Intellimouse, and if it is,
++  // it enables it (the mouse will send 4 byte packets for mouse events from
++  // then on). Returns true if the Intellimouse mode was succesfully enabled.
++  //
++  // Do NOT issue this request from the interrupt/completion context.
++  //
++
++  UInt8      mouseIDByte;
++  PS2MouseId mouseID;
++
++  //
++  // Generate the special command sequence to enable the 'Intellimouse' mode.
++  // The sequence is to set the sampling rate to 200, 100, then 80, at which
++  // point the mouse will start sending 4 byte packets for mouse events and
++  // return a mouse ID of 3.
++  //
++
++  setMouseSampleRate(200);
++  setMouseSampleRate(100);
++  setMouseSampleRate(80 );
++
++  //
++  // Pause before sending the next command after switching mouse mode.
++  //
++
++  IOSleep(50);
++
++  //
++  // Determine whether we have an Intellimouse by asking for the mouse's ID.
++  //
++
++  mouseIDByte = getMouseID();
++  switch(mouseIDByte)
++  {
++    // %%KCD - I have a device that (incorrectly?) responds
++    // with the Intellimouse Explorer mouse ID in response to the standard
++    // Intellimouse device query.  It also seems to then go into
++    // five button mode in that case, so look for that here.
++    case kMouseTypeIntellimouseExplorer:
++      mouseID = kMouseTypeIntellimouseExplorer;
++      break;
++    case kMouseTypeIntellimouse:
++      mouseID = kMouseTypeIntellimouse;
++      break;
++    default:
++      mouseID = kMouseTypeStandard;
++      break;
++  }
++
++  if (mouseID == kMouseTypeIntellimouse)
++  {
++    // Try to enter 5 button mode if we're not there already.
++    // Same code as above, more or less.
++    setMouseSampleRate(200);
++    setMouseSampleRate(200);
++    setMouseSampleRate(80 );
++    IOSleep(50);
++
++    mouseIDByte = getMouseID();
++    switch (mouseIDByte)
++    {
++      case kMouseTypeIntellimouseExplorer:
++        mouseID = kMouseTypeIntellimouseExplorer;
++        break;
++      default:
++        mouseID = kMouseTypeIntellimouse;
++        break;
++    }
++  }
++
++  //
++  // Restore the original sampling rate, before we obliterated it.
++  //
++
++  setMouseSampleRate(_mouseInfoBytes & 0x0000FF);
++
++  return mouseID;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++UInt32 ApplePS2Mouse::getMouseInformation()
++{
++  //
++  // Asks the mouse to transmit its three information bytes.  Should the
++  // mouse not respond, a value of (UInt32)(-1) is returned.
++  //
++  // Do NOT issue this request from the interrupt/completion context.
++  //
++
++  PS2Request * request     = _device->allocateRequest();
++  UInt32       returnValue = (UInt32)(-1);
++
++  // (get information command)
++  request->commands[0].command = kPS2C_WriteCommandPort;
++  request->commands[0].inOrOut = kCP_TransmitToMouse;
++  request->commands[1].command = kPS2C_WriteDataPort;
++  request->commands[1].inOrOut = kDP_GetMouseInformation;
++  request->commands[2].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[2].inOrOut = kSC_Acknowledge;
++  request->commands[3].command = kPS2C_ReadDataPort;
++  request->commands[3].inOrOut = 0;
++  request->commands[4].command = kPS2C_ReadDataPort;
++  request->commands[4].inOrOut = 0;
++  request->commands[5].command = kPS2C_ReadDataPort;
++  request->commands[5].inOrOut = 0;
++  request->commandsCount = 6;
++  _device->submitRequestAndBlock(request);
++
++  if (request->commandsCount == 6) // success?
++  {
++    returnValue = ((UInt32)request->commands[3].inOrOut << 16) |
++                  ((UInt32)request->commands[4].inOrOut << 8 ) |
++                  ((UInt32)request->commands[5].inOrOut);
++  }
++  _device->freeRequest(request);
++  
++  return returnValue;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++UInt8 ApplePS2Mouse::getMouseID()
++{
++  //
++  // Asks the mouse to transmit its identification byte.  Should the mouse
++  // not respond, a value of (UInt8)(-1) is returned.
++  //
++  // Note that some documentation on PS/2 mice implies that two identification
++  // bytes are returned and not one.  This was proven to be false in my tests.
++  //
++  // Do NOT issue this request from the interrupt/completion context.
++  //
++
++  PS2Request * request     = _device->allocateRequest();
++  UInt8        returnValue = (UInt8)(-1);
++
++  // (get information command)
++  request->commands[0].command = kPS2C_WriteCommandPort;
++  request->commands[0].inOrOut = kCP_TransmitToMouse;
++  request->commands[1].command = kPS2C_WriteDataPort;
++  request->commands[1].inOrOut = kDP_GetId;
++  request->commands[2].command = kPS2C_ReadDataPortAndCompare;
++  request->commands[2].inOrOut = kSC_Acknowledge;
++  request->commands[3].command = kPS2C_ReadDataPort;
++  request->commands[3].inOrOut = 0;
++  request->commandsCount = 4;
++  _device->submitRequestAndBlock(request);
++
++  if (request->commandsCount == 4) // success?
++    returnValue = request->commands[3].inOrOut;
++
++  _device->freeRequest(request);
++
++  return returnValue;
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::setCommandByte(UInt8 setBits, UInt8 clearBits)
++{
++  //
++  // Sets the bits setBits and clears the bits clearBits "atomically" in the
++  // controller's Command Byte.   Since the controller does not provide such
++  // a read-modify-write primitive, we resort to a test-and-set try loop.
++  //
++  // Do NOT issue this request from the interrupt/completion context.
++  //
++
++  UInt8        commandByte;
++  UInt8        commandByteNew;
++  PS2Request * request = _device->allocateRequest();
++
++  do
++  {
++    // (read command byte)
++    request->commands[0].command = kPS2C_WriteCommandPort;
++    request->commands[0].inOrOut = kCP_GetCommandByte;
++    request->commands[1].command = kPS2C_ReadDataPort;
++    request->commands[1].inOrOut = 0;
++    request->commandsCount = 2;
++    _device->submitRequestAndBlock(request);
++
++    //
++    // Modify the command byte as requested by caller.
++    //
++
++    commandByte    = request->commands[1].inOrOut;
++    commandByteNew = (commandByte | setBits) & (~clearBits);
++
++    // ("test-and-set" command byte)
++    request->commands[0].command = kPS2C_WriteCommandPort;
++    request->commands[0].inOrOut = kCP_GetCommandByte;
++    request->commands[1].command = kPS2C_ReadDataPortAndCompare;
++    request->commands[1].inOrOut = commandByte;
++    request->commands[2].command = kPS2C_WriteCommandPort;
++    request->commands[2].inOrOut = kCP_SetCommandByte;
++    request->commands[3].command = kPS2C_WriteDataPort;
++    request->commands[3].inOrOut = commandByteNew;
++    request->commandsCount = 4;
++    _device->submitRequestAndBlock(request);
++
++    //
++    // Repeat this loop if last command failed, that is, if the old command byte
++    // was modified since we first read it.
++    //
++
++  } while (request->commandsCount != 4);  
++
++  _device->freeRequest(request);
++}
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++
++void ApplePS2Mouse::setDevicePowerState( UInt32 whatToDo )
++{
++    switch ( whatToDo )
++    {
++        case kPS2C_DisableDevice:
++
++            // Disable mouse (synchronous).
++            setMouseEnable( false );
++            break;
++
++        case kPS2C_EnableDevice:
++            
++            // Enable mouse and restore state.
++            resetMouse();
++            break;
++    }
++}
+diff --git a/Kernel/Extensions/ApplePS2Controller/ApplePS2Mouse.h b/Kernel/Extensions/ApplePS2Controller/ApplePS2Mouse.h
+new file mode 100644
+index 000000000..5f4fb279c
+--- /dev/null
++++ b/Kernel/Extensions/ApplePS2Controller/ApplePS2Mouse.h
+@@ -0,0 +1,105 @@
++/*
++ * Copyright (c) 1998-2000 Apple Computer, Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * The contents of this file constitute Original Code as defined in and
++ * are subject to the Apple Public Source License Version 1.1 (the
++ * "License").  You may not use this file except in compliance with the
++ * License.  Please obtain a copy of the License at
++ * http://www.apple.com/publicsource and read it before using this file.
++ * 
++ * This Original Code and all software distributed under the License are
++ * distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE OR NON-INFRINGEMENT.  Please see the
++ * License for the specific language governing rights and limitations
++ * under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted and modified from apple-oss-distributions/ApplePS2Mouse
++ * (031c262b4ee1d7c48bfe962c8395d3266cf91917) for ravynOS macOS bring-up
++ * (2026-10-19 to 2026-11-15) under APSL-2.0 clause 2.2(b).
++ */
++
++#ifndef _APPLEPS2MOUSE_H
++#define _APPLEPS2MOUSE_H
++
++#include "ApplePS2MouseDevice.h"
++#include <IOKit/hidsystem/IOHIPointing.h>
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++// Local Declarations
++//
++
++#define kPacketLengthMax          4
++#define kPacketLengthStandard     3
++#define kPacketLengthIntellimouse 4
++
++typedef enum
++{
++  kMouseTypeStandard             = 0x00,
++  kMouseTypeIntellimouse         = 0x03,
++  kMouseTypeIntellimouseExplorer = 0x04
++} PS2MouseId;
++
++// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
++// ApplePS2Mouse Class Declaration
++//
++
++class ApplePS2Mouse : public IOHIPointing 
++{
++  OSDeclareDefaultStructors(ApplePS2Mouse);
++
++private:
++  ApplePS2MouseDevice * _device;
++  unsigned              _interruptHandlerInstalled:1;
++  unsigned              _powerControlHandlerInstalled:1;
++  UInt8                 _packetBuffer[kPacketLengthMax];
++  UInt32                _packetByteCount;
++  UInt32                _packetLength;
++  IOFixed               _resolution;                // (dots per inch)
++  PS2MouseId            _type;
++  IOItemCount           _buttonCount;
++  UInt32                _mouseInfoBytes;
++  UInt32                _mouseResetCount;
++  UInt32                _packetsLogged;
++  UInt32                _vmwarePacketsLogged;
++  bool                  _vmwarePointer;
++
++  virtual void   dispatchRelativePointerEventWithPacket(UInt8 * packet,
++                                                        UInt32  packetSize);
++  virtual UInt8  getMouseID();
++  virtual UInt32 getMouseInformation();
++  virtual void   setCommandByte(UInt8 setBits, UInt8 clearBits);
++  virtual PS2MouseId setIntellimouseMode();
++  virtual void   setMouseEnable(bool enable);
++  virtual void   setMouseSampleRate(UInt8 sampleRate);
++  virtual void   setMouseResolution(UInt8 resolution);
++  virtual void   scheduleMouseReset();
++  virtual void   resetMouse();
++  virtual void   setDevicePowerState(UInt32 whatToDo);
++
++protected:
++  virtual IOItemCount buttonCount();
++  virtual IOFixed     resolution();
++
++public:
++  virtual bool init(OSDictionary * properties);
++  virtual ApplePS2Mouse * probe(IOService * provider, SInt32 * score);
++
++  virtual bool start(IOService * provider);
++  virtual void stop(IOService * provider);
++
++  virtual void interruptOccurred(UInt8 data);
++  static void interruptAction(void *target, UInt8 data);
++  static void powerAction(void *target, UInt32 state);
++
++  virtual UInt32 deviceType();
++  virtual UInt32 interfaceID();
++};
++
++#endif /* _APPLEPS2MOUSE_H */
+diff --git a/Kernel/Extensions/ApplePS2Controller/PROVENANCE.md b/Kernel/Extensions/ApplePS2Controller/PROVENANCE.md
+new file mode 100644
+index 000000000..ebef19568
+--- /dev/null
++++ b/Kernel/Extensions/ApplePS2Controller/PROVENANCE.md
+@@ -0,0 +1,5 @@
++# PS/2 mouse port provenance
++
++ApplePS2Mouse.cpp/.h originate from https://github.com/apple-oss-distributions/ApplePS2Mouse at 031c262b4ee1d7c48bfe962c8395d3266cf91917. Original APSL headers retained. Local changes adapt callbacks to the controller C function ABI, initialize state, add diagnostics and optional VMware pointer integration.
++
++VMwarePointer.cpp/.h are a local implementation of the published VMware absolute-pointer I/O-port protocol, not copied Linux driver code. Protocol references inspected 2026-10-19: VMware open-vm-tools lib/include/backdoor_def.h (https://github.com/vmware/open-vm-tools/blob/master/open-vm-tools/lib/include/backdoor_def.h); VMware-authored Linux drivers/input/mouse/vmmouse.c (https://github.com/torvalds/linux/blob/master/drivers/input/mouse/vmmouse.c). Constants39/40/41, ID handshake, 4-word records, button bits, absolute/relative flag and coordinate range correspond to that interface. CPU vendor and GETVERSION checks gate I/O; original PS/2 path remains fallback.
+diff --git a/Kernel/Extensions/ApplePS2Controller/VMwarePointer.cpp b/Kernel/Extensions/ApplePS2Controller/VMwarePointer.cpp
+new file mode 100644
+index 000000000..fd252087f
+--- /dev/null
++++ b/Kernel/Extensions/ApplePS2Controller/VMwarePointer.cpp
+@@ -0,0 +1,57 @@
++// VMware absolute-pointer protocol adapter. Local implementation; see PROVENANCE.md.
++#include "VMwarePointer.h"
++
++namespace {
++const UInt32 magic = 0x564d5868;
++struct Registers { UInt32 a, b, c, d; };
++Registers call(UInt32 command, UInt32 argument, UInt32 initialB = 0)
++{
++    Registers r = {magic, argument, command, 0x5658};
++    if (initialB) r.b = initialB;
++    UInt32 si = 0, di = 0;
++    __asm__ volatile("inl %%dx, %%eax" : "+a"(r.a), "+b"(r.b),
++                     "+c"(r.c), "+d"(r.d), "+S"(si), "+D"(di) : : "memory");
++    return r;
++}
++bool isVMware()
++{
++    UInt32 a = 0x40000000, b, c, d;
++    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
++    return b == 0x61774d56 && c == 0x4d566572 && d == 0x65726177;
++}
++}
++
++bool VMwarePointerEnable()
++{
++    if (!isVMware()) return false;
++    Registers version = call(10, 0, ~magic);
++    if (version.b != magic || version.a == 0xffffffff) return false;
++    call(41, 0x45414552); // Request protocol identification.
++    UInt32 status = call(40, 0).a;
++    if ((status & 0xffff0000) == 0xffff0000 || !(status & 0xffff)) {
++        VMwarePointerDisable();
++        return false;
++    }
++    if (call(39, 1).a != 0x3442554a) {
++        VMwarePointerDisable();
++        return false;
++    }
++    call(41, 0x53424152); // Absolute mode, 16-bit coordinates.
++    return true;
++}
++
++void VMwarePointerDisable() { call(41, 0xf5); }
++
++int VMwarePointerRead(VMwarePointerEvent *event)
++{
++    UInt32 status = call(40, 0).a;
++    UInt32 words = status & 0xffff;
++    if ((status & 0xffff0000) == 0xffff0000 || words % 4) return -1;
++    if (!words) return 0;
++    Registers data = call(39, 4);
++    event->flags = data.a;
++    event->x = data.b;
++    event->y = data.c;
++    event->wheel = static_cast<SInt8>(data.d & 0xff);
++    return 1;
++}
+diff --git a/Kernel/Extensions/ApplePS2Controller/VMwarePointer.h b/Kernel/Extensions/ApplePS2Controller/VMwarePointer.h
+new file mode 100644
+index 000000000..8ebfc90e5
+--- /dev/null
++++ b/Kernel/Extensions/ApplePS2Controller/VMwarePointer.h
+@@ -0,0 +1,10 @@
++// VMware absolute-pointer protocol adapter. Local implementation; see PROVENANCE.md.
++#ifndef RAVYN_VMWARE_POINTER_H
++#define RAVYN_VMWARE_POINTER_H
++#include <IOKit/IOTypes.h>
++struct VMwarePointerEvent { UInt32 flags, x, y; SInt32 wheel; };
++bool VMwarePointerEnable();
++void VMwarePointerDisable();
++// 1 = event, 0 = empty, -1 = invalid/error status.
++int VMwarePointerRead(VMwarePointerEvent *event);
++#endif
+diff --git a/Kernel/Extensions/IOACPIFamily/Info-PlatformOnly.plist b/Kernel/Extensions/IOACPIFamily/Info-PlatformOnly.plist
+new file mode 100644
+index 000000000..b7462b530
+--- /dev/null
++++ b/Kernel/Extensions/IOACPIFamily/Info-PlatformOnly.plist
+@@ -0,0 +1,96 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>CFBundleDevelopmentRegion</key>
++	<string>en</string>
++	<key>CFBundleExecutable</key>
++	<string>RavynACPIPlatform</string>
++	<key>CFBundleIdentifier</key>
++	<string>com.ravynos.driver.ACPIPlatform</string>
++	<key>CFBundleInfoDictionaryVersion</key>
++	<string>6.0</string>
++	<key>CFBundleName</key>
++	<string>ravynOS ACPI platform provider</string>
++	<key>CFBundlePackageType</key>
++	<string>KEXT</string>
++	<key>CFBundleShortVersionString</key>
++	<string>1.3.0</string>
++	<key>CFBundleVersion</key>
++	<string>1</string>
++	<key>IOKitPersonalities</key>
++	<dict>
++		<key>ACPI Platform Expert</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.ravynos.driver.ACPIPlatform</string>
++			<key>IOClass</key>
++			<string>ACPIPlatformExpert</string>
++			<key>IONameMatch</key>
++			<string>ACPI</string>
++			<key>IOProviderClass</key>
++			<string>IOPlatformExpertDevice</string>
++		</dict>
++		<key>ACPI RTC</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.ravynos.driver.ACPIPlatform</string>
++			<key>IOClass</key>
++			<string>ACPIRTC</string>
++			<key>IONameMatch</key>
++			<string>rtc</string>
++			<key>IOProviderClass</key>
++			<string>IOPlatformDevice</string>
++		</dict>
++		<key>ACPI X86 CPU</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.ravynos.driver.ACPIPlatform</string>
++			<key>IOClass</key>
++			<string>ACPICPU</string>
++			<key>IONameMatch</key>
++			<string>processor</string>
++			<key>IOProbeScore</key>
++			<integer>9001</integer>
++			<key>IOProviderClass</key>
++			<string>IOCPU</string>
++		</dict>
++		<key>EFI NVRAM</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.ravynos.driver.ACPIPlatform</string>
++			<key>IOClass</key>
++			<string>EFINVRAM</string>
++			<key>IONameMatch</key>
++			<string>nvram</string>
++			<key>IOProviderClass</key>
++			<string>IOPlatformDevice</string>
++		</dict>
++	</dict>
++	<key>NSHumanReadableCopyright</key>
++	<string>Copyright © 2026 ravynOS Project. All rights reserved.</string>
++	<key>OSBundleCompatibleVersion</key>
++	<string>1.0.0</string>
++	<key>OSBundleLibraries</key>
++	<dict>
++		<key>com.apple.driver.AppleAPIC</key>
++		<string>1.4</string>
++		<key>com.apple.driver.ApplePS2Controller</key>
++		<string>1.1.0</string>
++		<key>com.apple.iokit.IOACPIFamily</key>
++		<string>1.4</string>
++		<key>com.apple.iokit.IOPCIFamily</key>
++		<string>2.9</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>7.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.private</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.unsupported</key>
++		<string>8.0.0</string>
++	</dict>
++	<key>OSBundleRequired</key>
++	<string>Root</string>
++</dict>
++</plist>
+diff --git a/Kernel/Extensions/IOACPIFamily/PROVENANCE.md b/Kernel/Extensions/IOACPIFamily/PROVENANCE.md
+new file mode 100644
+index 000000000..52174fb9a
+--- /dev/null
++++ b/Kernel/Extensions/IOACPIFamily/PROVENANCE.md
+@@ -0,0 +1,9 @@
++# ACPI interface experiment
++
++Default combined provider preserves the existing ravynOS interface. Optional `ACPI_COMPONENT=platform` builds RavynACPIPlatform without its duplicate IOACPIPlatformDevice implementation or ACPI-global symbols. It derives from the genuine IOACPIPlatformExpert interface, provided at runtime by unmodified Apple IOACPIFamily1.4 from authenticated Catalina19H15 Core.pkg.
++
++The public abstract interface header in include/apple-acpi/ is copied unchanged from Apple OSS IOACPIFamily commit cc036fa50c532d2ef738cf2a9c13f3ff00fb5b1f; APSL1.1 header retained. Public source reports1.3; it is used as an interface declaration, not relabelled as1.4. Shipped1.4 binary SHA256 b13d2438457dfbaaabcefc366546d80ad7660d46294a12df587c8897224eb88e supplies the actual implementation and advertised version.
++
++REA/Ghidra12.1.4 procedure inventory ev_fec83a589875114f6af2279fc486eb6c08053664f247c90e0fd0bd7572bcf79c observes all32 reserved IOACPIPlatformDevice entries and its concrete API. IOACPIPlatformExpert::start analysis ev_55ed53757027513034b9e3b4421adcd7b5ed790395de758a3afec3c051fa3757 matches the public startup/global-key validation pattern. Static observations do not prove runtime behavior. Split provider retains custom configure/createNub routing explicitly through IOPlatformExpert and keeps its resource lock/one-instance guard separate from Apple global keys.
++
++No Apple binary, dependency version or imported method is replaced with a stub. Runtime testing of the split profile remains required.
+diff --git a/Kernel/Extensions/IOACPIFamily/include/apple-acpi/IOACPIPlatformExpert.h b/Kernel/Extensions/IOACPIFamily/include/apple-acpi/IOACPIPlatformExpert.h
+new file mode 100644
+index 000000000..413f39663
+--- /dev/null
++++ b/Kernel/Extensions/IOACPIFamily/include/apple-acpi/IOACPIPlatformExpert.h
+@@ -0,0 +1,182 @@
++/*
++ * Copyright (c) 2003-2005 Apple Computer, Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * The contents of this file constitute Original Code as defined in and
++ * are subject to the Apple Public Source License Version 1.1 (the
++ * "License").  You may not use this file except in compliance with the
++ * License.  Please obtain a copy of the License at
++ * http://www.apple.com/publicsource and read it before using this file.
++ * 
++ * This Original Code and all software distributed under the License are
++ * distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE OR NON-INFRINGEMENT.  Please see the
++ * License for the specific language governing rights and limitations
++ * under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted from Apple IOACPIFamily headers for ravynOS
++ * (2026-10-19 to 2026-11-15) under APSL-2.0 clause 2.2(b).
++ */
++
++#ifndef _IOKIT_IOACPIPLATFORMEXPERT_H
++#define _IOKIT_IOACPIPLATFORMEXPERT_H
++
++#include <IOKit/IOPlatformExpert.h>           // superclass
++#include <IOKit/acpi/IOACPIPlatformDevice.h>  // children
++
++class IOACPIPlatformExpert : public IODTPlatformExpert
++{
++    OSDeclareAbstractStructors( IOACPIPlatformExpert )
++
++    friend class IOACPIPlatformDevice;
++
++protected:
++    /*! @struct ExpansionData
++        @discussion This structure will be used to expand the capablilties
++                    of the class in the future.
++     */
++    struct ExpansionData { };
++
++    /*! @var reserved
++        Reserved for future use. (Internal use only)
++     */
++    ExpansionData *  reserved;
++
++public:
++    virtual bool     start( IOService * provider );
++
++protected:
++    // Map ACPI event to interrupt event source index
++
++    virtual SInt32   installDeviceInterruptForFixedEvent(
++                                  IOService *  device,
++                                  UInt32       fixedEvent ) = 0;
++
++    virtual SInt32   installDeviceInterruptForGPE(
++                                  IOService *  device,
++                                  UInt32       gpeNumber,
++                                  void *       gpeBlockDevice,
++                                  IOOptionBits options ) = 0;
++
++    // ACPI global lock acquisition
++
++    virtual IOReturn acquireGlobalLock( IOService *             client,
++                                        UInt32 *                lockToken,
++                                        const mach_timespec_t * timeout ) = 0;
++
++    virtual void     releaseGlobalLock( IOService * client,
++                                        UInt32      lockToken ) = 0;
++
++    // ACPI method and object evaluation
++
++    virtual IOReturn validateObject( IOACPIPlatformDevice * device,
++                                     const OSSymbol *       objectName ) = 0;
++
++    virtual IOReturn validateObject( IOACPIPlatformDevice * device,
++                                     const char *           objectName );
++
++    virtual IOReturn evaluateObject( IOACPIPlatformDevice * device,
++                                     const OSSymbol *       objectName,
++                                     OSObject **            result,
++                                     OSObject *             params[],
++                                     IOItemCount            paramCount,
++                                     IOOptionBits           options ) = 0;
++
++    virtual IOReturn evaluateObject( IOACPIPlatformDevice * device,
++                                     const char *           objectName,
++                                     OSObject **            result,
++                                     OSObject *             params[],
++                                     IOItemCount            paramCount,
++                                     IOOptionBits           options );
++
++    // ACPI table
++
++    virtual const OSData * getACPITableData(
++                                     const char * tableName,
++                                     UInt32       tableInstance ) = 0;
++
++    // Address space handler
++
++    virtual IOReturn registerAddressSpaceHandler(
++                                   IOACPIPlatformDevice *    device,
++                                   IOACPIAddressSpaceID      spaceID,
++                                   IOACPIAddressSpaceHandler handler,
++                                   void *                    context,
++                                   IOOptionBits              options ) = 0;
++
++    virtual void     unregisterAddressSpaceHandler(
++                                   IOACPIPlatformDevice *    device,
++                                   IOACPIAddressSpaceID      spaceID,
++                                   IOACPIAddressSpaceHandler handler,
++                                   IOOptionBits              options ) = 0;
++
++    // Address space read/write
++
++    virtual IOReturn readAddressSpace(  UInt64 *             value,
++                                        IOACPIAddressSpaceID spaceID,
++                                        IOACPIAddress        address,
++                                        UInt32               bitWidth,
++                                        UInt32               bitOffset,
++                                        IOOptionBits         options ) = 0;
++
++    virtual IOReturn writeAddressSpace( UInt64               value,
++                                        IOACPIAddressSpaceID spaceID,
++                                        IOACPIAddress        address,
++                                        UInt32               bitWidth,
++                                        UInt32               bitOffset,            
++                                        IOOptionBits         options ) = 0;
++
++    // Device power management
++
++    virtual IOReturn setDevicePowerState( IOACPIPlatformDevice * device,
++                                          UInt32 powerState ) = 0;
++
++    virtual IOReturn getDevicePowerState( IOACPIPlatformDevice * device,
++                                          UInt32 * powerState ) = 0;
++
++    virtual IOReturn setDeviceWakeEnable( IOACPIPlatformDevice * device,
++                                          bool enable ) = 0;
++
++    // vtable padding
++
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  0 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  1 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  2 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  3 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  4 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  5 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  6 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  7 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  8 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert,  9 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 10 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 11 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 12 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 13 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 14 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 15 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 16 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 17 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 18 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 19 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 20 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 21 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 22 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 23 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 24 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 25 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 26 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 27 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 28 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 29 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 30 );
++    OSMetaClassDeclareReservedUnused( IOACPIPlatformExpert, 31 );
++};
++
++#endif /* !_IOKIT_IOACPIPLATFORMEXPERT_H */
+diff --git a/Kernel/Extensions/IOGraphics/Info-IOGOPOnly.plist b/Kernel/Extensions/IOGraphics/Info-IOGOPOnly.plist
+new file mode 100644
+index 000000000..ca5e9a3a4
+--- /dev/null
++++ b/Kernel/Extensions/IOGraphics/Info-IOGOPOnly.plist
+@@ -0,0 +1,67 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>CFBundleDevelopmentRegion</key>
++	<string>English</string>
++	<key>CFBundleExecutable</key>
++	<string>IOGOPFramebuffer</string>
++	<key>CFBundleGetInfoString</key>
++	<string>1.0.0, Copyright 2026 Zoe Knox. All rights reserved.</string>
++	<key>CFBundleIconFile</key>
++	<string></string>
++	<key>CFBundleIdentifier</key>
++	<string>com.ravynos.iokit.IOGOPFramebuffer</string>
++	<key>CFBundleInfoDictionaryVersion</key>
++	<string>6.0</string>
++	<key>CFBundleName</key>
++	<string>I/O Kit Boot Graphics</string>
++	<key>CFBundlePackageType</key>
++	<string>KEXT</string>
++	<key>CFBundleShortVersionString</key>
++	<string>1.0.0</string>
++	<key>CFBundleSignature</key>
++	<string>????</string>
++	<key>CFBundleVersion</key>
++	<string>1.0.0</string>
++	<key>IOKitPersonalities</key>
++	<dict>
++		<key>GOP Display</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.ravynos.iokit.IOGOPFramebuffer</string>
++			<key>IOClass</key>
++			<string>IOGOPFramebuffer</string>
++			<key>IOProbeScore</key>
++			<integer>2000</integer>
++			<key>IONameMatch</key>
++			<string>display</string>
++			<key>IOProviderClass</key>
++			<string>IOPCIDevice</string>
++		</dict>
++	</dict>
++	<key>OSBundleCompatibleVersion</key>
++	<string>1.0.0</string>
++	<key>OSBundleLibraries</key>
++	<dict>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.private</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.bsd</key>
++		<string>8.0.0</string>
++		<key>com.apple.kpi.unsupported</key>
++		<string>8.0.0</string>
++		<key>com.apple.iokit.IOPCIFamily</key>
++		<string>2.9</string>
++		<key>com.apple.iokit.IOGraphicsFamily</key>
++		<string>576.1</string>
++	</dict>
++	<key>OSBundleRequired</key>
++	<string>Safe Boot</string>
++</dict>
++</plist>
+diff --git a/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDLegacyPointer.inc b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDLegacyPointer.inc
+new file mode 100644
+index 000000000..bd6be0a66
+--- /dev/null
++++ b/Kernel/Extensions/IOHIDFamily/IOHIDSystem/IOHIDLegacyPointer.inc
+@@ -0,0 +1,164 @@
++/* Native legacy IOHIPointing -> NX event adapter for the reduced HID build.
++ * Runs on IOHIDSystem's command gate and uses its existing cursor and queue APIs.
++ * Standard pointing callbacks/EV button numbering follow Apple's IOHIDFamily.
++ */
++struct IOHIDSystem::LegacyPointerEvent {
++    int buttons, dx, dy;
++    bool absolute, scroll;
++    IOGPoint position;
++    IOGBounds bounds;
++    NXEventData data;
++    AbsoluteTime time;
++    OSObject *sender;
++};
++
++void IOHIDSystem::legacyRelativePointer(OSObject *target, int buttons, int dx, int dy,
++                                        AbsoluteTime time, OSObject *sender, void *)
++{
++    IOHIDSystem *self = static_cast<IOHIDSystem *>(target);
++    LegacyPointerEvent event = {};
++    event.buttons = buttons; event.dx = dx; event.dy = dy;
++    event.time = time; event.sender = sender;
++    self->cmdGate->runAction(legacyPointerGated, &event);
++}
++
++void IOHIDSystem::legacyAbsolutePointer(OSObject *target, int buttons, IOGPoint *position,
++        IOGBounds *bounds, bool proximity, int, int, AbsoluteTime time, OSObject *sender, void *)
++{
++    if (!proximity || !position || !bounds) return;
++    IOHIDSystem *self = static_cast<IOHIDSystem *>(target);
++    LegacyPointerEvent event = {};
++    event.buttons = buttons; event.absolute = true;
++    event.position = *position; event.bounds = *bounds;
++    event.time = time; event.sender = sender;
++    self->cmdGate->runAction(legacyPointerGated, &event);
++}
++
++void IOHIDSystem::legacyScrollWheel(OSObject *target, short a, short b, short c,
++        IOFixed fa, IOFixed fb, IOFixed fc, SInt32 pa, SInt32 pb, SInt32 pc,
++        SInt32, AbsoluteTime time, OSObject *sender, void *)
++{
++    IOHIDSystem *self = static_cast<IOHIDSystem *>(target);
++    LegacyPointerEvent event = {};
++    event.scroll = true; event.time = time; event.sender = sender;
++    event.data.scrollWheel.deltaAxis1 = a; event.data.scrollWheel.deltaAxis2 = b;
++    event.data.scrollWheel.deltaAxis3 = c;
++    event.data.scrollWheel.fixedDeltaAxis1 = fa; event.data.scrollWheel.fixedDeltaAxis2 = fb;
++    event.data.scrollWheel.fixedDeltaAxis3 = fc;
++    event.data.scrollWheel.pointDeltaAxis1 = pa; event.data.scrollWheel.pointDeltaAxis2 = pb;
++    event.data.scrollWheel.pointDeltaAxis3 = pc;
++    self->cmdGate->runAction(legacyPointerGated, &event);
++}
++
++IOReturn IOHIDSystem::legacyPointerGated(OSObject *target, void *argument, void *, void *, void *)
++{
++    IOHIDSystem *self = static_cast<IOHIDSystem *>(target);
++    LegacyPointerEvent &event = *static_cast<LegacyPointerEvent *>(argument);
++    if (self->_privateData->legacyPointerLogged++ < 12)
++        IOLog("IOHIDSystem: native pointer eventsOpen=%d queues=%u absolute=%d buttons=%d\n",
++              self->eventsOpen, self->dataQueueSet ? self->dataQueueSet->getCount() : 0,
++              event.absolute, event.buttons);
++    if (!self->eventsOpen) return kIOReturnNotOpen;
++    self->updateHidActivity();
++    // Keep the current coupling decision observable while diagnosing the
++    // native legacy path. Do not override WindowServer cursor ownership.
++    OSObject *coupled = self->cursorCoupled ? kOSBooleanTrue : kOSBooleanFalse;
++    if (self->getProperty("RavynLegacyCursorCoupled") != coupled)
++        self->setProperty("RavynLegacyCursorCoupled", coupled);
++    if (!event.scroll) {
++        IOGPoint old = {self->evg->cursorLoc.x, self->evg->cursorLoc.y};
++        // Derive the desktop union from live registrations. The reduced
++        // build's cached workspace is not updated by virtual-display bounds.
++        IOGBounds screen = {};
++        bool haveScreen = false;
++        for (unsigned i = 0; i < EV_MAX_SCREENS; ++i) {
++            IOGBounds *bounds = static_cast<EvScreen *>(self->evScreen)[i].desktopBounds;
++            if (!bounds || bounds->maxx - bounds->minx < 2 || bounds->maxy - bounds->miny < 2) continue;
++            if (!haveScreen) { screen = *bounds; haveScreen = true; }
++            else {
++                if (bounds->minx < screen.minx) screen.minx = bounds->minx;
++                if (bounds->miny < screen.miny) screen.miny = bounds->miny;
++                if (bounds->maxx > screen.maxx) screen.maxx = bounds->maxx;
++                if (bounds->maxy > screen.maxy) screen.maxy = bounds->maxy;
++            }
++        }
++        if (self->_privateData->legacyPointerLogged < 12)
++            IOLog("IOHIDSystem: live desktop bounds (%d,%d)-(%d,%d), screens=%d\n", screen.minx, screen.miny, screen.maxx, screen.maxy, self->screens);
++        if (!haveScreen) return kIOReturnNotReady;
++        SInt64 x = static_cast<SInt64>(old.x) + event.dx;
++        SInt64 y = static_cast<SInt64>(old.y) + event.dy;
++        if (event.absolute) {
++            SInt32 width = event.bounds.maxx - event.bounds.minx;
++            SInt32 height = event.bounds.maxy - event.bounds.miny;
++            if (width <= 0 || height <= 0) return kIOReturnBadArgument;
++            x = screen.minx + static_cast<SInt64>(event.position.x - event.bounds.minx) *
++                (screen.maxx - screen.minx - 1) / width;
++            y = screen.miny + static_cast<SInt64>(event.position.y - event.bounds.miny) *
++                (screen.maxy - screen.miny - 1) / height;
++        }
++        if (x < screen.minx) x = screen.minx;
++        if (x >= screen.maxx) x = screen.maxx - 1;
++        if (y < screen.miny) y = screen.miny;
++        if (y >= screen.maxy) y = screen.maxy - 1;
++        IOGPoint position = {static_cast<SInt16>(x), static_cast<SInt16>(y)};
++        self->setCursorPosition(&position, false, event.sender);
++        IOGPoint current = {self->evg->cursorLoc.x, self->evg->cursorLoc.y};
++        // An uncoupled cursor is positioned by WindowServer. _setCursorPosition
++        // deliberately restores its shared location in that mode, so comparing
++        // only current with old drops every physical movement. Preserve the
++        // requested device delta and let the server perform its normal update.
++        bool uncoupledMove = !self->cursorCoupled &&
++            (position.x != old.x || position.y != old.y);
++        if (current.x != old.x || current.y != old.y || uncoupledMove) {
++            NXEventData data = {};
++            data.mouseMove.dx = uncoupledMove ? position.x - old.x : current.x - old.x;
++            data.mouseMove.dy = uncoupledMove ? position.y - old.y : current.y - old.y;
++            int type = (event.buttons & EV_LB) ? NX_LMOUSEDRAGGED :
++                       (event.buttons & EV_RB) ? NX_RMOUSEDRAGGED : NX_MOUSEMOVED;
++            self->postEvent(type, &self->_privateData->cursorHelper.desktopLocation(), event.time, &data, event.sender);
++        }
++        UInt32 oldButtons = self->evg->buttons;
++        UInt32 changed = oldButtons ^ event.buttons;
++        if (changed) {
++            NXEventData auxiliary = {};
++            auxiliary.compound.subType = NX_SUBTYPE_AUX_MOUSE_BUTTONS;
++            UInt32 hardware = (event.buttons & ~7) | ((event.buttons & EV_LB) ? 1 : 0) |
++                ((event.buttons & EV_RB) ? 2 : 0) | ((event.buttons & 2) ? 4 : 0);
++            UInt32 hardwareChanged = (changed & ~7) | ((changed & EV_LB) ? 1 : 0) |
++                ((changed & EV_RB) ? 2 : 0) | ((changed & 2) ? 4 : 0);
++            auxiliary.compound.misc.L[0] = hardwareChanged;
++            auxiliary.compound.misc.L[1] = hardware;
++            self->evg->buttons = event.buttons;
++            self->postEvent(NX_SYSDEFINED, &self->_privateData->cursorHelper.desktopLocation(), event.time, &auxiliary, event.sender);
++            for (unsigned button = 0; button < 2; ++button) {
++                UInt32 mask = button ? EV_RB : EV_LB;
++                if (!(changed & mask)) continue;
++                bool down = event.buttons & mask;
++                if (down) {
++                    UInt64 ns; absolutetime_to_nanoseconds(event.time, &ns);
++                    IOGPoint previous = self->_privateData->legacyClickLocation[button];
++                    bool near = abs(current.x - previous.x) <= 4 && abs(current.y - previous.y) <= 4;
++                    UInt64 last = self->_privateData->legacyClickTime[button];
++                    self->_privateData->legacyClickCount[button] =
++                        last && ns >= last && ns - last <= 500000000 && near ?
++                        self->_privateData->legacyClickCount[button] + 1 : 1;
++                    self->_privateData->legacyClickTime[button] = ns;
++                    self->_privateData->legacyClickLocation[button] = current;
++                    if (++self->evg->eNum <= 0) self->evg->eNum = 1;
++                    self->_privateData->legacyButtonEvent[button] = self->evg->eNum;
++                }
++                NXEventData data = {};
++                data.mouse.buttonNumber = button;
++                data.mouse.click = self->_privateData->legacyClickCount[button];
++                data.mouse.eventNum = self->_privateData->legacyButtonEvent[button];
++                data.mouse.pressure = down ? 255 : 0;
++                int type = button ? (down ? NX_RMOUSEDOWN : NX_RMOUSEUP) : (down ? NX_LMOUSEDOWN : NX_LMOUSEUP);
++                self->postEvent(type, &self->_privateData->cursorHelper.desktopLocation(), event.time, &data, event.sender);
++            }
++        }
++    } else {
++        self->postEvent(NX_SCROLLWHEELMOVED, &self->_privateData->cursorHelper.desktopLocation(), event.time, &event.data, event.sender);
++    }
++    self->scheduleNextPeriodicEvent();
++    return kIOReturnSuccess;
++}

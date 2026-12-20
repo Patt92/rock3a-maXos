@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Generate <out_dir>/bootlogo_mask.h (ROCK 3A boot logo coverage mask) from the user's own IPSW.
+
+Input: Firmware/all_flash/applelogo@2x~mac-USBc.im4p of UniversalMac_27.2.1_26B131_Restore.ipsw,
+pinned by SHA-256. Nothing from Apple is stored in the repository; the header lives in the build
+directory only. --synthetic writes a placeholder disc for compile-only checks without an IPSW.
+
+Payload format, as observed in 26B131 (both applelogo files):
+  IM4P "logo" -> "iBootIm\\0", u32 adler32 over bytes 12.., 'lzss', 'grey', u16 width, u16 height,
+  i16 x/y hint, u32 compressed length, zero padding to 0x40, then LZSS (N=4096, F=18, threshold 2,
+  ring pre-filled with spaces at N-F, the kext-cache variant).
+  'grey' pixels are 2 bytes: G, then 255 - A. Every pixel has A == 0 or G == A, i.e. a white mark
+  on a transparent background, so A alone is the coverage over black. Anything else is rejected.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import struct
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "malum-xlate"))
+from extract_ipsw import unwrap_im4p  # noqa: E402
+
+MEMBER = "Firmware/all_flash/applelogo@2x~mac-USBc.im4p"
+MEMBER_SHA256 = "ea667655f90bcfcea308d4f0d5b9169d019b66b7351c4984e611514ccd73e1f6"
+LOGO_SIZE = (152, 186)
+HEADER_SIZE = 0x40
+MAX_PIXELS = 512 * 512
+
+
+def lzss_decode(src: bytes, limit: int) -> bytes:
+    n, f, threshold = 4096, 18, 2
+    ring = bytearray(b" " * (n - f) + bytes(f))
+    r = n - f
+    out = bytearray()
+    i = flags = 0
+    while i < len(src):
+        flags >>= 1
+        if not flags & 0x100:
+            flags = src[i] | 0xFF00
+            i += 1
+            if i == len(src):
+                break
+        if flags & 1:
+            out.append(src[i])
+            ring[r] = src[i]
+            r = (r + 1) & (n - 1)
+            i += 1
+        else:
+            if i + 1 >= len(src):
+                raise ValueError("truncated LZSS back-reference")
+            pos = src[i] | ((src[i + 1] & 0xF0) << 4)
+            length = (src[i + 1] & 0x0F) + threshold + 1
+            i += 2
+            for k in range(length):
+                c = ring[(pos + k) & (n - 1)]
+                out.append(c)
+                ring[r] = c
+                r = (r + 1) & (n - 1)
+        if len(out) > limit:
+            raise ValueError("LZSS output exceeds the image size")
+    return bytes(out)
+
+
+def decode_iboot_grey(payload: bytes) -> tuple[int, int, bytes]:
+    """Return (width, height, coverage) for an iBootIm 'grey' image."""
+    if len(payload) < HEADER_SIZE:
+        raise ValueError("iBootIm header truncated")
+    sig, adler, comp, fmt, width, height, _, _, clen = struct.unpack_from("<8sI4s4sHHhhI", payload)
+    if sig != b"iBootIm\0" or comp != b"sszl" or fmt != b"yerg":
+        raise ValueError(f"unsupported iBootIm image {sig!r} {comp!r} {fmt!r}")
+    if any(payload[0x20:HEADER_SIZE]):
+        raise ValueError("unexpected data in iBootIm header padding")
+    if zlib.adler32(payload[12:]) != adler:
+        raise ValueError("iBootIm adler32 mismatch")
+    if not 0 < width * height <= MAX_PIXELS or clen != len(payload) - HEADER_SIZE:
+        raise ValueError(f"implausible iBootIm geometry {width}x{height}, {clen} compressed bytes")
+    pixels = lzss_decode(payload[HEADER_SIZE:], width * height * 2)
+    if len(pixels) != width * height * 2:
+        raise ValueError(f"decoded {len(pixels)} bytes, expected {width * height * 2}")
+    coverage = bytearray(width * height)
+    for i in range(width * height):
+        grey, alpha = pixels[2 * i], 255 - pixels[2 * i + 1]
+        if alpha and grey != alpha:
+            raise ValueError(f"pixel {i} is not a white mark (G={grey}, A={alpha})")
+        coverage[i] = alpha
+    return width, height, bytes(coverage)
+
+
+def logo_from_ipsw(ipsw: Path) -> tuple[int, int, bytes]:
+    with zipfile.ZipFile(ipsw) as z:
+        im4p = z.read(MEMBER)
+    digest = hashlib.sha256(im4p).hexdigest()
+    if digest != MEMBER_SHA256:
+        raise ValueError(f"{MEMBER}: SHA-256 {digest} is not the pinned 26B131 logo")
+    width, height, coverage = decode_iboot_grey(unwrap_im4p(im4p))
+    if (width, height) != LOGO_SIZE:
+        raise ValueError(f"logo is {width}x{height}, expected {LOGO_SIZE}")
+    return width, height, coverage
+
+
+def synthetic_logo() -> tuple[int, int, bytes]:
+    width, height = LOGO_SIZE
+    r2 = (width // 2) ** 2
+    cov = bytes(255 if (x - width // 2) ** 2 + (y - height // 2) ** 2 <= r2 else 0
+                for y in range(height) for x in range(width))
+    return width, height, cov
+
+
+def render_header(width: int, height: int, coverage: bytes, source: str) -> str:
+    rows = [", ".join(str(v) for v in coverage[i:i + 24]) for i in range(0, len(coverage), 24)]
+    body = ",\n    ".join(rows)
+    return (f"// Generated by malum-kext/gen_bootlogo.py from {source}. Do not edit or commit.\n"
+            "#pragma once\n#include <stdint.h>\n\n"
+            "namespace ravyn::bootlogo::data {\n"
+            f"inline constexpr uint32_t kWidth = {width}, kHeight = {height};\n"
+            f"inline constexpr uint8_t kCoverage[{width * height}] = {{\n    {body}\n}};\n"
+            "} // namespace ravyn::bootlogo::data\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", type=Path, required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--ipsw", type=Path, help="UniversalMac_27.2.1_26B131_Restore.ipsw")
+    src.add_argument("--synthetic", action="store_true", help="placeholder disc, compile checks only")
+    args = ap.parse_args()
+    if args.synthetic:
+        width, height, coverage = synthetic_logo()
+        source = "a synthetic placeholder (compile checks only)"
+    else:
+        width, height, coverage = logo_from_ipsw(args.ipsw)
+        source = f"{MEMBER} (SHA-256 {MEMBER_SHA256[:16]}...)"
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out = args.out_dir / "bootlogo_mask.h"
+    tmp = out.with_suffix(".h.tmp")
+    tmp.write_text(render_header(width, height, coverage, source))
+    os.replace(tmp, out)
+    print(f"[BOOTLOGO] {width}x{height} mask from {source} -> {out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,14 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-task-before-generic-pauth.h	2026-10-18 04:03:40.897457684 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm/task.h	2026-10-28 16:54:01.455204468 -0500
+@@ -64,6 +64,11 @@
+ 	void*                   task_debug; \
+ 	uint64_t rop_pid; \
+ 	boolean_t disable_user_jop;
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Architectural PAuth reference path, independent of Apple's PAC registers. */
++#define MACHINE_TASK \
++    void* task_debug; \
++    uint64_t ravyn_user_pauth_keys[10];
+ #else
+ #define MACHINE_TASK \
+ 	void*                   task_debug;

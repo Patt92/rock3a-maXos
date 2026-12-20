@@ -1,0 +1,18 @@
+typedef unsigned long uintptr_t; typedef unsigned long CFIndex; typedef unsigned int CFStringEncoding; typedef unsigned char Boolean;
+typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;
+typedef struct { const void *replacement; const void *replacee; } interpose_t;
+extern long write(int,const void *,unsigned long); extern int snprintf(char *,unsigned long,const char *,...);
+extern void *dlsym(void *,const char *); extern int dladdr(const void *,Dl_info *);
+extern int os_log_type_enabled(void *,int); extern void _os_log_impl(const void *,void *,unsigned int,const char *,const void *,unsigned int);
+extern void _os_log_error_impl(const void *,void *,unsigned int,const char *,const void *,unsigned int);
+extern Boolean CFStringGetCString(const void *,char *,CFIndex,CFStringEncoding);
+static Boolean (*real_stringget)(const void *,char *,CFIndex,CFStringEncoding); static __thread int busy;
+static int has(const char *s,const char *needle){if(!s||!needle||!*needle)return 0;for(;*s;s++){const char *a=s,*b=needle;while(*a&&*b&&*a==*b){a++;b++;}if(!*b)return 1;}return 0;}
+static unsigned long offset_from_main(const void *pc){Dl_info i={0};if(!pc||!dladdr(pc,&i)||!i.dli_fbase||!i.dli_fname||!has(i.dli_fname,"/usr/libexec/opendirectoryd"))return 0;return (unsigned long)((uintptr_t)pc-(uintptr_t)i.dli_fbase);}
+static int probe_enabled(void *log,int type){if(!busy){busy=1;const void *pc=__builtin_return_address(0);unsigned long o=offset_from_main(pc);if((type==0x10&&(o==0x4106e||o==0x413fa))||(type==1&&o==0x40d1f)){char b[160];int n=snprintf(b,sizeof(b),"ODLOG_GATE type=%x offset=%lx forced=1\\n",type,o);if(n>0)(void)write(2,b,(unsigned long)n);busy=0;return 1;}busy=0;}return 0;}
+static const void *readptr(const void *buf,unsigned long off){const unsigned char *p=(const unsigned char *)buf+off;uintptr_t v=0;for(unsigned i=0;i<sizeof(v);i++)v|=((uintptr_t)p[i])<<(i*8);return (const void *)v;}
+static void emit_one(const char *tag,const char *fmt,const void *buf,unsigned int size){char arg[512]="<none>",arg2[512]="";if(buf&&size>=12&&real_stringget){const void *p=readptr(buf,4);if(p&&!real_stringget(p,arg,sizeof(arg),0x08000100U)){snprintf(arg,sizeof(arg),"<CFString %p>",p);}if(size>=22&&has(fmt,"loading configuration for")){p=readptr(buf,14);if(p&&!real_stringget(p,arg2,sizeof(arg2),0x08000100U)){snprintf(arg2,sizeof(arg2),"<CFString %p>",p);}}}char out[1200];int n=snprintf(out,sizeof(out),"%s format=%s arg=%s%s%s\\n",tag,fmt?fmt:"<null>",arg,arg2[0]?" second=":"",arg2);if(n>0)(void)write(2,out,(unsigned long)n);}
+static void probe_impl(const void *dso,void *log,unsigned int type,const char *fmt,const void *buf,unsigned int size){if(!busy&&fmt&&(has(fmt,"loading configuration for")||has(fmt,"No modules for")||has(fmt,"Failed to read a node configuration file"))){busy=1;emit_one("ODLOG_IMPL",fmt,buf,size);busy=0;} }
+static void probe_error(const void *dso,void *log,unsigned int type,const char *fmt,const void *buf,unsigned int size){if(!busy&&fmt&&(has(fmt,"No modules for")||has(fmt,"Failed to read a node configuration file"))){busy=1;emit_one("ODLOG_ERROR",fmt,buf,size);busy=0;} }
+__attribute__((constructor)) static void init(void){real_stringget=(Boolean (*)(const void *,char *,CFIndex,CFStringEncoding))dlsym((void *)-2,"CFStringGetCString");char b[128];int n=snprintf(b,sizeof(b),"ODLOG_READY cstring=%p\\n",real_stringget);if(n>0)(void)write(2,b,(unsigned long)n);}
+__attribute__((used,section("__DATA,__interpose"))) static const interpose_t interposers[]={{(const void *)probe_enabled,(const void *)os_log_type_enabled},{(const void *)probe_impl,(const void *)_os_log_impl},{(const void *)probe_error,(const void *)_os_log_error_impl}};

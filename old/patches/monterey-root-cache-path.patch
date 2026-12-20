@@ -1,0 +1,181 @@
+--- /mnt/build/ravynOS/build/monterey-root-path/vm_unix.before.c	2026-10-20 15:08:55.976246506 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/bsd/vm/vm_unix.c	2026-10-20 15:09:58.567898494 -0500
+@@ -332,6 +332,9 @@
+  * Shared cache path enforcement.
+  */
+ 
++/* Darwin 19's legacy dyld path remains enforced by the legacy syscall. */
++static char scdir_path_monterey[] = "/System/Library/dyld/";
++
+ #ifndef CONFIG_EMBEDDED
+ static int scdir_enforce = 1;
+ static char scdir_path[] = "/var/db/dyld/";
+@@ -2206,6 +2209,9 @@
+ 	boolean_t inputs_copied = FALSE;
+ 	boolean_t is_chrooted = FALSE;
+ 	void *root_dir = NULL;
++	const char *trace_stage = "entry";
++	unsigned int trace_file = 0;
++	int trace_fd = -1;
+ 
+ 	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u enter\n",
+ 	    p->p_pid, files_count, mappings_count));
+@@ -2221,6 +2227,7 @@
+ 		return E2BIG;
+ 	}
+ 
++	trace_stage = "allocation";
+ 	shared_files = (struct shared_file_np *)kalloc(files_count * sizeof(*shared_files));
+ 	mappings = (struct shared_file_mapping_slide_np *)kalloc(mappings_count * sizeof(*mappings));
+ 	vm_files = (struct vm_shared_region_file_mappings *)kalloc(files_count * sizeof(*vm_files));
+@@ -2236,6 +2243,7 @@
+ 		goto done;
+ 	}
+ 
++	trace_stage = "copyin";
+ 	if (copyin((user_addr_t)uap->files, shared_files,
+ 	    files_count * sizeof(*shared_files)) != 0 ||
+ 	    copyin((user_addr_t)uap->mappings, mappings,
+@@ -2246,6 +2254,7 @@
+ 
+ 	inputs_copied = TRUE;
+ 
++	trace_stage = "mapping partition";
+ 	/* Every file contributes a contiguous range; require an exact partition. */
+ 	for (i = 0; i < files_count; i++) {
+ 		if (shared_files[i].sf_mappings_count > mappings_count - mappings_next) {
+@@ -2261,6 +2270,7 @@
+ 		goto done;
+ 	}
+ 
++	trace_stage = "slide fixup";
+ 	/* dyld supplies the maximum slide in the first file record. */
+ 	if (shared_files[0].sf_slide != 0) {
+ 		read_random(&random_value, sizeof(random_value));
+@@ -2295,6 +2305,7 @@
+ 		}
+ 	}
+ 
++	trace_stage = "process root";
+ 	/* Hold the process root vnode stable while enforcing root-volume policy. */
+ 	proc_fdlock(p);
+ 	root_dir = (void *)p->p_fd->fd_rdir;
+@@ -2317,12 +2328,19 @@
+ 	}
+ 
+ 	if (scdir_enforce) {
+-		error = vnode_lookup(scdir_path, 0, &scdir_vp, vfs_context_current());
++		/* Monterey dyld 960 uses XNU 8020's /System/Library/dyld/ path. */
++		trace_stage = "Monterey cache directory lookup";
++		error = vnode_lookup(scdir_path_monterey, 0, &scdir_vp, vfs_context_current());
++		if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
++			paniclog_append_noflush("shared_region: syscall536 cache_dir=%s enforced=%d lookup_errno=%d\n",
++			    scdir_path_monterey, scdir_enforce, error);
++		}
+ 		if (error != 0) {
+ 			goto done;
+ 		}
+ 	}
+ 
++	trace_stage = "shared region lookup";
+ 	shared_region = vm_shared_region_trim_and_get(current_task());
+ 	if (shared_region == NULL) {
+ 		error = EINVAL;
+@@ -2338,15 +2356,20 @@
+ 			continue;
+ 		}
+ 
++		trace_file = i;
++		trace_fd = shared_files[i].sf_fd;
++		trace_stage = "file descriptor lookup";
+ 		error = fp_lookup(p, shared_files[i].sf_fd, &fp, 0);
+ 		if (error != 0) {
+ 			goto done;
+ 		}
+ 		file_state[i].fp = fp;
++		trace_stage = "file type/permissions";
+ 		if (FILEGLOB_DTYPE(fp->f_fglob) != DTYPE_VNODE || !(fp->f_fglob->fg_flag & FREAD)) {
+ 			error = EPERM;
+ 			goto done;
+ 		}
++		trace_stage = "vnode_getwithref";
+ 		error = vnode_getwithref((vnode_t)fp->f_fglob->fg_data);
+ 		if (error != 0) {
+ 			goto done;
+@@ -2358,6 +2381,7 @@
+ 			goto done;
+ 		}
+ #if CONFIG_MACF
++		trace_stage = "mac_file_check_mmap";
+ 		error = mac_file_check_mmap(vfs_context_ucred(vfs_context_current()),
+ 		    fp->f_fglob, VM_PROT_ALL, MAP_FILE, 0, &maxprot);
+ 		if (error != 0) {
+@@ -2365,6 +2389,7 @@
+ 		}
+ #endif /* CONFIG_MACF */
+ 
++		trace_stage = "vnode_getattr";
+ 		VATTR_INIT(&va);
+ 		VATTR_WANTED(&va, va_uid);
+ 		VATTR_WANTED(&va, va_flags);
+@@ -2387,10 +2412,12 @@
+ 			goto done;
+ 		}
+ #endif /* CONFIG_CSR */
++		trace_stage = "cache directory parent";
+ 		if (scdir_enforce && vnode_parent(vp) != scdir_vp) {
+ 			error = EPERM;
+ 			goto done;
+ 		}
++		trace_stage = "vnode_size";
+ 		error = vnode_size(vp, &file_size, vfs_context_current());
+ 		if (error != 0 || file_size < 0) {
+ 			if (error == 0) {
+@@ -2399,6 +2426,7 @@
+ 			goto done;
+ 		}
+ 		vm_files[i].file_size = (memory_object_size_t)file_size;
++		trace_stage = "ubc_getobject";
+ 		vm_files[i].file_control = ubc_getobject(vp, UBC_HOLDOBJECT);
+ 		if (vm_files[i].file_control == MEMORY_OBJECT_CONTROL_NULL) {
+ 			error = EINVAL;
+@@ -2409,6 +2437,7 @@
+ 			struct shared_file_mapping_slide_np *mapping = &vm_files[i].mappings[j];
+ 			mach_vm_offset_t file_end;
+ 			vm_prot_t extra_protections = VM_PROT_COW | VM_PROT_ZF | VM_PROT_SLIDE | VM_PROT_NOAUTH;
++			trace_stage = "mapping validation";
+ 			if (mapping->sms_size == 0 ||
+ 			    (mapping->sms_max_prot & ~(VM_PROT_ALL | extra_protections)) != 0 ||
+ 			    (mapping->sms_init_prot & ~(VM_PROT_ALL | extra_protections)) != 0) {
+@@ -2430,6 +2459,9 @@
+ 		}
+ 	}
+ 
++	trace_stage = "map batch";
++	trace_file = 0;
++	trace_fd = -1;
+ 	kr = vm_shared_region_map_file_batch(shared_region, files_count, vm_files,
+ 	    root_dir);
+ 	if (kr == KERN_SUCCESS) {
+@@ -2456,15 +2488,17 @@
+ 	}
+ 
+ done:
+-	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d\n",
++	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d stage=%s file=%u fd=%d\n",
+ 	    p->p_pid, files_count, mappings_count,
+ 	    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
+-	    slide_amount, is_chrooted, error, kr, mappings_installed));
++	    slide_amount, is_chrooted, error, kr, mappings_installed,
++	    trace_stage, trace_file, trace_fd));
+ 	if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
+-		paniclog_append_noflush("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d\n",
++		paniclog_append_noflush("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d stage=%s file=%u fd=%d\n",
+ 		    p->p_pid, files_count, mappings_count,
+ 		    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
+-		    slide_amount, is_chrooted, error, kr, mappings_installed);
++		    slide_amount, is_chrooted, error, kr, mappings_installed,
++		    trace_stage, trace_file, trace_fd);
+ 	}
+ 	if (file_state != NULL) {
+ 		for (i = 0; i < files_count; i++) {

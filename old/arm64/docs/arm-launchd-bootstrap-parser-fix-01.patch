@@ -1,0 +1,11 @@
+--- arm64/tools/run-launchd-bootstrap-regression-01.py
++++ arm64/tools/run-launchd-bootstrap-regression-01.py
+@@ -83,7 +83,7 @@
+ checks['reloaded_root_service_process']=bool(child)
+ checks['reloaded_service_removed_after_kill']=bool(between('RAVYN-KILL-BOOTSTRAP-STATUS=0','RAVYN-KILL-BOOTSTRAP-PS-DONE')) and not re.search(r'^\s*\d+\s+\d+\s+\d+\s+/bin/sleep\s*$',between('RAVYN-KILL-BOOTSTRAP-STATUS=0','RAVYN-KILL-BOOTSTRAP-PS-DONE'),re.M)
+ checks['guest_permission_negatives']=results['PERMISSIONS-CHECKS']==[10] and results['PERMISSIONS-FAILURES']==[0] and results['PERMISSIONS-NONROOT-DENIED']==[1]
+-checks['guest_bootstrap_negatives']=results['BOOTSTRAP-CHECKS']==[3] and results['BOOTSTRAP-FAILURES']==[0] and results['BOOTSTRAP-NONROOT-QUERY-ERRNO']==[0] and results['BOOTSTRAP-NONROOT-DENIED']==[1] and results['BOOTSTRAP-NONROOT-UID']==[501] and results['BOOTSTRAP-NONROOT-LAUNCHCTL-STATUS','MUTATION-PROBE-STATUS','MUTATION-CHECKS','MUTATION-FAILURES'] in ([1],[5])
++checks['guest_bootstrap_negatives']=results['BOOTSTRAP-CHECKS']==[3] and results['BOOTSTRAP-FAILURES']==[0] and results['BOOTSTRAP-NONROOT-QUERY-ERRNO']==[0] and results['BOOTSTRAP-NONROOT-DENIED']==[1] and results['BOOTSTRAP-NONROOT-UID']==[501] and results['BOOTSTRAP-NONROOT-LAUNCHCTL-STATUS'] in ([1],[5])
+ if args.mutation_probe:
+     checks['mutation_probe_passed']=results['MUTATION-PROBE-STATUS']==[0] and results['MUTATION-FAILURES']==[0] and len(results['MUTATION-CHECKS'])==1 and results['MUTATION-CHECKS'][0]>0
+ checks['library_service_remains_untrusted']=bool(re.search(r'system service = 0',between('RAVYN-BOOTSTRAP-STATUS=0','RAVYN-PRINT-BOOTSTRAP-STATUS=0')))

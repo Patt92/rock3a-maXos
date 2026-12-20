@@ -1,0 +1,15 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-grade-before-generic-pauth.c	2026-10-18 04:03:40.818767945 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/bsd/dev/arm/kern_machdep.c	2026-10-28 16:54:01.692372599 -0500
+@@ -65,6 +65,12 @@
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++            case CPU_SUBTYPE_ARM64E: {
++                extern boolean_t ravyn_arm64e_reference_enabled(void);
++                return ravyn_arm64e_reference_enabled() ? 8 : 0;
++            }
++#endif
+ 			}
+ 			break;
+ 

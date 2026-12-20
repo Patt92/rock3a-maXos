@@ -1,0 +1,13 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/proc-reg-before-bcm-native16k.h	2026-10-18 04:03:40.897457684 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm/proc_reg.h	2026-10-28 21:41:27.270784795 -0500
+@@ -215,7 +215,9 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+-#define __ARM64_PMAP_SUBPAGE_L1__ 1
++/* macOS arm64e assumes 47-bit pointers when stripping signed metadata.
++ * Native 16 KiB, three-level tables cover 47 bits without a subpage root. */
++#define __ARM_16K_PG__            1
+ #else
+ #error processor not supported
+ #endif

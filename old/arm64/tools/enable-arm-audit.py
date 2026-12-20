@@ -1,0 +1,3 @@
+from pathlib import Path
+import shutil,subprocess
+r=Path('/mnt/build/ravynOS');a=r/'arm64';p=r/'src/ravynos/Kernel/xnu/config/MASTER.arm64';b=a/'build/source-before/MASTER.arm64-before-audit';assert not b.exists();shutil.copy2(p,b);s=p.read_text();needle='#  SECURITY =       [ config_macf kernel_integrity ]';assert s.count(needle)==1;s=s.replace(needle,'#  SECURITY =       [ config_macf kernel_integrity config_audit ]');p.write_text(s);(a/'docs/arm-enable-real-audit.patch').write_text(subprocess.run(['diff','-u',str(b),str(p)],capture_output=True,text=True).stdout)

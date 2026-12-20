@@ -1,0 +1,11 @@
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -4558,7 +4558,7 @@
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+-	assert(mem_entry->is_object);
++	/* Darwin 19 selects backing.object by excluding submaps and copies above. */
+ 	object = mem_entry->backing.object;
+ 	if (object == VM_OBJECT_NULL) {
+ 		named_entry_unlock(mem_entry);

@@ -1,0 +1,50 @@
+--- a/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -308,6 +308,7 @@
+  memset(kobj_filter_mask,0xff,sizeof(kobj_filter_mask));kobj_filter_mask[7>>3]&=~(1U<<(7&7));
+  IOLog("RAVYN-FILTER_SETUP checks=%d failures=%d mach_count=%llu kobj_count=%llu\n",filter_setup_checks,filter_setup_failures,(unsigned long long)filter_mach_count,(unsigned long long)filter_kobj_count);
+ }
++static const int donor_filter_ids[365]={200,201,202,203,204,205,206,207,209,213,214,215,216,217,218,219,220,221,222,223,224,225,227,228,231,232,233,234,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,418,419,420,423,424,425,600,601,1000,1001,1002,1200,1201,2401,2402,2403,2405,2406,2407,2800,2801,2802,2803,2804,2805,2806,2807,2808,2809,2810,2811,2812,2813,2814,2816,2817,2818,2819,2820,2821,2822,2823,2824,2825,2826,2827,2828,2829,2830,2831,2832,2833,2834,2836,2837,2838,2839,2840,2841,2842,2843,2844,2845,2846,2847,2848,2849,2850,2851,2852,2853,2854,2855,2856,2857,2858,2859,2860,2861,2862,2863,2864,2865,2866,2867,2868,2869,2870,2871,2872,2873,2874,2875,2876,2877,2878,2879,2880,2881,2882,2883,2884,2885,2886,2887,2888,2889,3000,3001,3002,3003,3004,3005,3200,3201,3202,3203,3204,3205,3206,3207,3208,3209,3210,3211,3212,3213,3214,3215,3216,3217,3218,3219,3220,3221,3222,3223,3224,3225,3226,3227,3228,3229,3230,3231,3232,3233,3234,3235,3236,3237,3238,3239,3240,3241,3242,3400,3401,3402,3403,3404,3405,3406,3407,3408,3409,3410,3411,3412,3413,3414,3415,3418,3419,3420,3421,3423,3424,3425,3426,3427,3428,3429,3430,3431,3432,3433,3434,3435,3436,3437,3438,3439,3440,3441,3442,3443,3444,3445,3446,3447,3448,3449,3450,3451,3452,3453,3455,3456,3457,3458,3459,3460,3461,3462,3463,3600,3601,3602,3603,3604,3605,3606,3607,3608,3609,3610,3611,3612,3613,3614,3615,3616,3617,3618,3621,3622,3623,3624,3625,3626,3627,3628,3630,3800,3801,3802,3803,3804,3805,3806,3807,3808,3809,3810,3811,3812,3813,3814,3815,3816,3817,3818,3819,3821,3822,3823,3824,3825,3826,3830,3831,3832,4000,4001,4002,4003,4004,4005,4006,4007,4008,4009,4010,4800,4801,4802,4803,4804,4805,4806,4807,4808,4809,4810,4811,4812,4813,4814,4815,4816,4817,4818,4819,4820,4821,4900,4901,4902,5400,5401,5402,5403,5404,5600,5601,6200,6201,8000,8001};
+ static int filter_command(proc_t p,int callnum,user_addr_t arg){
+  if(callnum==730||callnum==739){
+   SInt32 results[8]={filter_setup_checks,filter_setup_failures,(SInt32)filter_mach_count,(SInt32)filter_kobj_count,OSAddAtomic(0,&filter_mach_evals),OSAddAtomic(0,&filter_kobj_evals),OSAddAtomic(0,&filter_gate),0};
+@@ -329,6 +330,18 @@
+   return filter_setup_failures?EINVAL:0;
+  }
+  if(callnum==741){mach_filter_mask[29>>3]|=1U<<(29&7);return 0;}
++ if(callnum==742){
++  int mapped=0,missing=0,unexpected=0;
++  for(int index=0;index<365;index++){
++   int error=proc_set_syscall_filter_index(2,donor_filter_ids[index],index);
++   mapped+=error==0;missing+=error==ENOENT;unexpected+=error!=0&&error!=ENOENT;
++   IOLog("RAVYN-FILTER_DONOR index=%d message=%d rc=%d\n",index,donor_filter_ids[index],error);
++  }
++  int result[4]={365,mapped,missing,unexpected};
++  IOLog("RAVYN-FILTER_DONOR_RESULT entries=%d mapped=%d missing=%d unexpected=%d\n",365,mapped,missing,unexpected);
++  return copyout(result,arg,sizeof(result));
++ }
++
+  return ENOTSUP;
+ }
+ 
+@@ -341,7 +354,7 @@
+ }
+ static int legacy_policy_syscall(struct proc *p,int callnum,user_addr_t arg) {
+     if(!target(p))return EPERM;
+-    if(callnum>=730&&callnum<=741)return filter_command(p,callnum,arg);
++    if(callnum>=730&&callnum<=742)return filter_command(p,callnum,arg);
+     if(callnum==720){telemetry_expected_unique=proc_uniqueid(p);telemetry_expected_pid=proc_pid(p);return mac_schedule_telemetry();}
+     if(callnum==721){SInt32 results[4]={OSAddAtomic(0,&telemetry_callbacks),OSAddAtomic(0,&telemetry_valid),OSAddAtomic(0,&telemetry_errors),OSAddAtomic(0,&telemetry_frames)};return copyout(results,arg,sizeof(results));}
+ 
+--- a/tools/mac-v80-probe.c
++++ b/tools/mac-v80-probe.c
+@@ -262,5 +262,9 @@
+  if(MACH_PORT_VALID(host))mach_port_deallocate(mach_task_self(),host);
+  (void)filter_cmd(732,0);(void)filter_cmd(734,0);(void)filter_cmd(736,0);
+ 
++
++ int donor_mapping[4]={0};rc=filter_cmd(742,donor_mapping);
++ opcheck("filter_donor_mapping_audit",rc==0&&donor_mapping[0]==365&&donor_mapping[1]+donor_mapping[2]==365&&donor_mapping[3]==0,rc,errno,&checks,&failures);
++ printf("MACV80_OBSERVE donor_mapping entries=%d mapped=%d missing=%d unexpected=%d\n",donor_mapping[0],donor_mapping[1],donor_mapping[2],donor_mapping[3]);
+  printf("MACV80_RESULT checks=%d failures=%d\n",checks,failures);return failures?1:0;
+ }

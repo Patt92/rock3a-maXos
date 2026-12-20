@@ -1,0 +1,37 @@
+diff --git a/Kernel/xnu/osfmk/i386/trap.c b/Kernel/xnu/osfmk/i386/trap.c
+index 4231b1f26..72226b4f3 100644
+--- a/Kernel/xnu/osfmk/i386/trap.c
++++ b/Kernel/xnu/osfmk/i386/trap.c
+@@ -1178,6 +1178,32 @@ user_trap(
+ #endif
+ 
+ 	if (exc != 0) {
++		/*
++		 * Emit one focused record when PID 1 is about to be killed. This
++		 * captures the user fault address and the AP's per-CPU identity
++		 * before launchd's exit causes the initproc panic.
++		 */
++		if (is_saved_state64(saved_state) && task_pid(thread->task) == 1) {
++			x86_saved_state64_t *regs = saved_state64(saved_state);
++			kprintf("RAVYN-SMP-USER-EXC pid=1 cpu=%d phys=%d trap=0x%x err=0x%x cr2=0x%llx rip=0x%llx code=0x%llx subcode=0x%llx gs=0x%llx cdp=%p\n",
++			    cpu_number(), get_cpu_phys_number(), type, err,
++			    (unsigned long long)vaddr, (unsigned long long)rip,
++			    (unsigned long long)code, (unsigned long long)subcode,
++			    (unsigned long long)rdmsr64(MSR_IA32_GS_BASE),
++			    current_cpu_datap());
++			kprintf("RAVYN-SMP-USER-STATE pid=1 thread=%p task=%p threadmap=%p taskmap=%p usergs=0x%llx threadtls=0x%llx cpucachegs=0x%llx\n",
++			    thread, thread->task, thread->map, thread->task->map,
++			    (unsigned long long)rdmsr64(MSR_IA32_KERNEL_GS_BASE),
++			    (unsigned long long)thread->machine.cthread_self,
++			    (unsigned long long)current_cpu_datap()->cpu_uber.cu_user_gs_base);
++			kprintf("RAVYN-SMP-USER-REGS pid=1 rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsp=0x%llx rbp=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx\n",
++			    (unsigned long long)regs->rax, (unsigned long long)regs->rbx,
++			    (unsigned long long)regs->rcx, (unsigned long long)regs->rdx,
++			    (unsigned long long)regs->isf.rsp, (unsigned long long)regs->rbp,
++			    (unsigned long long)regs->rsi, (unsigned long long)regs->rdi,
++			    (unsigned long long)regs->r8, (unsigned long long)regs->r9,
++			    (unsigned long long)regs->r10, (unsigned long long)regs->r11);
++		}
+ 		/*
+ 		 * Note: Codepaths that directly return from user_trap() have pending
+ 		 * ASTs processed in locore

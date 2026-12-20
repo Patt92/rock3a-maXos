@@ -1,0 +1,40 @@
+--- a/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -6,6 +6,7 @@
+ #include <security/mac_policy_v80.h>
+ #include <sys/proc.h>
+ #include <sys/signal.h>
++#include <sys/attr.h>
+ }
+ class RavynMacPolicyProbe : public IOService {
+     OSDeclareDefaultStructors(RavynMacPolicyProbe)
+@@ -38,13 +39,29 @@
+     IOLog("RAVYN-MACV80_HOOK abi=80 signal=%d error=%d\n",signal,error);
+     return error;
+ }
++
++static int legacy_getattr(kauth_cred_t,struct vnode *,struct label *,struct attrlist *attrs) {
++    char name[32]={0};proc_name(proc_selfpid(),name,sizeof(name));if(strcmp(name,"mac-v80-probe")!=0)return 0;
++    int error=(attrs->commonattr & ATTR_CMN_FILEID)?EPERM:0;
++    IOLog("RAVYN-MACV80_GETATTR abi=62 attrs=%x error=%d\n",attrs->commonattr,error);
++    return error;
++}
++static int modern_getattr(kauth_cred_t,struct vnode *,struct label *,struct attrlist *attrs,uint64_t options) {
++    char name[32]={0};proc_name(proc_selfpid(),name,sizeof(name));if(strcmp(name,"mac-v80-probe")!=0)return 0;
++    int error=(options & FSOPT_NOFOLLOW)?EACCES:0;
++    IOLog("RAVYN-MACV80_GETATTR abi=80 attrs=%x options=%llx error=%d\n",attrs->commonattr,(unsigned long long)options,error);
++    return error;
++}
++
+ bool RavynMacPolicyProbe::start(IOService *provider) {
+     if(!IOService::start(provider))return false;
+     old_ops.mpo_proc_check_signal=legacy_signal;
++    old_ops.mpo_vnode_check_getattrlist=legacy_getattr;
+     old_ops.mpo_policy_init=policy_init;old_ops.mpo_policy_destroy=policy_destroy;
+     old_conf.mpc_name="ravyn_v80_lab_legacy";old_conf.mpc_fullname="ravyn lab legacy policy";
+     old_conf.mpc_ops=&old_ops;old_conf.mpc_loadtime_flags=MPC_LOADTIME_FLAG_UNLOADOK;
+     new_ops.mpo_proc_check_signal=modern_signal;
++    new_ops.mpo_vnode_check_getattrlist=modern_getattr;
+     new_ops.mpo_policy_init=policy_init;new_ops.mpo_policy_destroy=policy_destroy;
+     new_conf.mpc_name="ravyn_v80_lab_modern";new_conf.mpc_fullname="ravyn lab version80 policy";
+     new_conf.mpc_ops=(const struct mac_policy_ops *)&new_ops;

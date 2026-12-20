@@ -1,0 +1,11 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-bootstrap-size-units.c	2026-10-18 04:03:40.900175065 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/arm_vm_init.c	2026-10-28 11:34:53.202944421 -0500
+@@ -1553,7 +1553,7 @@
+ 	size_t l1_entries = 1 + ((bytes_mapped + ARM_TT_L1_SIZE - 1) / ARM_TT_L1_SIZE);
+ 	/* 1 L1 each for V=P and KVA, plus 1 page for each L2 */
+ 	size_t pages_used = 2 * (l1_entries + 1);
+-	if (pages_used > BOOTSTRAP_TABLE_SIZE) {
++	if (pages_used > BOOTSTRAP_TABLE_SIZE / ARM_PGBYTES) {
+ 		panic("BOOTSTRAP_TABLE_SIZE too small for memory config\n");
+ 	}
+ #endif

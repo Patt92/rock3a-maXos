@@ -1,0 +1,603 @@
+--- a/Kernel/xnu/osfmk/kern/kalloc.h
++++ b/Kernel/xnu/osfmk/kern/kalloc.h
+@@ -63,6 +63,7 @@
+ #include <mach/boolean.h>
+ #include <sys/cdefs.h>
+ #include <mach/vm_types.h>
++#include <kern/zalloc.h>
+ 
+ __BEGIN_DECLS
+ 
+@@ -81,6 +82,19 @@
+ extern vm_size_t
+ kfree_addr(
+ 	void                             * addr);
++
++/* External Monterey KPIs use opaque, unprocessed type descriptors. */
++struct kalloc_type_view;
++typedef struct kalloc_type_view *kalloc_type_view_t;
++extern void *kalloc_data_external(vm_size_t size, zalloc_flags_t flags);
++extern void kfree_data_external(void *address, vm_size_t size);
++extern void *kalloc_type_impl_external(kalloc_type_view_t view, zalloc_flags_t flags);
++extern void kfree_type_impl_external(kalloc_type_view_t view, void *address);
++extern void *OSObject_typed_operator_new(kalloc_type_view_t view, vm_size_t size);
++extern void OSObject_typed_operator_delete(kalloc_type_view_t view, void *address, vm_size_t size);
++/* Private common backend: flags are masked to the external KPI contract. */
++extern void *ravyn_kalloc_flags(vm_size_t size, zalloc_flags_t flags);
++extern vm_size_t ravyn_kalloc_type_size(kalloc_type_view_t view);
+ 
+ /* Private isolated data-heap backend used by modern IOKit allocation APIs. */
+ extern void *ravyn_kalloc_data(vm_size_t size, boolean_t zero);
+--- a/Kernel/xnu/osfmk/kern/zalloc.h
++++ b/Kernel/xnu/osfmk/kern/zalloc.h
+@@ -324,6 +324,9 @@
+ extern void *   zalloc_nopagewait(
+ 	zone_t          zone);
+ 
++/* No page wait, retaining kalloc request-size/tag accounting. */
++extern void *   zalloc_nopagewait_tag(zone_t zone, vm_size_t reqsize, vm_tag_t tag);
++
+ /* selective version of zalloc */
+ extern void *   zalloc_canblock(
+ 	zone_t          zone,
+--- a/Kernel/xnu/osfmk/kern/zalloc.c
++++ b/Kernel/xnu/osfmk/kern/zalloc.c
+@@ -3997,6 +3997,12 @@
+ }
+ 
+ void *
++zalloc_nopagewait_tag(zone_t zone, vm_size_t reqsize, vm_tag_t tag)
++{
++	return zalloc_internal(zone, TRUE, TRUE, reqsize, tag);
++}
++
++void *
+ zalloc_canblock_tag(zone_t zone, boolean_t canblock, vm_size_t reqsize, vm_tag_t tag)
+ {
+ 	return zalloc_internal(zone, canblock, FALSE, reqsize, tag);
+--- a/Kernel/xnu/osfmk/kern/kalloc.c
++++ b/Kernel/xnu/osfmk/kern/kalloc.c
+@@ -722,10 +722,11 @@
+ }
+ #endif
+ 
+-void *
+-kalloc_canblock(
++static void *
++kalloc_canblock_internal(
+ 	vm_size_t             *psize,
+ 	boolean_t             canblock,
++	boolean_t             nopagewait,
+ 	vm_allocation_site_t *site)
+ {
+ 	zone_t z;
+@@ -777,12 +778,12 @@
+ 			tag = vm_tag_alloc(site);
+ 		}
+ 
+-		if (kmem_alloc_flags(alloc_map, (vm_offset_t *)&addr, size, tag, KMA_ATOMIC) != KERN_SUCCESS) {
++		if (kmem_alloc_flags(alloc_map, (vm_offset_t *)&addr, size, tag, KMA_ATOMIC | (nopagewait ? KMA_NOPAGEWAIT : 0)) != KERN_SUCCESS) {
+ 			if (alloc_map != kernel_map) {
+ 				if (kalloc_fallback_count++ == 0) {
+ 					printf("%s: falling back to kernel_map\n", __func__);
+ 				}
+-				if (kmem_alloc_flags(kernel_map, (vm_offset_t *)&addr, size, tag, KMA_ATOMIC) != KERN_SUCCESS) {
++				if (kmem_alloc_flags(kernel_map, (vm_offset_t *)&addr, size, tag, KMA_ATOMIC | (nopagewait ? KMA_NOPAGEWAIT : 0)) != KERN_SUCCESS) {
+ 					addr = NULL;
+ 				}
+ 			} else {
+@@ -840,7 +841,8 @@
+ 	}
+ #endif
+ 
+-	addr =  zalloc_canblock_tag(z, canblock, size, tag);
++	addr = nopagewait ? zalloc_nopagewait_tag(z, size, tag) :
++	    zalloc_canblock_tag(z, canblock, size, tag);
+ 
+ #if KASAN_KALLOC
+ 	/* fixup the return address to skip the redzone */
+@@ -854,6 +856,28 @@
+ 
+ 	DTRACE_VM3(kalloc, vm_size_t, size, vm_size_t, *psize, void*, addr);
+ 	return addr;
++}
++
++/* Keep every legacy caller on its original blocking/allocation path. */
++void *
++kalloc_canblock(vm_size_t *psize, boolean_t canblock, vm_allocation_site_t *site)
++{
++	return kalloc_canblock_internal(psize, canblock, FALSE, site);
++}
++
++void *
++ravyn_kalloc_flags(vm_size_t size, zalloc_flags_t flags)
++{
++	/* XNU8020 external wrappers discard NOFAIL, tags and private flags. */
++	flags &= Z_NOWAIT | Z_NOPAGEWAIT | Z_ZERO;
++	if (size >> VM_KERNEL_POINTER_SIGNIFICANT_BITS) return NULL;
++	boolean_t canblock = (flags & Z_NOWAIT) == 0;
++	boolean_t nopagewait = canblock && (flags & Z_NOPAGEWAIT);
++	VM_ALLOC_SITE_STATIC(VM_TAG_BT, VM_KERN_MEMORY_KALLOC);
++	vm_size_t actual_size = size;
++	void *address = kalloc_canblock_internal(&actual_size, canblock, nopagewait, &site);
++	if (address && (flags & Z_ZERO)) bzero(address, size);
++	return address;
+ }
+ 
+ void *
+@@ -1132,28 +1156,52 @@
+     return ZONE_NULL;
+ }
+ 
+-void *
+-ravyn_kalloc_data(vm_size_t size, boolean_t zero)
+-{
++static void *
++ravyn_kalloc_data_flags(vm_size_t size, zalloc_flags_t flags)
++{
++    flags &= Z_NOWAIT | Z_NOPAGEWAIT | Z_ZERO;
+     if (size >> VM_KERNEL_POINTER_SIGNIFICANT_BITS) return NULL;
+     void *address = NULL;
+     if (size < kalloc_max_prerounded) {
+         zone_t zone = ravyn_kalloc_data_zone(size);
+         assert(zone != ZONE_NULL);
+-        address = zalloc_canblock_tag(zone, TRUE, size, VM_KERN_MEMORY_KALLOC);
++        address = ((flags & Z_NOPAGEWAIT) && !(flags & Z_NOWAIT)) ?
++            zalloc_nopagewait_tag(zone, size, VM_KERN_MEMORY_KALLOC) :
++            zalloc_canblock_tag(zone, (flags & Z_NOWAIT) == 0, size, VM_KERN_MEMORY_KALLOC);
+     } else {
++        /* Large NOWAIT allocations fail without entering VM, as in XNU8020. */
++        if (flags & Z_NOWAIT) return NULL;
+         /* Validate before page rounding; never wrap an overflow sentinel. */
+         vm_size_t extent = round_page(size);
+         if (extent < size || extent > ravyn_data_max - ravyn_data_min) return NULL;
+         vm_offset_t allocation = 0;
+         if (kmem_alloc_flags(ravyn_data_map, &allocation, extent,
+-            VM_KERN_MEMORY_KALLOC, KMA_ATOMIC) == KERN_SUCCESS) {
++            VM_KERN_MEMORY_KALLOC, KMA_ATOMIC |
++            ((flags & Z_NOPAGEWAIT) ? KMA_NOPAGEWAIT : 0)) == KERN_SUCCESS) {
+             address = (void *)allocation;
+             KALLOC_ZINFO_SALLOC(extent);
+         }
+     }
+-    if (address && zero) bzero(address, size);
++    if (address && (flags & Z_ZERO)) bzero(address, size);
+     return address;
++}
++
++void *
++ravyn_kalloc_data(vm_size_t size, boolean_t zero)
++{
++    return ravyn_kalloc_data_flags(size, zero ? Z_ZERO : Z_WAITOK);
++}
++
++void *
++kalloc_data_external(vm_size_t size, zalloc_flags_t flags)
++{
++    return ravyn_kalloc_data_flags(size, flags);
++}
++
++void
++kfree_data_external(void *address, vm_size_t size)
++{
++    ravyn_kfree_data(address, size);
+ }
+ 
+ void
+--- a/Kernel/xnu/iokit/Kernel/IOLib.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOLib.cpp
+@@ -939,6 +939,16 @@
+ 	return addr;
+ }
+ 
++void *
++IOMallocPageableZero(vm_size_t size, vm_size_t alignment)
++{
++	/* Avoid the legacy small allocator's alignment-mask array for >page. */
++	if (alignment > page_size) return NULL;
++	void *address = IOMallocPageable(size, alignment);
++	if (address) bzero(address, size);
++	return address;
++}
++
+ void
+ IOFreePageable(void * address, vm_size_t size)
+ {
+@@ -1380,8 +1390,8 @@
+ static_assert(sizeof(kalloc_type_var_view) == 80, "variable descriptor ABI");
+ static_assert(__builtin_offsetof(kalloc_type_var_view, flags) == 72, "variable flags ABI");
+ 
+-static vm_size_t
+-ravyn_iokit_fixed_size(kalloc_type_view_t view)
++vm_size_t
++ravyn_kalloc_type_size(kalloc_type_view_t view)
+ {
+     if (!view || view->zone || (view->flags & 0x8000))
+         panic("IOKit typed allocation: unsupported processed descriptor");
+@@ -1413,7 +1423,7 @@
+ void *
+ IOMallocTypeImpl(kalloc_type_view_t view)
+ {
+-    vm_size_t size = ravyn_iokit_fixed_size(view);
++    vm_size_t size = ravyn_kalloc_type_size(view);
+     bool nofail = (view->flags & 0x20) ? !(view->flags & 0x10) :
+         size < kalloc_max_prerounded;
+     if (nofail && size >= kalloc_max_prerounded)
+@@ -1430,7 +1440,7 @@
+ IOFreeTypeImpl(kalloc_type_view_t view, void *address)
+ {
+     if (!address) return;
+-    vm_size_t size = ravyn_iokit_fixed_size(view);
++    vm_size_t size = ravyn_kalloc_type_size(view);
+     if (ravyn_kalloc_is_data(address)) panic("IOKit typed free: data heap mismatch");
+     kfree(address, size);
+ }
+@@ -1460,3 +1470,17 @@
+         kfree(address, size);
+     }
+ }
++
++/* Private external typed KPIs differ from IOMallocTypeImpl: caller flags
++ * control zeroing/waiting, and NOFAIL is not in the external KPI mask. */
++void *
++kalloc_type_impl_external(kalloc_type_view_t view, zalloc_flags_t flags)
++{
++    return ravyn_kalloc_flags(ravyn_kalloc_type_size(view), flags);
++}
++
++void
++kfree_type_impl_external(kalloc_type_view_t view, void *address)
++{
++    IOFreeTypeImpl(view, address);
++}
+--- a/Kernel/xnu/iokit/IOKit/IOLib.h
++++ b/Kernel/xnu/iokit/IOKit/IOLib.h
+@@ -152,6 +152,7 @@
+  *   @param alignment Byte count of the alignment for the memory. For example, pass 256 to get memory allocated at an address with bits 0-7 zero.
+  *   @result Pointer to the allocated memory, or zero on failure. */
+ 
++void * IOMallocPageableZero(vm_size_t size, vm_size_t alignment) __attribute__((alloc_size(1)));
+ void * IOMallocPageable(vm_size_t size, vm_size_t alignment) __attribute__((alloc_size(1)));
+ 
+ /*! @function IOFreePageable
+--- a/Kernel/xnu/libkern/c++/OSObject.cpp
++++ b/Kernel/xnu/libkern/c++/OSObject.cpp
+@@ -314,6 +314,39 @@
+ 	OSIVAR_ACCUMSIZE(-size);
+ }
+ 
++/* Match XNU8020's unprocessed external descriptor/default-heap path.
++ * Inherited structors may request more bytes than their parent's type. */
++void *
++OSObject_typed_operator_new(kalloc_type_view_t view, vm_size_t size)
++{
++#if IOTRACKING
++	if (kIOTracking & gIOKitDebug) return OSMetaClass::trackedNew(size);
++#endif
++	vm_size_t type_size = ravyn_kalloc_type_size(view);
++	void *mem = size <= type_size ?
++	    kalloc_type_impl_external(view, Z_WAITOK | Z_ZERO) :
++	    ravyn_kalloc_flags(size, Z_WAITOK | Z_ZERO);
++	assert(mem);
++	OSIVAR_ACCUMSIZE(size);
++	return mem;
++}
++
++void
++OSObject_typed_operator_delete(kalloc_type_view_t view, void *mem, vm_size_t size)
++{
++	if (!mem) return;
++#if IOTRACKING
++	if (kIOTracking & gIOKitDebug) return OSMetaClass::trackedDelete(mem, size);
++#endif
++	if (size <= ravyn_kalloc_type_size(view)) {
++		kfree_type_impl_external(view, mem);
++	} else {
++		if (ravyn_kalloc_is_data(mem)) panic("OSObject typed free: data heap mismatch");
++		kfree(mem, size);
++	}
++	OSIVAR_ACCUMSIZE(-size);
++}
++
+ bool
+ OSObject::init()
+ {
+--- a/Kernel/xnu/bsd/kern/kern_proc.c
++++ b/Kernel/xnu/bsd/kern/kern_proc.c
+@@ -858,6 +858,15 @@
+ }
+ 
+ int
++proc_starttime(proc_t p, struct timeval *tv)
++{
++	if (p == PROC_NULL || tv == NULL) return EINVAL;
++	tv->tv_sec = p->p_start.tv_sec;
++	tv->tv_usec = p->p_start.tv_usec;
++	return 0;
++}
++
++int
+ proc_selfpid(void)
+ {
+ 	return current_proc()->p_pid;
+--- a/Kernel/xnu/bsd/kern/kern_prot.c
++++ b/Kernel/xnu/bsd/kern/kern_prot.c
+@@ -2027,6 +2027,21 @@
+  * XXX This needs to change to give the task a reference and/or an opaque
+  * XXX identifier.
+  */
++/* Keep parent snapshots and task token publication on the same layout. */
++static void
++proc_calc_audit_token(proc_t p, kauth_cred_t cred, audit_token_t *token)
++{
++	posix_cred_t pcred = posix_cred_get(cred);
++	token->val[0] = cred->cr_audit.as_aia_p->ai_auid;
++	token->val[1] = pcred->cr_uid;
++	token->val[2] = pcred->cr_gid;
++	token->val[3] = pcred->cr_ruid;
++	token->val[4] = pcred->cr_rgid;
++	token->val[5] = p->p_pid;
++	token->val[6] = cred->cr_audit.as_aia_p->ai_asid;
++	token->val[7] = p->p_idversion;
++}
++
+ int
+ set_security_token(proc_t p)
+ {
+@@ -2045,7 +2060,6 @@
+ 	security_token_t sec_token;
+ 	audit_token_t    audit_token;
+ 	kauth_cred_t my_cred;
+-	posix_cred_t my_pcred;
+ 	host_priv_t host_priv;
+ 	task_t task = t;
+ 
+@@ -2064,7 +2078,6 @@
+ 	}
+ 
+ 	my_cred = kauth_cred_proc_ref(p);
+-	my_pcred = posix_cred_get(my_cred);
+ 
+ 	/* XXX mach_init doesn't have a p_ucred when it calls this function */
+ 	if (IS_VALID_CRED(my_cred)) {
+@@ -2084,14 +2097,7 @@
+ 	 * the user of the trailer from future representation
+ 	 * changes.
+ 	 */
+-	audit_token.val[0] = my_cred->cr_audit.as_aia_p->ai_auid;
+-	audit_token.val[1] = my_pcred->cr_uid;
+-	audit_token.val[2] = my_pcred->cr_gid;
+-	audit_token.val[3] = my_pcred->cr_ruid;
+-	audit_token.val[4] = my_pcred->cr_rgid;
+-	audit_token.val[5] = p->p_pid;
+-	audit_token.val[6] = my_cred->cr_audit.as_aia_p->ai_asid;
+-	audit_token.val[7] = p->p_idversion;
++	proc_calc_audit_token(p, my_cred, &audit_token);
+ 
+ 	host_priv = (sec_token.val[0]) ? HOST_PRIV_NULL : host_priv_self();
+ #if CONFIG_MACF
+@@ -2116,6 +2122,20 @@
+ }
+ 
+ 
++/* p and token_out must be valid, as for the pinned reference private KPI.
++ * The list lock pins the parent relation while credentials are sampled. */
++void
++proc_parent_audit_token(proc_t p, audit_token_t *token_out)
++{
++	proc_list_lock();
++	proc_t parent = p->p_pptr;
++	kauth_cred_t cred = kauth_cred_proc_ref(parent);
++	proc_calc_audit_token(parent, cred, token_out);
++	kauth_cred_unref(&cred);
++	proc_list_unlock();
++}
++
++
+ int get_audit_token_pid(audit_token_t *audit_token);
+ 
+ int
+--- a/Kernel/xnu/bsd/sys/proc.h
++++ b/Kernel/xnu/bsd/sys/proc.h
+@@ -242,6 +242,10 @@
+ /* proc kpis */
+ /* this routine returns the pid of the current process */
+ extern int proc_selfpid(void);
++#ifdef KERNEL_PRIVATE
++extern int proc_starttime(proc_t p, struct timeval *tv);
++extern void proc_parent_audit_token(proc_t p, audit_token_t *token_out);
++#endif
+ /* this routine returns the pid of the parent of the current process */
+ extern int proc_selfppid(void);
+ /* this routine returns the csflags of the current process */
+--- a/Kernel/xnu/bsd/kern/proc_info.c
++++ b/Kernel/xnu/bsd/kern/proc_info.c
+@@ -469,6 +469,38 @@
+ 
+ /********************************** proc_pidfdlist routines ********************************/
+ 
++/* Kernel-buffer variant. Count is capacity/result in records, not bytes.
++ * A size query is only a snapshot; callers add margin for concurrent opens. */
++int
++proc_fdlist(proc_t p, struct proc_fdinfo *buf, size_t *count)
++{
++	if (p == PROC_NULL || count == NULL) return EINVAL;
++	proc_fdlock(p);
++	struct filedesc *fdp = p->p_fd;
++	size_t written = 0;
++	if (buf == NULL) {
++		/* Darwin19's lastfile is inclusive and remains zero when empty. */
++		for (int fd = fdp->fd_lastfile; fd >= 0; fd--) {
++			if (fdp->fd_ofiles[fd] || (fdp->fd_ofileflags[fd] & UF_RESERVED)) {
++				written = (size_t)fd + 1;
++				break;
++			}
++		}
++	} else {
++		for (int fd = 0; fd < fdp->fd_nfiles && written < *count; fd++) {
++			struct fileproc *fp = fdp->fd_ofiles[fd];
++			if (fp == NULL || (fdp->fd_ofileflags[fd] & UF_RESERVED)) continue;
++			file_type_t type = FILEGLOB_DTYPE(fp->f_fglob);
++			buf[written].proc_fd = fd;
++			buf[written].proc_fdtype = type != DTYPE_ATALK ? type : PROX_FDTYPE_ATALK;
++			written++;
++		}
++	}
++	proc_fdunlock(p);
++	*count = written;
++	return 0;
++}
++
+ int
+ proc_pidfdlist(proc_t p, user_addr_t buffer, uint32_t  buffersize, int32_t *retval)
+ {
+--- a/Kernel/xnu/bsd/sys/proc_info.h
++++ b/Kernel/xnu/bsd/sys/proc_info.h
+@@ -963,6 +963,10 @@
+ #define PROC_INFO_CALL_UDATA_INFO        0xe
+ #endif /* PRIVATE */
+ 
++#ifdef KERNEL_PRIVATE
++extern int proc_fdlist(proc_t p, struct proc_fdinfo *buf, size_t *count);
++#endif
++
+ #ifdef XNU_KERNEL_PRIVATE
+ #ifndef pshmnode
+ struct pshmnode;
+--- a/Kernel/xnu/bsd/kern/sys_pipe.c
++++ b/Kernel/xnu/bsd/kern/sys_pipe.c
+@@ -146,6 +146,7 @@
+ #include <kern/kalloc.h>
+ #include <vm/vm_kern.h>
+ #include <libkern/OSAtomic.h>
++#include <machine/atomic.h>
+ #include <libkern/section_keywords.h>
+ 
+ #if CONFIG_MACF
+@@ -163,7 +164,10 @@
+ 	lck_mtx_t     pp_mtx;
+ 	struct pipe   pp_rpipe;
+ 	struct pipe   pp_wpipe;
++	uint64_t      pp_pipe_id; /* shared by both ends; private pair layout */
+ };
++
++static _Atomic uint64_t pipe_unique_id = 1;
+ 
+ #define PIPE_PAIR(pipe) \
+ 	        __container_of(PIPE_MTX(pipe), struct pipepair, pp_mtx)
+@@ -629,18 +633,20 @@
+ pipepair_alloc(struct pipe **rp_out, struct pipe **wp_out)
+ {
+ 	struct pipepair *pp = zalloc(pipe_zone);
+-	struct pipe *rpipe = &pp->pp_rpipe;
+-	struct pipe *wpipe = &pp->pp_wpipe;
++	struct pipe *rpipe, *wpipe;
+ 
+ 	if (pp == NULL) {
+ 		return ENOMEM;
+ 	}
++	rpipe = &pp->pp_rpipe;
++	wpipe = &pp->pp_wpipe;
+ 
+ 	/*
+ 	 * protect so pipespace or pipeclose don't follow a junk pointer
+ 	 * if pipespace() fails.
+ 	 */
+ 	bzero(pp, sizeof(struct pipepair));
++	pp->pp_pipe_id = os_atomic_inc_orig(&pipe_unique_id, relaxed);
+ 	lck_mtx_init(&pp->pp_mtx, pipe_mtx_grp, pipe_mtx_attr);
+ 
+ 	rpipe->pipe_mtxp = &pp->pp_mtx;
+@@ -1675,6 +1681,12 @@
+ 	PIPE_UNLOCK(cpipe);
+ }
+ 
++uint64_t
++pipe_id(struct pipe *pipe)
++{
++	return PIPE_PAIR(pipe)->pp_pipe_id;
++}
++
+ int
+ fill_pipeinfo(struct pipe * cpipe, struct pipe_info * pinfo)
+ {
+--- a/Kernel/xnu/bsd/sys/pipe.h
++++ b/Kernel/xnu/bsd/sys/pipe.h
+@@ -174,6 +174,9 @@
+ __BEGIN_DECLS
+ void pipeinit(void);
+ extern int pipe_stat(struct pipe *, void *, int);
++#ifdef BSD_KERNEL_PRIVATE
++extern uint64_t pipe_id(struct pipe *);
++#endif
+ __END_DECLS
+ 
+ #endif  /* KERNEL */
+--- a/Kernel/xnu/bsd/kern/kern_descrip.c
++++ b/Kernel/xnu/bsd/kern/kern_descrip.c
+@@ -4055,6 +4055,26 @@
+  *		zero, than this routine internally takes and drops this lock.
+  */
+ int
++fp_get_pipe_id(proc_t p, int fd, uint64_t *result_pipe_id)
++{
++	struct fileproc *fp = NULL;
++	if (p == PROC_NULL || result_pipe_id == NULL) return EINVAL;
++	proc_fdlock(p);
++	int error = fp_lookup(p, fd, &fp, 1);
++	if (error == 0) {
++		struct fileglob *fg = fp->f_fglob;
++		if (FILEGLOB_DTYPE(fg) == DTYPE_PIPE) {
++			*result_pipe_id = pipe_id((struct pipe *)fg->fg_data);
++		} else {
++			error = ENOTSUP;
++		}
++		fp_drop(p, fd, fp, 1);
++	}
++	proc_fdunlock(p);
++	return error;
++}
++
++int
+ fp_lookup(proc_t p, int fd, struct fileproc **resultfp, int locked)
+ {
+ 	struct filedesc *fdp = p->p_fd;
+--- a/Kernel/xnu/bsd/sys/file.h
++++ b/Kernel/xnu/bsd/sys/file.h
+@@ -101,6 +101,7 @@
+ struct fileproc;
+ struct vnode;
+ int fp_getfvp(struct proc *p, int fd, struct fileproc **resultfp, struct vnode  **resultvp);
++int fp_get_pipe_id(proc_t p, int fd, uint64_t *result_pipe_id);
+ struct vnode *fg_get_vnode(struct fileglob *fg);
+ #endif  /* KERNEL_PRIVATE */
+ __END_DECLS
+--- a/Kernel/xnu/config/Private.exports
++++ b/Kernel/xnu/config/Private.exports
+@@ -824,3 +824,11 @@
+ __Block_use_RR2
+ __Block_use_stret
+ _IOPMRootDomainGetWillShutdown
++_fp_get_pipe_id
++_kalloc_data:_kalloc_data_external
++_kalloc_type_impl:_kalloc_type_impl_external
++_kfree_data:_kfree_data_external
++_kfree_type_impl:_kfree_type_impl_external
++_proc_fdlist
++_proc_parent_audit_token
++_proc_starttime
+--- a/Kernel/xnu/config/IOKit.exports
++++ b/Kernel/xnu/config/IOKit.exports
+@@ -1734,3 +1734,4 @@
+ __ZN9IOService25GetRegistryEntryID_InvokeE5IORPCP15OSMetaClassBasePFiS2_PyE
+ 
+ __ZN18IOMemoryDescriptor20CreateMapping_InvokeE5IORPCP15OSMetaClassBasePFiS2_yyyyyPP11IOMemoryMapE
++_IOMallocPageableZero
+--- a/Kernel/xnu/config/Libkern.exports
++++ b/Kernel/xnu/config/Libkern.exports
+@@ -803,3 +803,5 @@
+ 
+ __ZN8OSAction12GetReferenceEv
+ __ZN8OSAction6CreateEP8OSObjectyymPPS_
++_OSObject_typed_operator_new
++_OSObject_typed_operator_delete

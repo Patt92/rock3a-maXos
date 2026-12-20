@@ -1,0 +1,45 @@
+--- a/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -7,6 +7,8 @@
+ #include <sys/proc.h>
+ #include <sys/signal.h>
+ #include <sys/attr.h>
++#include <sys/systm.h>
++#include <libkern/OSAtomic.h>
+ }
+ class RavynMacPolicyProbe : public IOService {
+     OSDeclareDefaultStructors(RavynMacPolicyProbe)
+@@ -53,14 +55,33 @@
+     return error;
+ }
+ 
++
++static volatile SInt32 syscall_effects;
++static int modern_mac_syscall(struct proc *p,const char *policy,int callnum) {
++    if(!target(p))return 0;
++    int error=(callnum==701||callnum==703)?EACCES:0;
++    IOLog("RAVYN-MACV80_SYSCALL_CHECK target=%s call=%d error=%d\n",policy,callnum,error);
++    return error;
++}
++static int legacy_policy_syscall(struct proc *p,int callnum,user_addr_t arg) {
++    if(!target(p))return EPERM;
++    if(callnum==701||callnum==702)OSIncrementAtomic(&syscall_effects);
++    else if(callnum!=700)return ENOTSUP;
++    SInt32 effects=OSAddAtomic(0,&syscall_effects);
++    IOLog("RAVYN-MACV80_SYSCALL_HANDLER call=%d effects=%d\n",callnum,(int)effects);
++    return copyout(&effects,arg,sizeof(effects));
++}
++
+ bool RavynMacPolicyProbe::start(IOService *provider) {
+     if(!IOService::start(provider))return false;
+     old_ops.mpo_proc_check_signal=legacy_signal;
++    old_ops.mpo_policy_syscall=legacy_policy_syscall;
+     old_ops.mpo_vnode_check_getattrlist=legacy_getattr;
+     old_ops.mpo_policy_init=policy_init;old_ops.mpo_policy_destroy=policy_destroy;
+     old_conf.mpc_name="ravyn_v80_lab_legacy";old_conf.mpc_fullname="ravyn lab legacy policy";
+     old_conf.mpc_ops=&old_ops;old_conf.mpc_loadtime_flags=MPC_LOADTIME_FLAG_UNLOADOK;
+     new_ops.mpo_proc_check_signal=modern_signal;
++    new_ops.mpo_proc_check_syscall_mac=modern_mac_syscall;
+     new_ops.mpo_vnode_check_getattrlist=modern_getattr;
+     new_ops.mpo_policy_init=policy_init;new_ops.mpo_policy_destroy=policy_destroy;
+     new_conf.mpc_name="ravyn_v80_lab_modern";new_conf.mpc_fullname="ravyn lab version80 policy";

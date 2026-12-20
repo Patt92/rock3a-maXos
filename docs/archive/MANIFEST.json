@@ -1,0 +1,26 @@
+{
+  "ravynos": "60aa4ff4b16a54ef8cc1a9ea656b8a827b3419b7",
+  "efiloader": "05c194f2a59f582f0ffcf3c68bcd86a982de80c5",
+  "downloads": [
+    {
+      "path": "downloads/SDK_0.7.0.1.tar.xz",
+      "bytes": 20342768,
+      "sha256": "9d6cd47b156c5cda0e2333814d0b267703ec5980fcbd700607747d3c08fbb7d8"
+    },
+    {
+      "path": "downloads/catalina-recovery/BaseSystem.dmg",
+      "bytes": 498626206,
+      "sha256": "16d25e469399880002045c46ce0b032711984782ef4de21073aac8b230274399"
+    },
+    {
+      "path": "downloads/catalina-recovery/BaseSystem.chunklist",
+      "bytes": 2020,
+      "sha256": "1c5a28204cc2406e4eef9b6831b6a8e164fd946554f58448960e392cbdd0498c"
+    },
+    {
+      "path": "lab/downloads/ravynOS.vm.zip",
+      "bytes": 177558831,
+      "sha256": "65e12a2ce9e79bb06ddb59ca3919a1d88c7ec1301229120e7b40ee5bc05d5746"
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+diff --git a/Kernel/xnu/bsd/kern/sys_coalition.c b/Kernel/xnu/bsd/kern/sys_coalition.c
+index 5b1d7d7ac..35d4ba5c1 100644
+--- a/Kernel/xnu/bsd/kern/sys_coalition.c
++++ b/Kernel/xnu/bsd/kern/sys_coalition.c
+@@ -35,6 +35,7 @@ coalition_create_syscall(user_addr_t cidp, uint32_t flags)
+ 	int type = COALITION_CREATE_FLAGS_GET_TYPE(flags);
+ 	int role = COALITION_CREATE_FLAGS_GET_ROLE(flags);
+ 	boolean_t privileged = !!(flags & COALITION_CREATE_FLAGS_PRIVILEGED);
++	boolean_t efficient = !!(flags & COALITION_CREATE_FLAGS_EFFICIENT);
+ 
+ 	if ((flags & (~COALITION_CREATE_FLAGS_MASK)) != 0) {
+ 		return EINVAL;
+@@ -49,6 +50,9 @@ coalition_create_syscall(user_addr_t cidp, uint32_t flags)
+ 		error = ENOMEM;
+ 		goto out;
+ 	}
++	if (efficient) {
++		coalition_set_efficient(coal);
++	}
+ 
+ 	cid = coalition_id(coal);
+ 
+diff --git a/Kernel/xnu/osfmk/mach/coalition.h b/Kernel/xnu/osfmk/mach/coalition.h
+index 82be1cf5a..f46c8b9cb 100644
+--- a/Kernel/xnu/osfmk/mach/coalition.h
++++ b/Kernel/xnu/osfmk/mach/coalition.h
+@@ -31,8 +31,9 @@
+ 
+ /* code shared by userspace and xnu */
+ 
+-#define COALITION_CREATE_FLAGS_MASK       ((uint32_t)0xFF1)
++#define COALITION_CREATE_FLAGS_MASK       ((uint32_t)0xFF3)
+ #define COALITION_CREATE_FLAGS_PRIVILEGED ((uint32_t)0x01)
++#define COALITION_CREATE_FLAGS_EFFICIENT  ((uint32_t)0x02)
+ 
+ #define COALITION_CREATE_FLAGS_TYPE_MASK  ((uint32_t)0xF0)
+ #define COALITION_CREATE_FLAGS_TYPE_SHIFT (4)

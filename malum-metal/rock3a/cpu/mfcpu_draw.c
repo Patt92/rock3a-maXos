@@ -1,0 +1,304 @@
+/* mfcpu_draw.c - mfrp_draw on the CPU back end. A draw is recorded (state copied, setBytes data
+ * copied, a pipeline reference taken) and run when its pass ends, after the plug-in has uploaded
+ * the buffer mirrors the draw reads - what a GPU sees when the render job executes. Running a
+ * draw: vertex ids, vertex shading, primitive assembly and the rasteriser spread over the CPU
+ * threads (row bands; each pixel is drawn by one thread, so the order of the draw's primitives is
+ * kept per pixel). */
+#include "mfcpu_render.h"
+#include "mfcpu_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RESTART 0xffffffffu
+#define CHUNK 3072u /* vertices shaded and drawn at a time for list primitives */
+
+enum { PRIM_POINT, PRIM_LINE, PRIM_LINE_STRIP, PRIM_TRIANGLE, PRIM_TRIANGLE_STRIP };
+
+struct band_job {
+    struct mfrp_pass *pass;
+    const struct mfrp_pipeline *pl;
+    const struct mfrp_draw_state *st;
+    const struct mfcpu_vertex *v;
+    const uint32_t (*tri)[3];
+    unsigned count, bands;
+    bool ok[16];
+    char err[16][256];
+};
+
+static void band(unsigned i, void *ctx) {
+    struct band_job *j = ctx;
+    j->ok[i] = mfcpu_draw_triangles(j->pass, j->pl, j->st, j->v, j->tri, j->count, i, j->bands, j->err[i],
+                                    sizeof(j->err[i]));
+}
+
+static bool raster(struct mfrp_pass *pass, const struct mfrp_pipeline *pl, const struct mfrp_draw_state *st,
+                   const struct mfcpu_vertex *v, const uint32_t (*tri)[3], unsigned count, char *err,
+                   size_t err_size) {
+    if (!count) return true;
+    struct band_job *j = calloc(1, sizeof(*j));
+    if (!j) {
+        snprintf(err, err_size, "CPU: out of memory");
+        return false;
+    }
+    unsigned bands = mfcpu_workers();
+    bands = bands > 16 ? 16 : bands;
+    if (pass->d.height <= 32) bands = 1;
+    *j = (struct band_job){pass, pl, st, v, tri, count, bands, {0}, {{0}}};
+    mfcpu_parallel(bands, j, band);
+    bool ok = true;
+    for (unsigned i = 0; i < bands && ok; i++)
+        if (!j->ok[i]) {
+            snprintf(err, err_size, "%s", j->err[i][0] ? j->err[i] : "CPU: draw failed");
+            ok = false;
+        }
+    free(j);
+    return ok;
+}
+
+/* A point as a square of [[point_size]] pixels, a line as a quad 1 pixel wide (clip space). */
+static void expand_point(const struct mfrp_draw_state *st, const struct mfcpu_vertex *p, struct mfcpu_vertex q[4]) {
+    const float s = p->psize > 0 ? p->psize : 1.0f;
+    const float dx = (float)(s / st->viewport[2]) * p->pos[3], dy = (float)(s / st->viewport[3]) * p->pos[3];
+    static const float corner[4][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}};
+    for (int k = 0; k < 4; k++) {
+        q[k] = *p;
+        q[k].pos[0] += corner[k][0] * dx;
+        q[k].pos[1] += corner[k][1] * dy;
+    }
+}
+
+static void expand_line(const struct mfrp_draw_state *st, const struct mfcpu_vertex *a, const struct mfcpu_vertex *b,
+                        struct mfcpu_vertex q[4]) {
+    const double vw = st->viewport[2], vh = st->viewport[3];
+    const double ax = a->pos[0] / a->pos[3] * vw, ay = a->pos[1] / a->pos[3] * vh;
+    const double bx = b->pos[0] / b->pos[3] * vw, by = b->pos[1] / b->pos[3] * vh;
+    double nx = -(by - ay), ny = bx - ax;
+    const double len = __builtin_sqrt(nx * nx + ny * ny);
+    if (len > 0) {
+        nx /= len;
+        ny /= len;
+    }
+    const struct mfcpu_vertex *e[2] = {a, b};
+    for (int k = 0; k < 4; k++) {
+        const struct mfcpu_vertex *src = e[k >> 1];
+        const float side = (k & 1) ? 1.0f : -1.0f;
+        q[k] = *src;
+        q[k].pos[0] += side * (float)(nx / vw) * src->pos[3];
+        q[k].pos[1] += side * (float)(ny / vh) * src->pos[3];
+    }
+}
+
+/* Primitives of ids[0..n) (shaded into v[0..n)) as triangles; points and lines are expanded into
+ * extra vertices at v[n..]. Returns the triangles in tri. */
+static unsigned assemble(uint8_t prim, const struct mfrp_draw_state *st, const uint32_t *ids, struct mfcpu_vertex *v,
+                         unsigned n, uint32_t (*tri)[3]) {
+    unsigned t = 0, extra = n;
+    switch (prim) {
+    case PRIM_TRIANGLE:
+        for (unsigned i = 0; i + 2 < n; i += 3)
+            if (ids[i] != RESTART && ids[i + 1] != RESTART && ids[i + 2] != RESTART) {
+                tri[t][0] = i;
+                tri[t][1] = i + 1;
+                tri[t++][2] = i + 2;
+            }
+        break;
+    case PRIM_TRIANGLE_STRIP: {
+        unsigned start = 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (ids[i] == RESTART) {
+                start = i + 1;
+                continue;
+            }
+            if (i < start + 2) continue;
+            const unsigned k = i - 2;
+            /* the provoking (first) vertex stays first; odd triangles turn around */
+            tri[t][0] = k;
+            tri[t][1] = (k - start) & 1 ? i : k + 1;
+            tri[t++][2] = (k - start) & 1 ? k + 1 : i;
+        }
+        break;
+    }
+    case PRIM_POINT:
+        for (unsigned i = 0; i < n; i++) {
+            if (ids[i] == RESTART) continue;
+            expand_point(st, &v[i], &v[extra]);
+            tri[t][0] = extra;
+            tri[t][1] = extra + 1;
+            tri[t++][2] = extra + 2;
+            tri[t][0] = extra + 2;
+            tri[t][1] = extra + 1;
+            tri[t++][2] = extra + 3;
+            extra += 4;
+        }
+        break;
+    case PRIM_LINE:
+    case PRIM_LINE_STRIP: {
+        const unsigned step = prim == PRIM_LINE ? 2 : 1;
+        for (unsigned i = 0; i + 1 < n; i += step) {
+            if (ids[i] == RESTART || ids[i + 1] == RESTART) continue;
+            expand_line(st, &v[i], &v[i + 1], &v[extra]);
+            tri[t][0] = extra;
+            tri[t][1] = extra + 1;
+            tri[t++][2] = extra + 2;
+            tri[t][0] = extra + 2;
+            tri[t][1] = extra + 1;
+            tri[t++][2] = extra + 3;
+            extra += 4;
+        }
+        break;
+    }
+    }
+    return t;
+}
+
+static bool read_ids(const struct mfrp_draw *dr, uint32_t first, uint32_t n, int32_t base_vertex, uint32_t *ids,
+                     char *err, size_t err_size) {
+    if (!dr->indexed) {
+        for (uint32_t i = 0; i < n; i++)
+            ids[i] = first + i;
+        return true;
+    }
+    struct mfcpu_buf ib;
+    if (!mfcpu_resolve_buffer(&dr->index, &ib)) {
+        snprintf(err, err_size, "CPU: index buffer (handle %u) is not mapped", dr->index.handle);
+        return false;
+    }
+    const unsigned size = dr->index_type ? 4 : 2;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t off = (uint64_t)(first + i) * size;
+        uint32_t x = RESTART;
+        if (off + size <= ib.size) {
+            if (size == 4) {
+                memcpy(&x, ib.p + off, 4);
+            } else {
+                uint16_t h;
+                memcpy(&h, ib.p + off, 2);
+                x = h == 0xffff ? RESTART : h;
+            }
+        }
+        ids[i] = x == RESTART ? RESTART : x + (uint32_t)base_vertex;
+    }
+    return true;
+}
+
+static bool run_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
+                     size_t err_size) {
+    const struct mfrp_pipeline *pl = st->pipeline;
+    const bool strip = dr->primitive == PRIM_TRIANGLE_STRIP || dr->primitive == PRIM_LINE_STRIP;
+    const unsigned per = dr->primitive == PRIM_TRIANGLE ? 3 : dr->primitive == PRIM_LINE ? 2 : 1;
+    const uint32_t chunk = strip ? dr->vertex_count : CHUNK - CHUNK % per;
+    const uint32_t cap = chunk < dr->vertex_count ? chunk : dr->vertex_count;
+    const bool expands = dr->primitive == PRIM_POINT || dr->primitive == PRIM_LINE || dr->primitive == PRIM_LINE_STRIP;
+    uint32_t *ids = malloc((size_t)cap * 4);
+    struct mfcpu_vertex *v = malloc((size_t)(expands ? cap * 5 : cap) * sizeof(*v));
+    uint32_t(*tri)[3] = malloc((size_t)(cap * 2 + 2) * sizeof(*tri));
+    bool ok = ids && v && tri;
+    if (!ok) snprintf(err, err_size, "CPU: out of memory for a draw of %u vertices", dr->vertex_count);
+    const bool draws = pl->d.rasterization_enabled && (pl->fs || pass->depth.p || pass->stencil.p);
+    for (uint32_t inst = 0; ok && inst < dr->instance_count; inst++)
+        for (uint32_t first = 0; ok && first < dr->vertex_count; first += chunk) {
+            const uint32_t n = dr->vertex_count - first < chunk ? dr->vertex_count - first : chunk;
+            ok = read_ids(dr, dr->vertex_start + first, n, dr->indexed ? dr->base_vertex : 0, ids, err, err_size);
+            ok = ok && mfcpu_shade_vertices(pl, st, ids, n, inst, dr->base_instance, dr->base_vertex, v, err, err_size);
+            if (!ok || !draws) continue;
+            const unsigned t = assemble(dr->primitive, st, ids, v, n, tri);
+            ok = raster(pass, pl, st, v, (const uint32_t(*)[3])tri, t, err, err_size);
+        }
+    free(ids);
+    free(v);
+    free(tri);
+    if (!ok) mfcpu_log("CPU: draw with %s failed: %s", pl->name, err);
+    return ok;
+}
+
+/* ---- recording -------------------------------------------------------------- */
+
+struct mfcpu_recorded_draw {
+    struct mfrp_draw_state st;
+    struct mfrp_draw dr;
+    uint8_t *bytes; /* the setBytes data of both stages and the index bytes, which st and dr point into */
+};
+
+static void release(struct mfcpu_recorded_draw *r) {
+    mfrp_pipeline_destroy(r->st.pipeline);
+    free(r->bytes);
+}
+
+int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
+              size_t err_size) {
+    if (!pass || !st || !dr) {
+        snprintf(err, err_size, "CPU: draw without a pass");
+        return 0;
+    }
+    if (mfrp_draw_ready(st, err, err_size) != 1) return 0;
+    pass->draws++;
+    if (dr->primitive > PRIM_TRIANGLE_STRIP) {
+        snprintf(err, err_size, "CPU: primitive type %u", dr->primitive);
+        return 0;
+    }
+    if (!dr->vertex_count || !dr->instance_count) return 1;
+    if (pass->rec_count == pass->rec_cap) {
+        const uint32_t cap = pass->rec_cap ? pass->rec_cap * 2 : 16;
+        struct mfcpu_recorded_draw *rec = realloc(pass->rec, (size_t)cap * sizeof(*rec));
+        if (!rec) {
+            snprintf(err, err_size, "CPU: out of memory recording a draw");
+            return 0;
+        }
+        pass->rec = rec;
+        pass->rec_cap = cap;
+    }
+    struct mfcpu_recorded_draw *r = &pass->rec[pass->rec_count];
+    r->st = *st;
+    r->dr = *dr;
+    r->bytes = NULL;
+    struct mfcs_buffer *copied[2 * MFCS_MAX_BUFFERS + 1];
+    unsigned n = 0;
+    size_t total = 0;
+    for (unsigned i = 0; i < 2 * MFCS_MAX_BUFFERS + 1; i++) {
+        struct mfcs_buffer *b = i == 2 * MFCS_MAX_BUFFERS ? &r->dr.index
+                                : i < MFCS_MAX_BUFFERS    ? &r->st.vs.buffers[i]
+                                                          : &r->st.fs.buffers[i - MFCS_MAX_BUFFERS];
+        if (!b->bytes || !b->bytes_len) continue;
+        copied[n++] = b;
+        total += (b->bytes_len + 15u) & ~15u;
+    }
+    if (total) {
+        r->bytes = malloc(total);
+        if (!r->bytes) {
+            snprintf(err, err_size, "CPU: out of memory for %zu bytes of setBytes data", total);
+            return 0;
+        }
+        size_t at = 0;
+        for (unsigned i = 0; i < n; i++) {
+            memcpy(r->bytes + at, copied[i]->bytes, copied[i]->bytes_len);
+            copied[i]->bytes = r->bytes + at;
+            at += (copied[i]->bytes_len + 15u) & ~15u;
+        }
+    }
+    mfcpu_pipeline_retain(r->st.pipeline);
+    pass->rec_count++;
+    return 1;
+}
+
+bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size) {
+    bool ok = true;
+    for (uint32_t i = 0; i < pass->rec_count; i++) {
+        struct mfcpu_recorded_draw *r = &pass->rec[i];
+        if (ok) ok = run_draw(pass, &r->st, &r->dr, err, err_size);
+        release(r);
+    }
+    free(pass->rec);
+    pass->rec = NULL;
+    pass->rec_count = pass->rec_cap = 0;
+    return ok;
+}
+
+void mfcpu_pass_drop_draws(struct mfrp_pass *pass) {
+    for (uint32_t i = 0; i < pass->rec_count; i++)
+        release(&pass->rec[i]);
+    free(pass->rec);
+    pass->rec = NULL;
+    pass->rec_count = pass->rec_cap = 0;
+}

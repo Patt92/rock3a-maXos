@@ -1,0 +1,1465 @@
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -77,6 +77,7 @@
+ #include <security/mac.h>
+ #include <security/mac_framework.h>
+ #include <security/mac_policy.h>
++#include <security/mac_policy_v80.h>
+ #include <security/mac_data.h>
+ #include <sys/sysctl.h>
+ #include <kern/locks.h>
+@@ -91,6 +92,21 @@
+ #include <sys/vnode.h>
+ 
+ /*
++ * mpc_list is framework-owned and unused by the legacy implementation.
++ * Versioned policies retain their original ops pointer; this private shadow
++ * supplies only admitted legacy ABI callbacks. The policy-list busy/exclusive
++ * lifetime also protects the shadow, including direct label/syscall dispatch.
++ */
++static inline const struct mac_policy_ops *
++mac_policy_ops_for_legacy(const struct mac_policy_conf *mpc)
++{
++    if (mpc->mpc_runtime_flags & MPC_RUNTIME_FLAG_RAVYN_OPS_V80) {
++        return mpc->mpc_list->mpc_ops;
++    }
++    return mpc->mpc_ops;
++}
++
++/*
+  * MAC Framework sysctl namespace.
+  */
+ 
+@@ -264,9 +280,9 @@
+ 	        if (mpc == NULL)                                        \
+ 	                continue;                                       \
+                                                                         \
+-	        if (mpc->mpc_ops->mpo_ ## check != NULL)                \
++	        if (mac_policy_ops_for_legacy(mpc)->mpo_ ## check != NULL)                \
+ 	                error = mac_error_select(                       \
+-	                    mpc->mpc_ops->mpo_ ## check (args),         \
++	                    mac_policy_ops_for_legacy(mpc)->mpo_ ## check (args),         \
+ 	                    error);                                     \
+ 	}                                                               \
+ 	if (mac_policy_list_conditional_busy() != 0) {                  \
+@@ -275,9 +291,9 @@
+ 	                if (mpc == NULL)                                \
+ 	                        continue;                               \
+                                                                         \
+-	                if (mpc->mpc_ops->mpo_ ## check != NULL)        \
++	                if (mac_policy_ops_for_legacy(mpc)->mpo_ ## check != NULL)        \
+ 	                        error = mac_error_select(               \
+-	                            mpc->mpc_ops->mpo_ ## check (args), \
++	                            mac_policy_ops_for_legacy(mpc)->mpo_ ## check (args), \
+ 	                            error);                             \
+ 	        }                                                       \
+ 	        mac_policy_list_unbusy();                               \
+@@ -301,8 +317,8 @@
+ 	        if (mpc == NULL)                                        \
+ 	                continue;                                       \
+                                                                         \
+-	        if (mpc->mpc_ops->mpo_ ## check != NULL) {              \
+-	                if (mpc->mpc_ops->mpo_ ## check (args) == 0)    \
++	        if (mac_policy_ops_for_legacy(mpc)->mpo_ ## check != NULL) {              \
++	                if (mac_policy_ops_for_legacy(mpc)->mpo_ ## check (args) == 0)    \
+ 	                        error = 0;                              \
+ 	        }                                                       \
+ 	}                                                               \
+@@ -312,8 +328,8 @@
+ 	                if (mpc == NULL)                                \
+ 	                        continue;                               \
+                                                                         \
+-	                if (mpc->mpc_ops->mpo_ ## check != NULL) {      \
+-	                        if (mpc->mpc_ops->mpo_ ## check (args)  \
++	                if (mac_policy_ops_for_legacy(mpc)->mpo_ ## check != NULL) {      \
++	                        if (mac_policy_ops_for_legacy(mpc)->mpo_ ## check (args)  \
+ 	                            == 0)                               \
+ 	                                error = 0;                      \
+ 	                }                                               \
+@@ -339,9 +355,9 @@
+ 	        if (mpc == NULL)                                        \
+ 	                continue;                                       \
+                                                                         \
+-	        if (mpc->mpc_ops->mpo_ ## operation != NULL)            \
++	        if (mac_policy_ops_for_legacy(mpc)->mpo_ ## operation != NULL)            \
+ 	                result = result composition                     \
+-	                    mpc->mpc_ops->mpo_ ## operation             \
++	                    mac_policy_ops_for_legacy(mpc)->mpo_ ## operation             \
+ 	                    (args);                                     \
+ 	}                                                               \
+ 	if (mac_policy_list_conditional_busy() != 0) {                  \
+@@ -350,9 +366,9 @@
+ 	                if (mpc == NULL)                                \
+ 	                        continue;                               \
+                                                                         \
+-	                if (mpc->mpc_ops->mpo_ ## operation != NULL)    \
++	                if (mac_policy_ops_for_legacy(mpc)->mpo_ ## operation != NULL)    \
+ 	                        result = result composition             \
+-	                            mpc->mpc_ops->mpo_ ## operation     \
++	                            mac_policy_ops_for_legacy(mpc)->mpo_ ## operation     \
+ 	                            (args);                             \
+ 	        }                                                       \
+ 	        mac_policy_list_unbusy();                               \
+@@ -381,8 +397,8 @@
+ 	        if (mpc == NULL)                                        \
+ 	                continue;                                       \
+                                                                         \
+-	        if (mpc->mpc_ops->mpo_ ## operation != NULL)            \
+-	                mpc->mpc_ops->mpo_ ## operation (args);         \
++	        if (mac_policy_ops_for_legacy(mpc)->mpo_ ## operation != NULL)            \
++	                mac_policy_ops_for_legacy(mpc)->mpo_ ## operation (args);         \
+ 	}                                                               \
+ 	if (mac_policy_list_conditional_busy() != 0) {                  \
+ 	        for (; i <= mac_policy_list.maxindex; i++) {            \
+@@ -390,8 +406,8 @@
+ 	                if (mpc == NULL)                                \
+ 	                        continue;                               \
+                                                                         \
+-	                if (mpc->mpc_ops->mpo_ ## operation != NULL)    \
+-	                        mpc->mpc_ops->mpo_ ## operation (args); \
++	                if (mac_policy_ops_for_legacy(mpc)->mpo_ ## operation != NULL)    \
++	                        mac_policy_ops_for_legacy(mpc)->mpo_ ## operation (args); \
+ 	        }                                                       \
+ 	        mac_policy_list_unbusy();                               \
+ 	}                                                               \
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -450,8 +450,8 @@
+ 
+ 	for (i = 0; i <= mac_policy_list.maxindex; i++) {
+ 		mpc = mac_get_mpc(i);
+-		if ((mpc != NULL) && (mpc->mpc_ops->mpo_policy_initbsd != NULL)) {
+-			(*(mpc->mpc_ops->mpo_policy_initbsd))(mpc);
++		if ((mpc != NULL) && (mac_policy_ops_for_legacy(mpc)->mpo_policy_initbsd != NULL)) {
++			(*(mac_policy_ops_for_legacy(mpc)->mpo_policy_initbsd))(mpc);
+ 		}
+ 	}
+ 
+@@ -665,10 +665,57 @@
+ 	new->base_addr = new;
+ }
+ 
++struct mac_policy_v80_adapter {
++    struct mac_policy_conf shadow_conf;
++    struct mac_policy_ops legacy_ops;
++};
++
++static int mac_policy_register_internal(struct mac_policy_conf *,
++    mac_policy_handle_t *, void *, struct mac_policy_v80_adapter *);
++
+ int
+ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
+     void *xd)
+ {
++    /* Only the explicit entry point can attach versioned metadata. */
++    if (mpc != NULL &&
++        (mpc->mpc_runtime_flags & MPC_RUNTIME_FLAG_RAVYN_OPS_V80)) {
++        return EINVAL;
++    }
++    return mac_policy_register_internal(mpc, handlep, xd, NULL);
++}
++
++int
++mac_policy_register_v80(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
++    void *xd)
++{
++    struct mac_policy_v80_adapter *adapter;
++    int error;
++
++    if (mpc == NULL || handlep == NULL || mpc->mpc_ops == NULL ||
++        mpc->mpc_name == NULL || mpc->mpc_fullname == NULL ||
++        mpc->mpc_labelname_count > MAC_MAX_MANAGED_NAMESPACES) {
++        return EINVAL;
++    }
++    adapter = kalloc(sizeof(*adapter));
++    if (adapter == NULL) return ENOMEM;
++    error = mac_policy_translate_v80(
++        (const struct mac_policy_ops_v80 *)mpc->mpc_ops,
++        &adapter->legacy_ops);
++    if (error == 0) {
++        bzero(&adapter->shadow_conf, sizeof(adapter->shadow_conf));
++        adapter->shadow_conf.mpc_ops = &adapter->legacy_ops;
++        error = mac_policy_register_internal(mpc, handlep, xd, adapter);
++    }
++    if (error != 0) kfree(adapter, sizeof(*adapter));
++    return error;
++}
++
++static int
++mac_policy_register_internal(struct mac_policy_conf *mpc,
++    mac_policy_handle_t *handlep, void *xd,
++    struct mac_policy_v80_adapter *adapter)
++{
+ #if !CONFIG_EMBEDDED
+ 	struct mac_policy_list_element *tmac_policy_list_element;
+ #endif
+@@ -750,6 +797,12 @@
+ 		}
+ 	}
+ 
++	if (adapter != NULL && (mpc->mpc_list != NULL ||
++	    (mpc->mpc_runtime_flags & MPC_RUNTIME_FLAG_RAVYN_OPS_V80))) {
++		error = EINVAL;
++		goto out;
++	}
++
+ 	if (mpc->mpc_field_off != NULL) {
+ 		slot = ffs(mac_slot_offsets_free);
+ 		if (slot == 0) {
+@@ -798,6 +851,10 @@
+ 		mac_policy_list.staticmax++;
+ 	}
+ 
++	if (adapter != NULL) {
++		mpc->mpc_list = &adapter->shadow_conf;
++		mpc->mpc_runtime_flags |= MPC_RUNTIME_FLAG_RAVYN_OPS_V80;
++	}
+ 	mac_policy_list.entries[*handlep].mpc = mpc;
+ 
+ 	/* Update counters, etc */
+@@ -808,13 +865,13 @@
+ 
+ 	/* Per-policy initialization. */
+ 	printf("calling mpo_policy_init for %s\n", mpc->mpc_name);
+-	if (mpc->mpc_ops->mpo_policy_init != NULL) {
+-		(*(mpc->mpc_ops->mpo_policy_init))(mpc);
++	if (mac_policy_ops_for_legacy(mpc)->mpo_policy_init != NULL) {
++		(*(mac_policy_ops_for_legacy(mpc)->mpo_policy_init))(mpc);
+ 	}
+ 
+-	if (mac_late && mpc->mpc_ops->mpo_policy_initbsd != NULL) {
++	if (mac_late && mac_policy_ops_for_legacy(mpc)->mpo_policy_initbsd != NULL) {
+ 		printf("calling mpo_policy_initbsd for %s\n", mpc->mpc_name);
+-		(*(mpc->mpc_ops->mpo_policy_initbsd))(mpc);
++		(*(mac_policy_ops_for_legacy(mpc)->mpo_policy_initbsd))(mpc);
+ 	}
+ 
+ 	mac_policy_updateflags();
+@@ -890,10 +947,17 @@
+ 		mac_slot_offsets_free |= (1 << *mpc->mpc_field_off);
+ 	}
+ 
+-	if (mpc->mpc_ops->mpo_policy_destroy != NULL) {
+-		(*(mpc->mpc_ops->mpo_policy_destroy))(mpc);
++	if (mac_policy_ops_for_legacy(mpc)->mpo_policy_destroy != NULL) {
++		(*(mac_policy_ops_for_legacy(mpc)->mpo_policy_destroy))(mpc);
+ 	}
+ 
++	if (mpc->mpc_runtime_flags & MPC_RUNTIME_FLAG_RAVYN_OPS_V80) {
++		struct mac_policy_v80_adapter *adapter =
++		    (struct mac_policy_v80_adapter *)mpc->mpc_list;
++		mpc->mpc_runtime_flags &= ~MPC_RUNTIME_FLAG_RAVYN_OPS_V80;
++		mpc->mpc_list = NULL;
++		kfree(adapter, sizeof(*adapter));
++	}
+ 	mpc->mpc_runtime_flags &= ~MPC_RUNTIME_FLAG_REGISTERED;
+ 	mac_policy_updateflags();
+ 
+@@ -1028,7 +1092,7 @@
+ 				continue;
+ 			}
+ 			mpo_externalize = *(const typeof(mpo_externalize) *)
+-			    ((const char *)mpc->mpc_ops + mpo_externalize_off);
++			    ((const char *)mac_policy_ops_for_legacy(mpc) + mpo_externalize_off);
+ 			if (mpo_externalize == NULL) {
+ 				continue;
+ 			}
+@@ -1169,7 +1233,7 @@
+ 				continue;
+ 			}
+ 			mpo_internalize = *(const typeof(mpo_internalize) *)
+-			    ((const char *)mpc->mpc_ops + mpo_internalize_off);
++			    ((const char *)mac_policy_ops_for_legacy(mpc) + mpo_internalize_off);
+ 			if (mpo_internalize == NULL) {
+ 				continue;
+ 			}
+@@ -1837,8 +1901,8 @@
+ 		}
+ 
+ 		if (strcmp(mpc->mpc_name, target) == 0 &&
+-		    mpc->mpc_ops->mpo_policy_syscall != NULL) {
+-			error = mpc->mpc_ops->mpo_policy_syscall(p,
++		    mac_policy_ops_for_legacy(mpc)->mpo_policy_syscall != NULL) {
++			error = mac_policy_ops_for_legacy(mpc)->mpo_policy_syscall(p,
+ 			    uap->call, uap->arg);
+ 			goto done;
+ 		}
+@@ -1851,8 +1915,8 @@
+ 			}
+ 
+ 			if (strcmp(mpc->mpc_name, target) == 0 &&
+-			    mpc->mpc_ops->mpo_policy_syscall != NULL) {
+-				error = mpc->mpc_ops->mpo_policy_syscall(p,
++			    mac_policy_ops_for_legacy(mpc)->mpo_policy_syscall != NULL) {
++				error = mac_policy_ops_for_legacy(mpc)->mpo_policy_syscall(p,
+ 				    uap->call, uap->arg);
+ 				break;
+ 			}
+--- a/security/mac_audit.c
++++ b/security/mac_audit.c
+@@ -279,8 +279,8 @@
+ 			continue;
+ 		}
+ 
+-		if (mpc->mpc_ops->mpo_audit_check_preselect != NULL) {
+-			error = mpc->mpc_ops->mpo_audit_check_preselect(cred,
++		if (mac_policy_ops_for_legacy(mpc)->mpo_audit_check_preselect != NULL) {
++			error = mac_policy_ops_for_legacy(mpc)->mpo_audit_check_preselect(cred,
+ 			    syscode, args);
+ 			ret = (ret > error ? ret : error);
+ 		}
+@@ -292,8 +292,8 @@
+ 				continue;
+ 			}
+ 
+-			if (mpc->mpc_ops->mpo_audit_check_preselect != NULL) {
+-				error = mpc->mpc_ops->mpo_audit_check_preselect(cred,
++			if (mac_policy_ops_for_legacy(mpc)->mpo_audit_check_preselect != NULL) {
++				error = mac_policy_ops_for_legacy(mpc)->mpo_audit_check_preselect(cred,
+ 				    syscode, args);
+ 				ret = (ret > error ? ret : error);
+ 			}
+@@ -327,8 +327,8 @@
+ 			continue;
+ 		}
+ 
+-		if (mpc->mpc_ops->mpo_audit_check_postselect != NULL) {
+-			mac_error = mpc->mpc_ops->mpo_audit_check_postselect(cred,
++		if (mac_policy_ops_for_legacy(mpc)->mpo_audit_check_postselect != NULL) {
++			mac_error = mac_policy_ops_for_legacy(mpc)->mpo_audit_check_postselect(cred,
+ 			    syscode, args, error, retval);
+ 			ret = (ret > mac_error ? ret : mac_error);
+ 		}
+@@ -340,8 +340,8 @@
+ 				continue;
+ 			}
+ 
+-			if (mpc->mpc_ops->mpo_audit_check_postselect != NULL) {
+-				mac_error = mpc->mpc_ops->mpo_audit_check_postselect(cred,
++			if (mac_policy_ops_for_legacy(mpc)->mpo_audit_check_postselect != NULL) {
++				mac_error = mac_policy_ops_for_legacy(mpc)->mpo_audit_check_postselect(cred,
+ 				    syscode, args, error, retval);
+ 				ret = (ret > mac_error ? ret : mac_error);
+ 			}
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -828,7 +828,7 @@
+ 				continue;
+ 			}
+ 
+-			mpo_cred_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_label_update_execve;
++			mpo_cred_label_update_execve_t *hook = mac_policy_ops_for_legacy(mpc)->mpo_cred_label_update_execve;
+ 			if (hook == NULL) {
+ 				continue;
+ 			}
+@@ -847,7 +847,7 @@
+ 					continue;
+ 				}
+ 
+-				mpo_cred_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_label_update_execve;
++				mpo_cred_label_update_execve_t *hook = mac_policy_ops_for_legacy(mpc)->mpo_cred_label_update_execve;
+ 				if (hook == NULL) {
+ 					continue;
+ 				}
+@@ -899,7 +899,7 @@
+ 				continue;
+ 			}
+ 
+-			mpo_cred_check_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_check_label_update_execve;
++			mpo_cred_check_label_update_execve_t *hook = mac_policy_ops_for_legacy(mpc)->mpo_cred_check_label_update_execve;
+ 			if (hook == NULL) {
+ 				continue;
+ 			}
+@@ -916,7 +916,7 @@
+ 					continue;
+ 				}
+ 
+-				mpo_cred_check_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_check_label_update_execve;
++				mpo_cred_check_label_update_execve_t *hook = mac_policy_ops_for_legacy(mpc)->mpo_cred_check_label_update_execve;
+ 				if (hook == NULL) {
+ 					continue;
+ 				}
+@@ -1250,7 +1250,7 @@
+ 				continue;
+ 			}
+ 
+-			mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
++			mpo_vnode_check_exec_t *hook = mac_policy_ops_for_legacy(mpc)->mpo_vnode_check_exec;
+ 			if (hook == NULL) {
+ 				continue;
+ 			}
+@@ -1271,7 +1271,7 @@
+ 					continue;
+ 				}
+ 
+-				mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
++				mpo_vnode_check_exec_t *hook = mac_policy_ops_for_legacy(mpc)->mpo_vnode_check_exec;
+ 				if (hook == NULL) {
+ 					continue;
+ 				}
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -33,7 +33,8 @@
+ 	mac_framework.h \
+ 	mac_internal.h \
+ 	mac_mach_internal.h \
+-	mac_policy.h
++	mac_policy.h \
++	mac_policy_v80.h
+ 
+ INSTALL_MI_LIST = ${DATAFILES}
+ 
+--- a/config/MACFramework.exports
++++ b/config/MACFramework.exports
+@@ -1,4 +1,5 @@
+ _mac_policy_register
++_mac_policy_register_v80
+ _mac_policy_unregister
+ _mac_vnop_getxattr
+ _mac_vnop_setxattr
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -0,0 +1,1043 @@
++/* Derived from Kernel/xnu/security/mac_policy.h (APSL-2.0, Copyright Apple Inc.
++ * and FreeBSD TrustedBSD MAC Framework) and pinned Apple XNU 8020.140.41
++ * mac_policy.h v80 ABI layout; generated by tools/prepare-mac-v80-backport.py
++ * (2026-10-21; attribution notice updated 2026-11-15 under APSL-2.0 clause 2.2(b)).
++ *
++ * Only typed, unchanged callback signatures are admitted. All other nonzero
++ * slots fail registration; no callback is silently omitted. This is not
++ * sufficient to load Monterey Sandbox, whose newer hooks remain unsupported.
++ */
++#ifndef _SECURITY_MAC_POLICY_V80_H_
++#define _SECURITY_MAC_POLICY_V80_H_
++#include <security/mac_policy.h>
++#include <sys/errno.h>
++#include <string.h>
++#define MPC_RUNTIME_FLAG_RAVYN_OPS_V80 0x40000000
++struct mac_policy_ops_v80 {
++	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
++	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
++	uintptr_t unsupported_slot_2; /* 2: mpo_reserved01 */
++	uintptr_t unsupported_slot_3; /* 3: mpo_reserved02 */
++	uintptr_t unsupported_slot_4; /* 4: mpo_reserved03 */
++	uintptr_t unsupported_slot_5; /* 5: mpo_reserved04 */
++	mpo_cred_check_label_update_execve_t *mpo_cred_check_label_update_execve; /* 6: mpo_cred_check_label_update_execve */
++	mpo_cred_check_label_update_t *mpo_cred_check_label_update; /* 7: mpo_cred_check_label_update */
++	mpo_cred_check_visible_t *mpo_cred_check_visible; /* 8: mpo_cred_check_visible */
++	mpo_cred_label_associate_fork_t *mpo_cred_label_associate_fork; /* 9: mpo_cred_label_associate_fork */
++	mpo_cred_label_associate_kernel_t *mpo_cred_label_associate_kernel; /* 10: mpo_cred_label_associate_kernel */
++	mpo_cred_label_associate_t *mpo_cred_label_associate; /* 11: mpo_cred_label_associate */
++	mpo_cred_label_associate_user_t *mpo_cred_label_associate_user; /* 12: mpo_cred_label_associate_user */
++	mpo_cred_label_destroy_t *mpo_cred_label_destroy; /* 13: mpo_cred_label_destroy */
++	mpo_cred_label_externalize_audit_t *mpo_cred_label_externalize_audit; /* 14: mpo_cred_label_externalize_audit */
++	mpo_cred_label_externalize_t *mpo_cred_label_externalize; /* 15: mpo_cred_label_externalize */
++	mpo_cred_label_init_t *mpo_cred_label_init; /* 16: mpo_cred_label_init */
++	mpo_cred_label_internalize_t *mpo_cred_label_internalize; /* 17: mpo_cred_label_internalize */
++	mpo_cred_label_update_execve_t *mpo_cred_label_update_execve; /* 18: mpo_cred_label_update_execve */
++	mpo_cred_label_update_t *mpo_cred_label_update; /* 19: mpo_cred_label_update */
++	mpo_devfs_label_associate_device_t *mpo_devfs_label_associate_device; /* 20: mpo_devfs_label_associate_device */
++	mpo_devfs_label_associate_directory_t *mpo_devfs_label_associate_directory; /* 21: mpo_devfs_label_associate_directory */
++	mpo_devfs_label_copy_t *mpo_devfs_label_copy; /* 22: mpo_devfs_label_copy */
++	mpo_devfs_label_destroy_t *mpo_devfs_label_destroy; /* 23: mpo_devfs_label_destroy */
++	mpo_devfs_label_init_t *mpo_devfs_label_init; /* 24: mpo_devfs_label_init */
++	mpo_devfs_label_update_t *mpo_devfs_label_update; /* 25: mpo_devfs_label_update */
++	mpo_file_check_change_offset_t *mpo_file_check_change_offset; /* 26: mpo_file_check_change_offset */
++	mpo_file_check_create_t *mpo_file_check_create; /* 27: mpo_file_check_create */
++	mpo_file_check_dup_t *mpo_file_check_dup; /* 28: mpo_file_check_dup */
++	mpo_file_check_fcntl_t *mpo_file_check_fcntl; /* 29: mpo_file_check_fcntl */
++	mpo_file_check_get_offset_t *mpo_file_check_get_offset; /* 30: mpo_file_check_get_offset */
++	uintptr_t unsupported_slot_31; /* 31: mpo_file_check_get */
++	mpo_file_check_inherit_t *mpo_file_check_inherit; /* 32: mpo_file_check_inherit */
++	uintptr_t unsupported_slot_33; /* 33: mpo_file_check_ioctl */
++	mpo_file_check_lock_t *mpo_file_check_lock; /* 34: mpo_file_check_lock */
++	mpo_file_check_mmap_downgrade_t *mpo_file_check_mmap_downgrade; /* 35: mpo_file_check_mmap_downgrade */
++	mpo_file_check_mmap_t *mpo_file_check_mmap; /* 36: mpo_file_check_mmap */
++	mpo_file_check_receive_t *mpo_file_check_receive; /* 37: mpo_file_check_receive */
++	uintptr_t unsupported_slot_38; /* 38: mpo_file_check_set */
++	mpo_file_label_init_t *mpo_file_label_init; /* 39: mpo_file_label_init */
++	mpo_file_label_destroy_t *mpo_file_label_destroy; /* 40: mpo_file_label_destroy */
++	mpo_file_label_associate_t *mpo_file_label_associate; /* 41: mpo_file_label_associate */
++	uintptr_t unsupported_slot_42; /* 42: mpo_file_notify_close */
++	uintptr_t unsupported_slot_43; /* 43: mpo_reserved06 */
++	uintptr_t unsupported_slot_44; /* 44: mpo_reserved07 */
++	uintptr_t unsupported_slot_45; /* 45: mpo_reserved08 */
++	uintptr_t unsupported_slot_46; /* 46: mpo_reserved09 */
++	uintptr_t unsupported_slot_47; /* 47: mpo_reserved10 */
++	uintptr_t unsupported_slot_48; /* 48: mpo_reserved11 */
++	uintptr_t unsupported_slot_49; /* 49: mpo_reserved12 */
++	uintptr_t unsupported_slot_50; /* 50: mpo_reserved13 */
++	uintptr_t unsupported_slot_51; /* 51: mpo_reserved14 */
++	uintptr_t unsupported_slot_52; /* 52: mpo_reserved15 */
++	uintptr_t unsupported_slot_53; /* 53: mpo_reserved16 */
++	uintptr_t unsupported_slot_54; /* 54: mpo_reserved17 */
++	uintptr_t unsupported_slot_55; /* 55: mpo_reserved18 */
++	uintptr_t unsupported_slot_56; /* 56: mpo_reserved19 */
++	uintptr_t unsupported_slot_57; /* 57: mpo_reserved20 */
++	uintptr_t unsupported_slot_58; /* 58: mpo_reserved21 */
++	uintptr_t unsupported_slot_59; /* 59: mpo_reserved22 */
++	uintptr_t unsupported_slot_60; /* 60: mpo_reserved23 */
++	uintptr_t unsupported_slot_61; /* 61: mpo_reserved24 */
++	uintptr_t unsupported_slot_62; /* 62: mpo_necp_check_open */
++	uintptr_t unsupported_slot_63; /* 63: mpo_necp_check_client_action */
++	mpo_file_check_library_validation_t *mpo_file_check_library_validation; /* 64: mpo_file_check_library_validation */
++	mpo_vnode_notify_setacl_t *mpo_vnode_notify_setacl; /* 65: mpo_vnode_notify_setacl */
++	mpo_vnode_notify_setattrlist_t *mpo_vnode_notify_setattrlist; /* 66: mpo_vnode_notify_setattrlist */
++	mpo_vnode_notify_setextattr_t *mpo_vnode_notify_setextattr; /* 67: mpo_vnode_notify_setextattr */
++	mpo_vnode_notify_setflags_t *mpo_vnode_notify_setflags; /* 68: mpo_vnode_notify_setflags */
++	mpo_vnode_notify_setmode_t *mpo_vnode_notify_setmode; /* 69: mpo_vnode_notify_setmode */
++	mpo_vnode_notify_setowner_t *mpo_vnode_notify_setowner; /* 70: mpo_vnode_notify_setowner */
++	mpo_vnode_notify_setutimes_t *mpo_vnode_notify_setutimes; /* 71: mpo_vnode_notify_setutimes */
++	mpo_vnode_notify_truncate_t *mpo_vnode_notify_truncate; /* 72: mpo_vnode_notify_truncate */
++	uintptr_t unsupported_slot_73; /* 73: mpo_vnode_check_getattrlistbulk */
++	uintptr_t unsupported_slot_74; /* 74: mpo_proc_check_get_task_special_port */
++	uintptr_t unsupported_slot_75; /* 75: mpo_proc_check_set_task_special_port */
++	uintptr_t unsupported_slot_76; /* 76: mpo_vnode_notify_swap */
++	uintptr_t unsupported_slot_77; /* 77: mpo_reserved31 */
++	uintptr_t unsupported_slot_78; /* 78: mpo_reserved32 */
++	uintptr_t unsupported_slot_79; /* 79: mpo_reserved33 */
++	uintptr_t unsupported_slot_80; /* 80: mpo_reserved34 */
++	uintptr_t unsupported_slot_81; /* 81: mpo_reserved35 */
++	uintptr_t unsupported_slot_82; /* 82: mpo_vnode_check_copyfile */
++	uintptr_t unsupported_slot_83; /* 83: mpo_mount_check_quotactl */
++	uintptr_t unsupported_slot_84; /* 84: mpo_mount_check_fsctl */
++	mpo_mount_check_getattr_t *mpo_mount_check_getattr; /* 85: mpo_mount_check_getattr */
++	mpo_mount_check_label_update_t *mpo_mount_check_label_update; /* 86: mpo_mount_check_label_update */
++	mpo_mount_check_mount_t *mpo_mount_check_mount; /* 87: mpo_mount_check_mount */
++	mpo_mount_check_remount_t *mpo_mount_check_remount; /* 88: mpo_mount_check_remount */
++	mpo_mount_check_setattr_t *mpo_mount_check_setattr; /* 89: mpo_mount_check_setattr */
++	mpo_mount_check_stat_t *mpo_mount_check_stat; /* 90: mpo_mount_check_stat */
++	mpo_mount_check_umount_t *mpo_mount_check_umount; /* 91: mpo_mount_check_umount */
++	mpo_mount_label_associate_t *mpo_mount_label_associate; /* 92: mpo_mount_label_associate */
++	mpo_mount_label_destroy_t *mpo_mount_label_destroy; /* 93: mpo_mount_label_destroy */
++	mpo_mount_label_externalize_t *mpo_mount_label_externalize; /* 94: mpo_mount_label_externalize */
++	mpo_mount_label_init_t *mpo_mount_label_init; /* 95: mpo_mount_label_init */
++	mpo_mount_label_internalize_t *mpo_mount_label_internalize; /* 96: mpo_mount_label_internalize */
++	uintptr_t unsupported_slot_97; /* 97: mpo_proc_check_expose_task_with_flavor */
++	uintptr_t unsupported_slot_98; /* 98: mpo_proc_check_get_task_with_flavor */
++	uintptr_t unsupported_slot_99; /* 99: mpo_proc_check_task_id_token_get_task */
++	uintptr_t unsupported_slot_100; /* 100: mpo_pipe_check_ioctl */
++	mpo_pipe_check_kqfilter_t *mpo_pipe_check_kqfilter; /* 101: mpo_pipe_check_kqfilter */
++	uintptr_t unsupported_slot_102; /* 102: mpo_reserved41 */
++	mpo_pipe_check_read_t *mpo_pipe_check_read; /* 103: mpo_pipe_check_read */
++	mpo_pipe_check_select_t *mpo_pipe_check_select; /* 104: mpo_pipe_check_select */
++	mpo_pipe_check_stat_t *mpo_pipe_check_stat; /* 105: mpo_pipe_check_stat */
++	mpo_pipe_check_write_t *mpo_pipe_check_write; /* 106: mpo_pipe_check_write */
++	mpo_pipe_label_associate_t *mpo_pipe_label_associate; /* 107: mpo_pipe_label_associate */
++	uintptr_t unsupported_slot_108; /* 108: mpo_reserved42 */
++	mpo_pipe_label_destroy_t *mpo_pipe_label_destroy; /* 109: mpo_pipe_label_destroy */
++	uintptr_t unsupported_slot_110; /* 110: mpo_reserved43 */
++	mpo_pipe_label_init_t *mpo_pipe_label_init; /* 111: mpo_pipe_label_init */
++	uintptr_t unsupported_slot_112; /* 112: mpo_reserved44 */
++	uintptr_t unsupported_slot_113; /* 113: mpo_proc_check_syscall_mac */
++	mpo_policy_destroy_t *mpo_policy_destroy; /* 114: mpo_policy_destroy */
++	mpo_policy_init_t *mpo_policy_init; /* 115: mpo_policy_init */
++	mpo_policy_initbsd_t *mpo_policy_initbsd; /* 116: mpo_policy_initbsd */
++	mpo_policy_syscall_t *mpo_policy_syscall; /* 117: mpo_policy_syscall */
++	uintptr_t unsupported_slot_118; /* 118: mpo_system_check_sysctlbyname */
++	mpo_proc_check_inherit_ipc_ports_t *mpo_proc_check_inherit_ipc_ports; /* 119: mpo_proc_check_inherit_ipc_ports */
++	mpo_vnode_check_rename_t *mpo_vnode_check_rename; /* 120: mpo_vnode_check_rename */
++	mpo_kext_check_query_t *mpo_kext_check_query; /* 121: mpo_kext_check_query */
++	mpo_proc_notify_exec_complete_t *mpo_proc_notify_exec_complete; /* 122: mpo_proc_notify_exec_complete */
++	uintptr_t unsupported_slot_123; /* 123: mpo_proc_notify_cs_invalidated */
++	mpo_proc_check_syscall_unix_t *mpo_proc_check_syscall_unix; /* 124: mpo_proc_check_syscall_unix */
++	uintptr_t unsupported_slot_125; /* 125: mpo_proc_check_expose_task */
++	mpo_proc_check_set_host_special_port_t *mpo_proc_check_set_host_special_port; /* 126: mpo_proc_check_set_host_special_port */
++	mpo_proc_check_set_host_exception_port_t *mpo_proc_check_set_host_exception_port; /* 127: mpo_proc_check_set_host_exception_port */
++	mpo_exc_action_check_exception_send_t *mpo_exc_action_check_exception_send; /* 128: mpo_exc_action_check_exception_send */
++	mpo_exc_action_label_associate_t *mpo_exc_action_label_associate; /* 129: mpo_exc_action_label_associate */
++	mpo_exc_action_label_populate_t *mpo_exc_action_label_populate; /* 130: mpo_exc_action_label_populate */
++	mpo_exc_action_label_destroy_t *mpo_exc_action_label_destroy; /* 131: mpo_exc_action_label_destroy */
++	mpo_exc_action_label_init_t *mpo_exc_action_label_init; /* 132: mpo_exc_action_label_init */
++	mpo_exc_action_label_update_t *mpo_exc_action_label_update; /* 133: mpo_exc_action_label_update */
++	mpo_vnode_check_trigger_resolve_t *mpo_vnode_check_trigger_resolve; /* 134: mpo_vnode_check_trigger_resolve */
++	mpo_mount_check_mount_late_t *mpo_mount_check_mount_late; /* 135: mpo_mount_check_mount_late */
++	mpo_mount_check_snapshot_mount_t *mpo_mount_check_snapshot_mount; /* 136: mpo_mount_check_snapshot_mount */
++	uintptr_t unsupported_slot_137; /* 137: mpo_vnode_notify_reclaim */
++	mpo_skywalk_flow_check_connect_t *mpo_skywalk_flow_check_connect; /* 138: mpo_skywalk_flow_check_connect */
++	mpo_skywalk_flow_check_listen_t *mpo_skywalk_flow_check_listen; /* 139: mpo_skywalk_flow_check_listen */
++	mpo_posixsem_check_create_t *mpo_posixsem_check_create; /* 140: mpo_posixsem_check_create */
++	mpo_posixsem_check_open_t *mpo_posixsem_check_open; /* 141: mpo_posixsem_check_open */
++	mpo_posixsem_check_post_t *mpo_posixsem_check_post; /* 142: mpo_posixsem_check_post */
++	mpo_posixsem_check_unlink_t *mpo_posixsem_check_unlink; /* 143: mpo_posixsem_check_unlink */
++	mpo_posixsem_check_wait_t *mpo_posixsem_check_wait; /* 144: mpo_posixsem_check_wait */
++	mpo_posixsem_label_associate_t *mpo_posixsem_label_associate; /* 145: mpo_posixsem_label_associate */
++	mpo_posixsem_label_destroy_t *mpo_posixsem_label_destroy; /* 146: mpo_posixsem_label_destroy */
++	mpo_posixsem_label_init_t *mpo_posixsem_label_init; /* 147: mpo_posixsem_label_init */
++	mpo_posixshm_check_create_t *mpo_posixshm_check_create; /* 148: mpo_posixshm_check_create */
++	mpo_posixshm_check_mmap_t *mpo_posixshm_check_mmap; /* 149: mpo_posixshm_check_mmap */
++	mpo_posixshm_check_open_t *mpo_posixshm_check_open; /* 150: mpo_posixshm_check_open */
++	mpo_posixshm_check_stat_t *mpo_posixshm_check_stat; /* 151: mpo_posixshm_check_stat */
++	mpo_posixshm_check_truncate_t *mpo_posixshm_check_truncate; /* 152: mpo_posixshm_check_truncate */
++	mpo_posixshm_check_unlink_t *mpo_posixshm_check_unlink; /* 153: mpo_posixshm_check_unlink */
++	mpo_posixshm_label_associate_t *mpo_posixshm_label_associate; /* 154: mpo_posixshm_label_associate */
++	mpo_posixshm_label_destroy_t *mpo_posixshm_label_destroy; /* 155: mpo_posixshm_label_destroy */
++	mpo_posixshm_label_init_t *mpo_posixshm_label_init; /* 156: mpo_posixshm_label_init */
++	uintptr_t unsupported_slot_157; /* 157: mpo_proc_check_debug */
++	mpo_proc_check_fork_t *mpo_proc_check_fork; /* 158: mpo_proc_check_fork */
++	uintptr_t unsupported_slot_159; /* 159: mpo_proc_check_get_task_name */
++	uintptr_t unsupported_slot_160; /* 160: mpo_proc_check_get_task */
++	mpo_proc_check_getaudit_t *mpo_proc_check_getaudit; /* 161: mpo_proc_check_getaudit */
++	mpo_proc_check_getauid_t *mpo_proc_check_getauid; /* 162: mpo_proc_check_getauid */
++	mpo_proc_check_getlcid_t *mpo_proc_check_getlcid; /* 163: mpo_proc_check_getlcid */
++	mpo_proc_check_mprotect_t *mpo_proc_check_mprotect; /* 164: mpo_proc_check_mprotect */
++	mpo_proc_check_sched_t *mpo_proc_check_sched; /* 165: mpo_proc_check_sched */
++	mpo_proc_check_setaudit_t *mpo_proc_check_setaudit; /* 166: mpo_proc_check_setaudit */
++	mpo_proc_check_setauid_t *mpo_proc_check_setauid; /* 167: mpo_proc_check_setauid */
++	mpo_proc_check_setlcid_t *mpo_proc_check_setlcid; /* 168: mpo_proc_check_setlcid */
++	mpo_proc_check_signal_t *mpo_proc_check_signal; /* 169: mpo_proc_check_signal */
++	mpo_proc_check_wait_t *mpo_proc_check_wait; /* 170: mpo_proc_check_wait */
++	mpo_proc_check_dump_core_t *mpo_proc_check_dump_core; /* 171: mpo_proc_check_dump_core */
++	uintptr_t unsupported_slot_172; /* 172: mpo_proc_check_remote_thread_create */
++	mpo_socket_check_accept_t *mpo_socket_check_accept; /* 173: mpo_socket_check_accept */
++	mpo_socket_check_accepted_t *mpo_socket_check_accepted; /* 174: mpo_socket_check_accepted */
++	mpo_socket_check_bind_t *mpo_socket_check_bind; /* 175: mpo_socket_check_bind */
++	mpo_socket_check_connect_t *mpo_socket_check_connect; /* 176: mpo_socket_check_connect */
++	mpo_socket_check_create_t *mpo_socket_check_create; /* 177: mpo_socket_check_create */
++	uintptr_t unsupported_slot_178; /* 178: mpo_reserved46 */
++	uintptr_t unsupported_slot_179; /* 179: mpo_reserved47 */
++	uintptr_t unsupported_slot_180; /* 180: mpo_reserved48 */
++	mpo_socket_check_listen_t *mpo_socket_check_listen; /* 181: mpo_socket_check_listen */
++	mpo_socket_check_receive_t *mpo_socket_check_receive; /* 182: mpo_socket_check_receive */
++	mpo_socket_check_received_t *mpo_socket_check_received; /* 183: mpo_socket_check_received */
++	uintptr_t unsupported_slot_184; /* 184: mpo_reserved49 */
++	mpo_socket_check_send_t *mpo_socket_check_send; /* 185: mpo_socket_check_send */
++	mpo_socket_check_stat_t *mpo_socket_check_stat; /* 186: mpo_socket_check_stat */
++	mpo_socket_check_setsockopt_t *mpo_socket_check_setsockopt; /* 187: mpo_socket_check_setsockopt */
++	mpo_socket_check_getsockopt_t *mpo_socket_check_getsockopt; /* 188: mpo_socket_check_getsockopt */
++	uintptr_t unsupported_slot_189; /* 189: mpo_proc_check_get_movable_control_port */
++	uintptr_t unsupported_slot_190; /* 190: mpo_proc_check_dyld_process_info_notify_register */
++	uintptr_t unsupported_slot_191; /* 191: mpo_proc_check_setuid */
++	uintptr_t unsupported_slot_192; /* 192: mpo_proc_check_seteuid */
++	uintptr_t unsupported_slot_193; /* 193: mpo_proc_check_setreuid */
++	uintptr_t unsupported_slot_194; /* 194: mpo_proc_check_setgid */
++	uintptr_t unsupported_slot_195; /* 195: mpo_proc_check_setegid */
++	uintptr_t unsupported_slot_196; /* 196: mpo_proc_check_setregid */
++	uintptr_t unsupported_slot_197; /* 197: mpo_proc_check_settid */
++	uintptr_t unsupported_slot_198; /* 198: mpo_proc_check_memorystatus_control */
++	uintptr_t unsupported_slot_199; /* 199: mpo_reserved60 */
++	uintptr_t unsupported_slot_200; /* 200: mpo_thread_telemetry */
++	uintptr_t unsupported_slot_201; /* 201: mpo_iokit_check_open_service */
++	mpo_system_check_acct_t *mpo_system_check_acct; /* 202: mpo_system_check_acct */
++	mpo_system_check_audit_t *mpo_system_check_audit; /* 203: mpo_system_check_audit */
++	mpo_system_check_auditctl_t *mpo_system_check_auditctl; /* 204: mpo_system_check_auditctl */
++	mpo_system_check_auditon_t *mpo_system_check_auditon; /* 205: mpo_system_check_auditon */
++	mpo_system_check_host_priv_t *mpo_system_check_host_priv; /* 206: mpo_system_check_host_priv */
++	mpo_system_check_nfsd_t *mpo_system_check_nfsd; /* 207: mpo_system_check_nfsd */
++	mpo_system_check_reboot_t *mpo_system_check_reboot; /* 208: mpo_system_check_reboot */
++	mpo_system_check_settime_t *mpo_system_check_settime; /* 209: mpo_system_check_settime */
++	mpo_system_check_swapoff_t *mpo_system_check_swapoff; /* 210: mpo_system_check_swapoff */
++	mpo_system_check_swapon_t *mpo_system_check_swapon; /* 211: mpo_system_check_swapon */
++	uintptr_t unsupported_slot_212; /* 212: mpo_socket_check_ioctl */
++	mpo_sysvmsg_label_associate_t *mpo_sysvmsg_label_associate; /* 213: mpo_sysvmsg_label_associate */
++	mpo_sysvmsg_label_destroy_t *mpo_sysvmsg_label_destroy; /* 214: mpo_sysvmsg_label_destroy */
++	mpo_sysvmsg_label_init_t *mpo_sysvmsg_label_init; /* 215: mpo_sysvmsg_label_init */
++	mpo_sysvmsg_label_recycle_t *mpo_sysvmsg_label_recycle; /* 216: mpo_sysvmsg_label_recycle */
++	mpo_sysvmsq_check_enqueue_t *mpo_sysvmsq_check_enqueue; /* 217: mpo_sysvmsq_check_enqueue */
++	mpo_sysvmsq_check_msgrcv_t *mpo_sysvmsq_check_msgrcv; /* 218: mpo_sysvmsq_check_msgrcv */
++	mpo_sysvmsq_check_msgrmid_t *mpo_sysvmsq_check_msgrmid; /* 219: mpo_sysvmsq_check_msgrmid */
++	mpo_sysvmsq_check_msqctl_t *mpo_sysvmsq_check_msqctl; /* 220: mpo_sysvmsq_check_msqctl */
++	mpo_sysvmsq_check_msqget_t *mpo_sysvmsq_check_msqget; /* 221: mpo_sysvmsq_check_msqget */
++	mpo_sysvmsq_check_msqrcv_t *mpo_sysvmsq_check_msqrcv; /* 222: mpo_sysvmsq_check_msqrcv */
++	mpo_sysvmsq_check_msqsnd_t *mpo_sysvmsq_check_msqsnd; /* 223: mpo_sysvmsq_check_msqsnd */
++	mpo_sysvmsq_label_associate_t *mpo_sysvmsq_label_associate; /* 224: mpo_sysvmsq_label_associate */
++	mpo_sysvmsq_label_destroy_t *mpo_sysvmsq_label_destroy; /* 225: mpo_sysvmsq_label_destroy */
++	mpo_sysvmsq_label_init_t *mpo_sysvmsq_label_init; /* 226: mpo_sysvmsq_label_init */
++	mpo_sysvmsq_label_recycle_t *mpo_sysvmsq_label_recycle; /* 227: mpo_sysvmsq_label_recycle */
++	mpo_sysvsem_check_semctl_t *mpo_sysvsem_check_semctl; /* 228: mpo_sysvsem_check_semctl */
++	mpo_sysvsem_check_semget_t *mpo_sysvsem_check_semget; /* 229: mpo_sysvsem_check_semget */
++	mpo_sysvsem_check_semop_t *mpo_sysvsem_check_semop; /* 230: mpo_sysvsem_check_semop */
++	mpo_sysvsem_label_associate_t *mpo_sysvsem_label_associate; /* 231: mpo_sysvsem_label_associate */
++	mpo_sysvsem_label_destroy_t *mpo_sysvsem_label_destroy; /* 232: mpo_sysvsem_label_destroy */
++	mpo_sysvsem_label_init_t *mpo_sysvsem_label_init; /* 233: mpo_sysvsem_label_init */
++	mpo_sysvsem_label_recycle_t *mpo_sysvsem_label_recycle; /* 234: mpo_sysvsem_label_recycle */
++	mpo_sysvshm_check_shmat_t *mpo_sysvshm_check_shmat; /* 235: mpo_sysvshm_check_shmat */
++	mpo_sysvshm_check_shmctl_t *mpo_sysvshm_check_shmctl; /* 236: mpo_sysvshm_check_shmctl */
++	mpo_sysvshm_check_shmdt_t *mpo_sysvshm_check_shmdt; /* 237: mpo_sysvshm_check_shmdt */
++	mpo_sysvshm_check_shmget_t *mpo_sysvshm_check_shmget; /* 238: mpo_sysvshm_check_shmget */
++	mpo_sysvshm_label_associate_t *mpo_sysvshm_label_associate; /* 239: mpo_sysvshm_label_associate */
++	mpo_sysvshm_label_destroy_t *mpo_sysvshm_label_destroy; /* 240: mpo_sysvshm_label_destroy */
++	mpo_sysvshm_label_init_t *mpo_sysvshm_label_init; /* 241: mpo_sysvshm_label_init */
++	mpo_sysvshm_label_recycle_t *mpo_sysvshm_label_recycle; /* 242: mpo_sysvshm_label_recycle */
++	mpo_proc_notify_exit_t *mpo_proc_notify_exit; /* 243: mpo_proc_notify_exit */
++	mpo_mount_check_snapshot_revert_t *mpo_mount_check_snapshot_revert; /* 244: mpo_mount_check_snapshot_revert */
++	mpo_vnode_check_getattr_t *mpo_vnode_check_getattr; /* 245: mpo_vnode_check_getattr */
++	mpo_mount_check_snapshot_create_t *mpo_mount_check_snapshot_create; /* 246: mpo_mount_check_snapshot_create */
++	mpo_mount_check_snapshot_delete_t *mpo_mount_check_snapshot_delete; /* 247: mpo_mount_check_snapshot_delete */
++	mpo_vnode_check_clone_t *mpo_vnode_check_clone; /* 248: mpo_vnode_check_clone */
++	mpo_proc_check_get_cs_info_t *mpo_proc_check_get_cs_info; /* 249: mpo_proc_check_get_cs_info */
++	mpo_proc_check_set_cs_info_t *mpo_proc_check_set_cs_info; /* 250: mpo_proc_check_set_cs_info */
++	mpo_iokit_check_hid_control_t *mpo_iokit_check_hid_control; /* 251: mpo_iokit_check_hid_control */
++	mpo_vnode_check_access_t *mpo_vnode_check_access; /* 252: mpo_vnode_check_access */
++	mpo_vnode_check_chdir_t *mpo_vnode_check_chdir; /* 253: mpo_vnode_check_chdir */
++	mpo_vnode_check_chroot_t *mpo_vnode_check_chroot; /* 254: mpo_vnode_check_chroot */
++	mpo_vnode_check_create_t *mpo_vnode_check_create; /* 255: mpo_vnode_check_create */
++	mpo_vnode_check_deleteextattr_t *mpo_vnode_check_deleteextattr; /* 256: mpo_vnode_check_deleteextattr */
++	mpo_vnode_check_exchangedata_t *mpo_vnode_check_exchangedata; /* 257: mpo_vnode_check_exchangedata */
++	mpo_vnode_check_exec_t *mpo_vnode_check_exec; /* 258: mpo_vnode_check_exec */
++	uintptr_t unsupported_slot_259; /* 259: mpo_vnode_check_getattrlist */
++	mpo_vnode_check_getextattr_t *mpo_vnode_check_getextattr; /* 260: mpo_vnode_check_getextattr */
++	uintptr_t unsupported_slot_261; /* 261: mpo_vnode_check_ioctl */
++	mpo_vnode_check_kqfilter_t *mpo_vnode_check_kqfilter; /* 262: mpo_vnode_check_kqfilter */
++	mpo_vnode_check_label_update_t *mpo_vnode_check_label_update; /* 263: mpo_vnode_check_label_update */
++	mpo_vnode_check_link_t *mpo_vnode_check_link; /* 264: mpo_vnode_check_link */
++	mpo_vnode_check_listextattr_t *mpo_vnode_check_listextattr; /* 265: mpo_vnode_check_listextattr */
++	mpo_vnode_check_lookup_t *mpo_vnode_check_lookup; /* 266: mpo_vnode_check_lookup */
++	mpo_vnode_check_open_t *mpo_vnode_check_open; /* 267: mpo_vnode_check_open */
++	mpo_vnode_check_read_t *mpo_vnode_check_read; /* 268: mpo_vnode_check_read */
++	mpo_vnode_check_readdir_t *mpo_vnode_check_readdir; /* 269: mpo_vnode_check_readdir */
++	mpo_vnode_check_readlink_t *mpo_vnode_check_readlink; /* 270: mpo_vnode_check_readlink */
++	mpo_vnode_check_rename_from_t *mpo_vnode_check_rename_from; /* 271: mpo_vnode_check_rename_from */
++	mpo_vnode_check_rename_to_t *mpo_vnode_check_rename_to; /* 272: mpo_vnode_check_rename_to */
++	mpo_vnode_check_revoke_t *mpo_vnode_check_revoke; /* 273: mpo_vnode_check_revoke */
++	mpo_vnode_check_select_t *mpo_vnode_check_select; /* 274: mpo_vnode_check_select */
++	mpo_vnode_check_setattrlist_t *mpo_vnode_check_setattrlist; /* 275: mpo_vnode_check_setattrlist */
++	mpo_vnode_check_setextattr_t *mpo_vnode_check_setextattr; /* 276: mpo_vnode_check_setextattr */
++	mpo_vnode_check_setflags_t *mpo_vnode_check_setflags; /* 277: mpo_vnode_check_setflags */
++	mpo_vnode_check_setmode_t *mpo_vnode_check_setmode; /* 278: mpo_vnode_check_setmode */
++	mpo_vnode_check_setowner_t *mpo_vnode_check_setowner; /* 279: mpo_vnode_check_setowner */
++	mpo_vnode_check_setutimes_t *mpo_vnode_check_setutimes; /* 280: mpo_vnode_check_setutimes */
++	mpo_vnode_check_stat_t *mpo_vnode_check_stat; /* 281: mpo_vnode_check_stat */
++	mpo_vnode_check_truncate_t *mpo_vnode_check_truncate; /* 282: mpo_vnode_check_truncate */
++	mpo_vnode_check_unlink_t *mpo_vnode_check_unlink; /* 283: mpo_vnode_check_unlink */
++	mpo_vnode_check_write_t *mpo_vnode_check_write; /* 284: mpo_vnode_check_write */
++	mpo_vnode_label_associate_devfs_t *mpo_vnode_label_associate_devfs; /* 285: mpo_vnode_label_associate_devfs */
++	mpo_vnode_label_associate_extattr_t *mpo_vnode_label_associate_extattr; /* 286: mpo_vnode_label_associate_extattr */
++	mpo_vnode_label_associate_file_t *mpo_vnode_label_associate_file; /* 287: mpo_vnode_label_associate_file */
++	mpo_vnode_label_associate_pipe_t *mpo_vnode_label_associate_pipe; /* 288: mpo_vnode_label_associate_pipe */
++	mpo_vnode_label_associate_posixsem_t *mpo_vnode_label_associate_posixsem; /* 289: mpo_vnode_label_associate_posixsem */
++	mpo_vnode_label_associate_posixshm_t *mpo_vnode_label_associate_posixshm; /* 290: mpo_vnode_label_associate_posixshm */
++	mpo_vnode_label_associate_singlelabel_t *mpo_vnode_label_associate_singlelabel; /* 291: mpo_vnode_label_associate_singlelabel */
++	mpo_vnode_label_associate_socket_t *mpo_vnode_label_associate_socket; /* 292: mpo_vnode_label_associate_socket */
++	mpo_vnode_label_copy_t *mpo_vnode_label_copy; /* 293: mpo_vnode_label_copy */
++	mpo_vnode_label_destroy_t *mpo_vnode_label_destroy; /* 294: mpo_vnode_label_destroy */
++	mpo_vnode_label_externalize_audit_t *mpo_vnode_label_externalize_audit; /* 295: mpo_vnode_label_externalize_audit */
++	mpo_vnode_label_externalize_t *mpo_vnode_label_externalize; /* 296: mpo_vnode_label_externalize */
++	mpo_vnode_label_init_t *mpo_vnode_label_init; /* 297: mpo_vnode_label_init */
++	mpo_vnode_label_internalize_t *mpo_vnode_label_internalize; /* 298: mpo_vnode_label_internalize */
++	mpo_vnode_label_recycle_t *mpo_vnode_label_recycle; /* 299: mpo_vnode_label_recycle */
++	mpo_vnode_label_store_t *mpo_vnode_label_store; /* 300: mpo_vnode_label_store */
++	mpo_vnode_label_update_extattr_t *mpo_vnode_label_update_extattr; /* 301: mpo_vnode_label_update_extattr */
++	mpo_vnode_label_update_t *mpo_vnode_label_update; /* 302: mpo_vnode_label_update */
++	mpo_vnode_notify_create_t *mpo_vnode_notify_create; /* 303: mpo_vnode_notify_create */
++	uintptr_t unsupported_slot_304; /* 304: mpo_vnode_check_signature */
++	mpo_vnode_check_uipc_bind_t *mpo_vnode_check_uipc_bind; /* 305: mpo_vnode_check_uipc_bind */
++	mpo_vnode_check_uipc_connect_t *mpo_vnode_check_uipc_connect; /* 306: mpo_vnode_check_uipc_connect */
++	mpo_proc_check_run_cs_invalid_t *mpo_proc_check_run_cs_invalid; /* 307: mpo_proc_check_run_cs_invalid */
++	mpo_proc_check_suspend_resume_t *mpo_proc_check_suspend_resume; /* 308: mpo_proc_check_suspend_resume */
++	mpo_thread_userret_t *mpo_thread_userret; /* 309: mpo_thread_userret */
++	mpo_iokit_check_set_properties_t *mpo_iokit_check_set_properties; /* 310: mpo_iokit_check_set_properties */
++	uintptr_t unsupported_slot_311; /* 311: mpo_vnode_check_supplemental_signature */
++	uintptr_t unsupported_slot_312; /* 312: mpo_vnode_check_searchfs */
++	mpo_priv_check_t *mpo_priv_check; /* 313: mpo_priv_check */
++	mpo_priv_grant_t *mpo_priv_grant; /* 314: mpo_priv_grant */
++	mpo_proc_check_map_anon_t *mpo_proc_check_map_anon; /* 315: mpo_proc_check_map_anon */
++	mpo_vnode_check_fsgetpath_t *mpo_vnode_check_fsgetpath; /* 316: mpo_vnode_check_fsgetpath */
++	mpo_iokit_check_open_t *mpo_iokit_check_open; /* 317: mpo_iokit_check_open */
++	mpo_proc_check_ledger_t *mpo_proc_check_ledger; /* 318: mpo_proc_check_ledger */
++	mpo_vnode_notify_rename_t *mpo_vnode_notify_rename; /* 319: mpo_vnode_notify_rename */
++	mpo_vnode_check_setacl_t *mpo_vnode_check_setacl; /* 320: mpo_vnode_check_setacl */
++	mpo_vnode_notify_deleteextattr_t *mpo_vnode_notify_deleteextattr; /* 321: mpo_vnode_notify_deleteextattr */
++	mpo_system_check_kas_info_t *mpo_system_check_kas_info; /* 322: mpo_system_check_kas_info */
++	mpo_vnode_check_lookup_preflight_t *mpo_vnode_check_lookup_preflight; /* 323: mpo_vnode_check_lookup_preflight */
++	mpo_vnode_notify_open_t *mpo_vnode_notify_open; /* 324: mpo_vnode_notify_open */
++	mpo_system_check_info_t *mpo_system_check_info; /* 325: mpo_system_check_info */
++	mpo_pty_notify_grant_t *mpo_pty_notify_grant; /* 326: mpo_pty_notify_grant */
++	mpo_pty_notify_close_t *mpo_pty_notify_close; /* 327: mpo_pty_notify_close */
++	mpo_vnode_find_sigs_t *mpo_vnode_find_sigs; /* 328: mpo_vnode_find_sigs */
++	mpo_kext_check_load_t *mpo_kext_check_load; /* 329: mpo_kext_check_load */
++	mpo_kext_check_unload_t *mpo_kext_check_unload; /* 330: mpo_kext_check_unload */
++	mpo_proc_check_proc_info_t *mpo_proc_check_proc_info; /* 331: mpo_proc_check_proc_info */
++	mpo_vnode_notify_link_t *mpo_vnode_notify_link; /* 332: mpo_vnode_notify_link */
++	mpo_iokit_check_filter_properties_t *mpo_iokit_check_filter_properties; /* 333: mpo_iokit_check_filter_properties */
++	mpo_iokit_check_get_property_t *mpo_iokit_check_get_property; /* 334: mpo_iokit_check_get_property */
++};
++#if defined(__cplusplus)
++#define MAC_V80_ASSERT static_assert
++#else
++#define MAC_V80_ASSERT _Static_assert
++#endif
++MAC_V80_ASSERT(sizeof(struct mac_policy_ops_v80) == 335 * sizeof(void *), "v80 ops size");
++MAC_V80_ASSERT(sizeof(struct mac_policy_ops) == 335 * sizeof(void *), "legacy ops size");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_audit_check_postselect) == 0 * sizeof(void *), "v80 slot 0");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_audit_check_preselect) == 1 * sizeof(void *), "v80 slot 1");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_2) == 2 * sizeof(void *), "v80 slot 2");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_3) == 3 * sizeof(void *), "v80 slot 3");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_4) == 4 * sizeof(void *), "v80 slot 4");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_5) == 5 * sizeof(void *), "v80 slot 5");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_check_label_update_execve) == 6 * sizeof(void *), "v80 slot 6");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_check_label_update) == 7 * sizeof(void *), "v80 slot 7");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_check_visible) == 8 * sizeof(void *), "v80 slot 8");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate_fork) == 9 * sizeof(void *), "v80 slot 9");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate_kernel) == 10 * sizeof(void *), "v80 slot 10");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate) == 11 * sizeof(void *), "v80 slot 11");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate_user) == 12 * sizeof(void *), "v80 slot 12");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_destroy) == 13 * sizeof(void *), "v80 slot 13");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_externalize_audit) == 14 * sizeof(void *), "v80 slot 14");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_externalize) == 15 * sizeof(void *), "v80 slot 15");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_init) == 16 * sizeof(void *), "v80 slot 16");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_internalize) == 17 * sizeof(void *), "v80 slot 17");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_update_execve) == 18 * sizeof(void *), "v80 slot 18");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_update) == 19 * sizeof(void *), "v80 slot 19");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_associate_device) == 20 * sizeof(void *), "v80 slot 20");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_associate_directory) == 21 * sizeof(void *), "v80 slot 21");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_copy) == 22 * sizeof(void *), "v80 slot 22");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_destroy) == 23 * sizeof(void *), "v80 slot 23");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_init) == 24 * sizeof(void *), "v80 slot 24");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_update) == 25 * sizeof(void *), "v80 slot 25");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_change_offset) == 26 * sizeof(void *), "v80 slot 26");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_create) == 27 * sizeof(void *), "v80 slot 27");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_dup) == 28 * sizeof(void *), "v80 slot 28");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_fcntl) == 29 * sizeof(void *), "v80 slot 29");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_get_offset) == 30 * sizeof(void *), "v80 slot 30");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_31) == 31 * sizeof(void *), "v80 slot 31");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_inherit) == 32 * sizeof(void *), "v80 slot 32");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_33) == 33 * sizeof(void *), "v80 slot 33");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_lock) == 34 * sizeof(void *), "v80 slot 34");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_mmap_downgrade) == 35 * sizeof(void *), "v80 slot 35");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_mmap) == 36 * sizeof(void *), "v80 slot 36");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_receive) == 37 * sizeof(void *), "v80 slot 37");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_38) == 38 * sizeof(void *), "v80 slot 38");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_label_init) == 39 * sizeof(void *), "v80 slot 39");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_label_destroy) == 40 * sizeof(void *), "v80 slot 40");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_label_associate) == 41 * sizeof(void *), "v80 slot 41");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_42) == 42 * sizeof(void *), "v80 slot 42");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_43) == 43 * sizeof(void *), "v80 slot 43");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_44) == 44 * sizeof(void *), "v80 slot 44");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_45) == 45 * sizeof(void *), "v80 slot 45");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_46) == 46 * sizeof(void *), "v80 slot 46");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_47) == 47 * sizeof(void *), "v80 slot 47");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_48) == 48 * sizeof(void *), "v80 slot 48");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_49) == 49 * sizeof(void *), "v80 slot 49");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_50) == 50 * sizeof(void *), "v80 slot 50");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_51) == 51 * sizeof(void *), "v80 slot 51");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_52) == 52 * sizeof(void *), "v80 slot 52");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_53) == 53 * sizeof(void *), "v80 slot 53");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_54) == 54 * sizeof(void *), "v80 slot 54");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_55) == 55 * sizeof(void *), "v80 slot 55");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_56) == 56 * sizeof(void *), "v80 slot 56");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_57) == 57 * sizeof(void *), "v80 slot 57");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_58) == 58 * sizeof(void *), "v80 slot 58");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_59) == 59 * sizeof(void *), "v80 slot 59");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_60) == 60 * sizeof(void *), "v80 slot 60");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_61) == 61 * sizeof(void *), "v80 slot 61");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_62) == 62 * sizeof(void *), "v80 slot 62");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_63) == 63 * sizeof(void *), "v80 slot 63");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_library_validation) == 64 * sizeof(void *), "v80 slot 64");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setacl) == 65 * sizeof(void *), "v80 slot 65");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setattrlist) == 66 * sizeof(void *), "v80 slot 66");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setextattr) == 67 * sizeof(void *), "v80 slot 67");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setflags) == 68 * sizeof(void *), "v80 slot 68");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setmode) == 69 * sizeof(void *), "v80 slot 69");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setowner) == 70 * sizeof(void *), "v80 slot 70");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setutimes) == 71 * sizeof(void *), "v80 slot 71");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_truncate) == 72 * sizeof(void *), "v80 slot 72");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_73) == 73 * sizeof(void *), "v80 slot 73");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_74) == 74 * sizeof(void *), "v80 slot 74");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_75) == 75 * sizeof(void *), "v80 slot 75");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_76) == 76 * sizeof(void *), "v80 slot 76");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_77) == 77 * sizeof(void *), "v80 slot 77");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_78) == 78 * sizeof(void *), "v80 slot 78");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_79) == 79 * sizeof(void *), "v80 slot 79");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_80) == 80 * sizeof(void *), "v80 slot 80");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_81) == 81 * sizeof(void *), "v80 slot 81");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_82) == 82 * sizeof(void *), "v80 slot 82");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_83) == 83 * sizeof(void *), "v80 slot 83");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_84) == 84 * sizeof(void *), "v80 slot 84");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_getattr) == 85 * sizeof(void *), "v80 slot 85");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_label_update) == 86 * sizeof(void *), "v80 slot 86");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_mount) == 87 * sizeof(void *), "v80 slot 87");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_remount) == 88 * sizeof(void *), "v80 slot 88");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_setattr) == 89 * sizeof(void *), "v80 slot 89");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_stat) == 90 * sizeof(void *), "v80 slot 90");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_umount) == 91 * sizeof(void *), "v80 slot 91");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_associate) == 92 * sizeof(void *), "v80 slot 92");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_destroy) == 93 * sizeof(void *), "v80 slot 93");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_externalize) == 94 * sizeof(void *), "v80 slot 94");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_init) == 95 * sizeof(void *), "v80 slot 95");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_internalize) == 96 * sizeof(void *), "v80 slot 96");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_97) == 97 * sizeof(void *), "v80 slot 97");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_98) == 98 * sizeof(void *), "v80 slot 98");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_99) == 99 * sizeof(void *), "v80 slot 99");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_100) == 100 * sizeof(void *), "v80 slot 100");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_kqfilter) == 101 * sizeof(void *), "v80 slot 101");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_102) == 102 * sizeof(void *), "v80 slot 102");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_read) == 103 * sizeof(void *), "v80 slot 103");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_select) == 104 * sizeof(void *), "v80 slot 104");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_stat) == 105 * sizeof(void *), "v80 slot 105");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_write) == 106 * sizeof(void *), "v80 slot 106");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_associate) == 107 * sizeof(void *), "v80 slot 107");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_108) == 108 * sizeof(void *), "v80 slot 108");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_destroy) == 109 * sizeof(void *), "v80 slot 109");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_110) == 110 * sizeof(void *), "v80 slot 110");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_init) == 111 * sizeof(void *), "v80 slot 111");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_112) == 112 * sizeof(void *), "v80 slot 112");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_113) == 113 * sizeof(void *), "v80 slot 113");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_destroy) == 114 * sizeof(void *), "v80 slot 114");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_init) == 115 * sizeof(void *), "v80 slot 115");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_initbsd) == 116 * sizeof(void *), "v80 slot 116");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_syscall) == 117 * sizeof(void *), "v80 slot 117");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_118) == 118 * sizeof(void *), "v80 slot 118");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_inherit_ipc_ports) == 119 * sizeof(void *), "v80 slot 119");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_rename) == 120 * sizeof(void *), "v80 slot 120");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_kext_check_query) == 121 * sizeof(void *), "v80 slot 121");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_notify_exec_complete) == 122 * sizeof(void *), "v80 slot 122");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_123) == 123 * sizeof(void *), "v80 slot 123");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_syscall_unix) == 124 * sizeof(void *), "v80 slot 124");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_125) == 125 * sizeof(void *), "v80 slot 125");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_set_host_special_port) == 126 * sizeof(void *), "v80 slot 126");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_set_host_exception_port) == 127 * sizeof(void *), "v80 slot 127");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_check_exception_send) == 128 * sizeof(void *), "v80 slot 128");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_associate) == 129 * sizeof(void *), "v80 slot 129");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_populate) == 130 * sizeof(void *), "v80 slot 130");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_destroy) == 131 * sizeof(void *), "v80 slot 131");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_init) == 132 * sizeof(void *), "v80 slot 132");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_update) == 133 * sizeof(void *), "v80 slot 133");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_trigger_resolve) == 134 * sizeof(void *), "v80 slot 134");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_mount_late) == 135 * sizeof(void *), "v80 slot 135");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_mount) == 136 * sizeof(void *), "v80 slot 136");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_137) == 137 * sizeof(void *), "v80 slot 137");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_skywalk_flow_check_connect) == 138 * sizeof(void *), "v80 slot 138");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_skywalk_flow_check_listen) == 139 * sizeof(void *), "v80 slot 139");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_create) == 140 * sizeof(void *), "v80 slot 140");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_open) == 141 * sizeof(void *), "v80 slot 141");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_post) == 142 * sizeof(void *), "v80 slot 142");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_unlink) == 143 * sizeof(void *), "v80 slot 143");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_wait) == 144 * sizeof(void *), "v80 slot 144");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_label_associate) == 145 * sizeof(void *), "v80 slot 145");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_label_destroy) == 146 * sizeof(void *), "v80 slot 146");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_label_init) == 147 * sizeof(void *), "v80 slot 147");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_create) == 148 * sizeof(void *), "v80 slot 148");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_mmap) == 149 * sizeof(void *), "v80 slot 149");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_open) == 150 * sizeof(void *), "v80 slot 150");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_stat) == 151 * sizeof(void *), "v80 slot 151");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_truncate) == 152 * sizeof(void *), "v80 slot 152");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_unlink) == 153 * sizeof(void *), "v80 slot 153");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_label_associate) == 154 * sizeof(void *), "v80 slot 154");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_label_destroy) == 155 * sizeof(void *), "v80 slot 155");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_label_init) == 156 * sizeof(void *), "v80 slot 156");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_157) == 157 * sizeof(void *), "v80 slot 157");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_fork) == 158 * sizeof(void *), "v80 slot 158");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_159) == 159 * sizeof(void *), "v80 slot 159");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_160) == 160 * sizeof(void *), "v80 slot 160");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_getaudit) == 161 * sizeof(void *), "v80 slot 161");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_getauid) == 162 * sizeof(void *), "v80 slot 162");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_getlcid) == 163 * sizeof(void *), "v80 slot 163");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_mprotect) == 164 * sizeof(void *), "v80 slot 164");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_sched) == 165 * sizeof(void *), "v80 slot 165");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_setaudit) == 166 * sizeof(void *), "v80 slot 166");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_setauid) == 167 * sizeof(void *), "v80 slot 167");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_setlcid) == 168 * sizeof(void *), "v80 slot 168");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_signal) == 169 * sizeof(void *), "v80 slot 169");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_wait) == 170 * sizeof(void *), "v80 slot 170");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_dump_core) == 171 * sizeof(void *), "v80 slot 171");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_172) == 172 * sizeof(void *), "v80 slot 172");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_accept) == 173 * sizeof(void *), "v80 slot 173");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_accepted) == 174 * sizeof(void *), "v80 slot 174");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_bind) == 175 * sizeof(void *), "v80 slot 175");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_connect) == 176 * sizeof(void *), "v80 slot 176");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_create) == 177 * sizeof(void *), "v80 slot 177");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_178) == 178 * sizeof(void *), "v80 slot 178");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_179) == 179 * sizeof(void *), "v80 slot 179");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_180) == 180 * sizeof(void *), "v80 slot 180");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_listen) == 181 * sizeof(void *), "v80 slot 181");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_receive) == 182 * sizeof(void *), "v80 slot 182");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_received) == 183 * sizeof(void *), "v80 slot 183");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_184) == 184 * sizeof(void *), "v80 slot 184");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_send) == 185 * sizeof(void *), "v80 slot 185");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_stat) == 186 * sizeof(void *), "v80 slot 186");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_setsockopt) == 187 * sizeof(void *), "v80 slot 187");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_getsockopt) == 188 * sizeof(void *), "v80 slot 188");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_189) == 189 * sizeof(void *), "v80 slot 189");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_190) == 190 * sizeof(void *), "v80 slot 190");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_191) == 191 * sizeof(void *), "v80 slot 191");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_192) == 192 * sizeof(void *), "v80 slot 192");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_193) == 193 * sizeof(void *), "v80 slot 193");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_194) == 194 * sizeof(void *), "v80 slot 194");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_195) == 195 * sizeof(void *), "v80 slot 195");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_196) == 196 * sizeof(void *), "v80 slot 196");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_197) == 197 * sizeof(void *), "v80 slot 197");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_198) == 198 * sizeof(void *), "v80 slot 198");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_199) == 199 * sizeof(void *), "v80 slot 199");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_200) == 200 * sizeof(void *), "v80 slot 200");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_201) == 201 * sizeof(void *), "v80 slot 201");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_acct) == 202 * sizeof(void *), "v80 slot 202");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_audit) == 203 * sizeof(void *), "v80 slot 203");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_auditctl) == 204 * sizeof(void *), "v80 slot 204");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_auditon) == 205 * sizeof(void *), "v80 slot 205");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_host_priv) == 206 * sizeof(void *), "v80 slot 206");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_nfsd) == 207 * sizeof(void *), "v80 slot 207");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_reboot) == 208 * sizeof(void *), "v80 slot 208");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_settime) == 209 * sizeof(void *), "v80 slot 209");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_swapoff) == 210 * sizeof(void *), "v80 slot 210");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_swapon) == 211 * sizeof(void *), "v80 slot 211");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_212) == 212 * sizeof(void *), "v80 slot 212");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_associate) == 213 * sizeof(void *), "v80 slot 213");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_destroy) == 214 * sizeof(void *), "v80 slot 214");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_init) == 215 * sizeof(void *), "v80 slot 215");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_recycle) == 216 * sizeof(void *), "v80 slot 216");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_enqueue) == 217 * sizeof(void *), "v80 slot 217");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msgrcv) == 218 * sizeof(void *), "v80 slot 218");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msgrmid) == 219 * sizeof(void *), "v80 slot 219");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqctl) == 220 * sizeof(void *), "v80 slot 220");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqget) == 221 * sizeof(void *), "v80 slot 221");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqrcv) == 222 * sizeof(void *), "v80 slot 222");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqsnd) == 223 * sizeof(void *), "v80 slot 223");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_associate) == 224 * sizeof(void *), "v80 slot 224");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_destroy) == 225 * sizeof(void *), "v80 slot 225");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_init) == 226 * sizeof(void *), "v80 slot 226");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_recycle) == 227 * sizeof(void *), "v80 slot 227");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_check_semctl) == 228 * sizeof(void *), "v80 slot 228");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_check_semget) == 229 * sizeof(void *), "v80 slot 229");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_check_semop) == 230 * sizeof(void *), "v80 slot 230");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_associate) == 231 * sizeof(void *), "v80 slot 231");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_destroy) == 232 * sizeof(void *), "v80 slot 232");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_init) == 233 * sizeof(void *), "v80 slot 233");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_recycle) == 234 * sizeof(void *), "v80 slot 234");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmat) == 235 * sizeof(void *), "v80 slot 235");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmctl) == 236 * sizeof(void *), "v80 slot 236");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmdt) == 237 * sizeof(void *), "v80 slot 237");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmget) == 238 * sizeof(void *), "v80 slot 238");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_associate) == 239 * sizeof(void *), "v80 slot 239");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_destroy) == 240 * sizeof(void *), "v80 slot 240");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_init) == 241 * sizeof(void *), "v80 slot 241");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_recycle) == 242 * sizeof(void *), "v80 slot 242");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_notify_exit) == 243 * sizeof(void *), "v80 slot 243");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_revert) == 244 * sizeof(void *), "v80 slot 244");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_getattr) == 245 * sizeof(void *), "v80 slot 245");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_create) == 246 * sizeof(void *), "v80 slot 246");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_delete) == 247 * sizeof(void *), "v80 slot 247");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_clone) == 248 * sizeof(void *), "v80 slot 248");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_cs_info) == 249 * sizeof(void *), "v80 slot 249");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_set_cs_info) == 250 * sizeof(void *), "v80 slot 250");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_hid_control) == 251 * sizeof(void *), "v80 slot 251");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_access) == 252 * sizeof(void *), "v80 slot 252");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_chdir) == 253 * sizeof(void *), "v80 slot 253");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_chroot) == 254 * sizeof(void *), "v80 slot 254");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_create) == 255 * sizeof(void *), "v80 slot 255");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_deleteextattr) == 256 * sizeof(void *), "v80 slot 256");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_exchangedata) == 257 * sizeof(void *), "v80 slot 257");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_exec) == 258 * sizeof(void *), "v80 slot 258");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_259) == 259 * sizeof(void *), "v80 slot 259");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_getextattr) == 260 * sizeof(void *), "v80 slot 260");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_261) == 261 * sizeof(void *), "v80 slot 261");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_kqfilter) == 262 * sizeof(void *), "v80 slot 262");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_label_update) == 263 * sizeof(void *), "v80 slot 263");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_link) == 264 * sizeof(void *), "v80 slot 264");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_listextattr) == 265 * sizeof(void *), "v80 slot 265");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_lookup) == 266 * sizeof(void *), "v80 slot 266");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_open) == 267 * sizeof(void *), "v80 slot 267");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_read) == 268 * sizeof(void *), "v80 slot 268");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_readdir) == 269 * sizeof(void *), "v80 slot 269");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_readlink) == 270 * sizeof(void *), "v80 slot 270");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_rename_from) == 271 * sizeof(void *), "v80 slot 271");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_rename_to) == 272 * sizeof(void *), "v80 slot 272");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_revoke) == 273 * sizeof(void *), "v80 slot 273");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_select) == 274 * sizeof(void *), "v80 slot 274");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setattrlist) == 275 * sizeof(void *), "v80 slot 275");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setextattr) == 276 * sizeof(void *), "v80 slot 276");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setflags) == 277 * sizeof(void *), "v80 slot 277");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setmode) == 278 * sizeof(void *), "v80 slot 278");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setowner) == 279 * sizeof(void *), "v80 slot 279");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setutimes) == 280 * sizeof(void *), "v80 slot 280");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_stat) == 281 * sizeof(void *), "v80 slot 281");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_truncate) == 282 * sizeof(void *), "v80 slot 282");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_unlink) == 283 * sizeof(void *), "v80 slot 283");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_write) == 284 * sizeof(void *), "v80 slot 284");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_devfs) == 285 * sizeof(void *), "v80 slot 285");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_extattr) == 286 * sizeof(void *), "v80 slot 286");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_file) == 287 * sizeof(void *), "v80 slot 287");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_pipe) == 288 * sizeof(void *), "v80 slot 288");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_posixsem) == 289 * sizeof(void *), "v80 slot 289");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_posixshm) == 290 * sizeof(void *), "v80 slot 290");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_singlelabel) == 291 * sizeof(void *), "v80 slot 291");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_socket) == 292 * sizeof(void *), "v80 slot 292");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_copy) == 293 * sizeof(void *), "v80 slot 293");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_destroy) == 294 * sizeof(void *), "v80 slot 294");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_externalize_audit) == 295 * sizeof(void *), "v80 slot 295");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_externalize) == 296 * sizeof(void *), "v80 slot 296");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_init) == 297 * sizeof(void *), "v80 slot 297");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_internalize) == 298 * sizeof(void *), "v80 slot 298");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_recycle) == 299 * sizeof(void *), "v80 slot 299");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_store) == 300 * sizeof(void *), "v80 slot 300");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_update_extattr) == 301 * sizeof(void *), "v80 slot 301");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_update) == 302 * sizeof(void *), "v80 slot 302");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_create) == 303 * sizeof(void *), "v80 slot 303");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_304) == 304 * sizeof(void *), "v80 slot 304");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_uipc_bind) == 305 * sizeof(void *), "v80 slot 305");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_uipc_connect) == 306 * sizeof(void *), "v80 slot 306");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_run_cs_invalid) == 307 * sizeof(void *), "v80 slot 307");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_suspend_resume) == 308 * sizeof(void *), "v80 slot 308");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_thread_userret) == 309 * sizeof(void *), "v80 slot 309");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_set_properties) == 310 * sizeof(void *), "v80 slot 310");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_311) == 311 * sizeof(void *), "v80 slot 311");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_312) == 312 * sizeof(void *), "v80 slot 312");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_priv_check) == 313 * sizeof(void *), "v80 slot 313");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_priv_grant) == 314 * sizeof(void *), "v80 slot 314");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_map_anon) == 315 * sizeof(void *), "v80 slot 315");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_fsgetpath) == 316 * sizeof(void *), "v80 slot 316");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_open) == 317 * sizeof(void *), "v80 slot 317");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_ledger) == 318 * sizeof(void *), "v80 slot 318");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_rename) == 319 * sizeof(void *), "v80 slot 319");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setacl) == 320 * sizeof(void *), "v80 slot 320");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_deleteextattr) == 321 * sizeof(void *), "v80 slot 321");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_kas_info) == 322 * sizeof(void *), "v80 slot 322");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_lookup_preflight) == 323 * sizeof(void *), "v80 slot 323");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_open) == 324 * sizeof(void *), "v80 slot 324");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_info) == 325 * sizeof(void *), "v80 slot 325");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pty_notify_grant) == 326 * sizeof(void *), "v80 slot 326");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pty_notify_close) == 327 * sizeof(void *), "v80 slot 327");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_find_sigs) == 328 * sizeof(void *), "v80 slot 328");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_kext_check_load) == 329 * sizeof(void *), "v80 slot 329");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_kext_check_unload) == 330 * sizeof(void *), "v80 slot 330");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_proc_info) == 331 * sizeof(void *), "v80 slot 331");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_link) == 332 * sizeof(void *), "v80 slot 332");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_filter_properties) == 333 * sizeof(void *), "v80 slot 333");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_get_property) == 334 * sizeof(void *), "v80 slot 334");
++#undef MAC_V80_ASSERT
++
++static inline int
++mac_policy_translate_v80(const struct mac_policy_ops_v80 *modern,
++    struct mac_policy_ops *legacy)
++{
++	if (modern == NULL || legacy == NULL) return EINVAL;
++	if (modern->unsupported_slot_2 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_3 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_4 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_5 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_31 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_33 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_38 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_42 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_43 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_44 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_45 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_46 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_47 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_48 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_49 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_50 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_51 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_52 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_53 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_54 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_55 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_56 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_57 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_58 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_59 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_60 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_61 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_62 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_63 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_73 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_74 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_75 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_76 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_77 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_78 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_79 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_80 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_81 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_82 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_83 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_84 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_97 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_98 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_99 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_100 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_102 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_108 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_110 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_112 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_113 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_118 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_123 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_125 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_137 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_157 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_159 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_160 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_172 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_178 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_179 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_180 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_184 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_189 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_190 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_191 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_192 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_193 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_194 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_195 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_196 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_197 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_198 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_199 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_200 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_201 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_212 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_259 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_261 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_304 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_311 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_312 != 0) return ENOTSUP;
++	bzero(legacy, sizeof(*legacy));
++	legacy->mpo_audit_check_postselect = modern->mpo_audit_check_postselect;
++	legacy->mpo_audit_check_preselect = modern->mpo_audit_check_preselect;
++	legacy->mpo_cred_check_label_update_execve = modern->mpo_cred_check_label_update_execve;
++	legacy->mpo_cred_check_label_update = modern->mpo_cred_check_label_update;
++	legacy->mpo_cred_check_visible = modern->mpo_cred_check_visible;
++	legacy->mpo_cred_label_associate_fork = modern->mpo_cred_label_associate_fork;
++	legacy->mpo_cred_label_associate_kernel = modern->mpo_cred_label_associate_kernel;
++	legacy->mpo_cred_label_associate = modern->mpo_cred_label_associate;
++	legacy->mpo_cred_label_associate_user = modern->mpo_cred_label_associate_user;
++	legacy->mpo_cred_label_destroy = modern->mpo_cred_label_destroy;
++	legacy->mpo_cred_label_externalize_audit = modern->mpo_cred_label_externalize_audit;
++	legacy->mpo_cred_label_externalize = modern->mpo_cred_label_externalize;
++	legacy->mpo_cred_label_init = modern->mpo_cred_label_init;
++	legacy->mpo_cred_label_internalize = modern->mpo_cred_label_internalize;
++	legacy->mpo_cred_label_update_execve = modern->mpo_cred_label_update_execve;
++	legacy->mpo_cred_label_update = modern->mpo_cred_label_update;
++	legacy->mpo_devfs_label_associate_device = modern->mpo_devfs_label_associate_device;
++	legacy->mpo_devfs_label_associate_directory = modern->mpo_devfs_label_associate_directory;
++	legacy->mpo_devfs_label_copy = modern->mpo_devfs_label_copy;
++	legacy->mpo_devfs_label_destroy = modern->mpo_devfs_label_destroy;
++	legacy->mpo_devfs_label_init = modern->mpo_devfs_label_init;
++	legacy->mpo_devfs_label_update = modern->mpo_devfs_label_update;
++	legacy->mpo_file_check_change_offset = modern->mpo_file_check_change_offset;
++	legacy->mpo_file_check_create = modern->mpo_file_check_create;
++	legacy->mpo_file_check_dup = modern->mpo_file_check_dup;
++	legacy->mpo_file_check_fcntl = modern->mpo_file_check_fcntl;
++	legacy->mpo_file_check_get_offset = modern->mpo_file_check_get_offset;
++	legacy->mpo_file_check_inherit = modern->mpo_file_check_inherit;
++	legacy->mpo_file_check_lock = modern->mpo_file_check_lock;
++	legacy->mpo_file_check_mmap_downgrade = modern->mpo_file_check_mmap_downgrade;
++	legacy->mpo_file_check_mmap = modern->mpo_file_check_mmap;
++	legacy->mpo_file_check_receive = modern->mpo_file_check_receive;
++	legacy->mpo_file_label_init = modern->mpo_file_label_init;
++	legacy->mpo_file_label_destroy = modern->mpo_file_label_destroy;
++	legacy->mpo_file_label_associate = modern->mpo_file_label_associate;
++	legacy->mpo_file_check_library_validation = modern->mpo_file_check_library_validation;
++	legacy->mpo_vnode_notify_setacl = modern->mpo_vnode_notify_setacl;
++	legacy->mpo_vnode_notify_setattrlist = modern->mpo_vnode_notify_setattrlist;
++	legacy->mpo_vnode_notify_setextattr = modern->mpo_vnode_notify_setextattr;
++	legacy->mpo_vnode_notify_setflags = modern->mpo_vnode_notify_setflags;
++	legacy->mpo_vnode_notify_setmode = modern->mpo_vnode_notify_setmode;
++	legacy->mpo_vnode_notify_setowner = modern->mpo_vnode_notify_setowner;
++	legacy->mpo_vnode_notify_setutimes = modern->mpo_vnode_notify_setutimes;
++	legacy->mpo_vnode_notify_truncate = modern->mpo_vnode_notify_truncate;
++	legacy->mpo_mount_check_getattr = modern->mpo_mount_check_getattr;
++	legacy->mpo_mount_check_label_update = modern->mpo_mount_check_label_update;
++	legacy->mpo_mount_check_mount = modern->mpo_mount_check_mount;
++	legacy->mpo_mount_check_remount = modern->mpo_mount_check_remount;
++	legacy->mpo_mount_check_setattr = modern->mpo_mount_check_setattr;
++	legacy->mpo_mount_check_stat = modern->mpo_mount_check_stat;
++	legacy->mpo_mount_check_umount = modern->mpo_mount_check_umount;
++	legacy->mpo_mount_label_associate = modern->mpo_mount_label_associate;
++	legacy->mpo_mount_label_destroy = modern->mpo_mount_label_destroy;
++	legacy->mpo_mount_label_externalize = modern->mpo_mount_label_externalize;
++	legacy->mpo_mount_label_init = modern->mpo_mount_label_init;
++	legacy->mpo_mount_label_internalize = modern->mpo_mount_label_internalize;
++	legacy->mpo_pipe_check_kqfilter = modern->mpo_pipe_check_kqfilter;
++	legacy->mpo_pipe_check_read = modern->mpo_pipe_check_read;
++	legacy->mpo_pipe_check_select = modern->mpo_pipe_check_select;
++	legacy->mpo_pipe_check_stat = modern->mpo_pipe_check_stat;
++	legacy->mpo_pipe_check_write = modern->mpo_pipe_check_write;
++	legacy->mpo_pipe_label_associate = modern->mpo_pipe_label_associate;
++	legacy->mpo_pipe_label_destroy = modern->mpo_pipe_label_destroy;
++	legacy->mpo_pipe_label_init = modern->mpo_pipe_label_init;
++	legacy->mpo_policy_destroy = modern->mpo_policy_destroy;
++	legacy->mpo_policy_init = modern->mpo_policy_init;
++	legacy->mpo_policy_initbsd = modern->mpo_policy_initbsd;
++	legacy->mpo_policy_syscall = modern->mpo_policy_syscall;
++	legacy->mpo_proc_check_inherit_ipc_ports = modern->mpo_proc_check_inherit_ipc_ports;
++	legacy->mpo_vnode_check_rename = modern->mpo_vnode_check_rename;
++	legacy->mpo_kext_check_query = modern->mpo_kext_check_query;
++	legacy->mpo_proc_notify_exec_complete = modern->mpo_proc_notify_exec_complete;
++	legacy->mpo_proc_check_syscall_unix = modern->mpo_proc_check_syscall_unix;
++	legacy->mpo_proc_check_set_host_special_port = modern->mpo_proc_check_set_host_special_port;
++	legacy->mpo_proc_check_set_host_exception_port = modern->mpo_proc_check_set_host_exception_port;
++	legacy->mpo_exc_action_check_exception_send = modern->mpo_exc_action_check_exception_send;
++	legacy->mpo_exc_action_label_associate = modern->mpo_exc_action_label_associate;
++	legacy->mpo_exc_action_label_populate = modern->mpo_exc_action_label_populate;
++	legacy->mpo_exc_action_label_destroy = modern->mpo_exc_action_label_destroy;
++	legacy->mpo_exc_action_label_init = modern->mpo_exc_action_label_init;
++	legacy->mpo_exc_action_label_update = modern->mpo_exc_action_label_update;
++	legacy->mpo_vnode_check_trigger_resolve = modern->mpo_vnode_check_trigger_resolve;
++	legacy->mpo_mount_check_mount_late = modern->mpo_mount_check_mount_late;
++	legacy->mpo_mount_check_snapshot_mount = modern->mpo_mount_check_snapshot_mount;
++	legacy->mpo_skywalk_flow_check_connect = modern->mpo_skywalk_flow_check_connect;
++	legacy->mpo_skywalk_flow_check_listen = modern->mpo_skywalk_flow_check_listen;
++	legacy->mpo_posixsem_check_create = modern->mpo_posixsem_check_create;
++	legacy->mpo_posixsem_check_open = modern->mpo_posixsem_check_open;
++	legacy->mpo_posixsem_check_post = modern->mpo_posixsem_check_post;
++	legacy->mpo_posixsem_check_unlink = modern->mpo_posixsem_check_unlink;
++	legacy->mpo_posixsem_check_wait = modern->mpo_posixsem_check_wait;
++	legacy->mpo_posixsem_label_associate = modern->mpo_posixsem_label_associate;
++	legacy->mpo_posixsem_label_destroy = modern->mpo_posixsem_label_destroy;
++	legacy->mpo_posixsem_label_init = modern->mpo_posixsem_label_init;
++	legacy->mpo_posixshm_check_create = modern->mpo_posixshm_check_create;
++	legacy->mpo_posixshm_check_mmap = modern->mpo_posixshm_check_mmap;
++	legacy->mpo_posixshm_check_open = modern->mpo_posixshm_check_open;
++	legacy->mpo_posixshm_check_stat = modern->mpo_posixshm_check_stat;
++	legacy->mpo_posixshm_check_truncate = modern->mpo_posixshm_check_truncate;
++	legacy->mpo_posixshm_check_unlink = modern->mpo_posixshm_check_unlink;
++	legacy->mpo_posixshm_label_associate = modern->mpo_posixshm_label_associate;
++	legacy->mpo_posixshm_label_destroy = modern->mpo_posixshm_label_destroy;
++	legacy->mpo_posixshm_label_init = modern->mpo_posixshm_label_init;
++	legacy->mpo_proc_check_fork = modern->mpo_proc_check_fork;
++	legacy->mpo_proc_check_getaudit = modern->mpo_proc_check_getaudit;
++	legacy->mpo_proc_check_getauid = modern->mpo_proc_check_getauid;
++	legacy->mpo_proc_check_getlcid = modern->mpo_proc_check_getlcid;
++	legacy->mpo_proc_check_mprotect = modern->mpo_proc_check_mprotect;
++	legacy->mpo_proc_check_sched = modern->mpo_proc_check_sched;
++	legacy->mpo_proc_check_setaudit = modern->mpo_proc_check_setaudit;
++	legacy->mpo_proc_check_setauid = modern->mpo_proc_check_setauid;
++	legacy->mpo_proc_check_setlcid = modern->mpo_proc_check_setlcid;
++	legacy->mpo_proc_check_signal = modern->mpo_proc_check_signal;
++	legacy->mpo_proc_check_wait = modern->mpo_proc_check_wait;
++	legacy->mpo_proc_check_dump_core = modern->mpo_proc_check_dump_core;
++	legacy->mpo_socket_check_accept = modern->mpo_socket_check_accept;
++	legacy->mpo_socket_check_accepted = modern->mpo_socket_check_accepted;
++	legacy->mpo_socket_check_bind = modern->mpo_socket_check_bind;
++	legacy->mpo_socket_check_connect = modern->mpo_socket_check_connect;
++	legacy->mpo_socket_check_create = modern->mpo_socket_check_create;
++	legacy->mpo_socket_check_listen = modern->mpo_socket_check_listen;
++	legacy->mpo_socket_check_receive = modern->mpo_socket_check_receive;
++	legacy->mpo_socket_check_received = modern->mpo_socket_check_received;
++	legacy->mpo_socket_check_send = modern->mpo_socket_check_send;
++	legacy->mpo_socket_check_stat = modern->mpo_socket_check_stat;
++	legacy->mpo_socket_check_setsockopt = modern->mpo_socket_check_setsockopt;
++	legacy->mpo_socket_check_getsockopt = modern->mpo_socket_check_getsockopt;
++	legacy->mpo_system_check_acct = modern->mpo_system_check_acct;
++	legacy->mpo_system_check_audit = modern->mpo_system_check_audit;
++	legacy->mpo_system_check_auditctl = modern->mpo_system_check_auditctl;
++	legacy->mpo_system_check_auditon = modern->mpo_system_check_auditon;
++	legacy->mpo_system_check_host_priv = modern->mpo_system_check_host_priv;
++	legacy->mpo_system_check_nfsd = modern->mpo_system_check_nfsd;
++	legacy->mpo_system_check_reboot = modern->mpo_system_check_reboot;
++	legacy->mpo_system_check_settime = modern->mpo_system_check_settime;
++	legacy->mpo_system_check_swapoff = modern->mpo_system_check_swapoff;
++	legacy->mpo_system_check_swapon = modern->mpo_system_check_swapon;
++	legacy->mpo_sysvmsg_label_associate = modern->mpo_sysvmsg_label_associate;
++	legacy->mpo_sysvmsg_label_destroy = modern->mpo_sysvmsg_label_destroy;
++	legacy->mpo_sysvmsg_label_init = modern->mpo_sysvmsg_label_init;
++	legacy->mpo_sysvmsg_label_recycle = modern->mpo_sysvmsg_label_recycle;
++	legacy->mpo_sysvmsq_check_enqueue = modern->mpo_sysvmsq_check_enqueue;
++	legacy->mpo_sysvmsq_check_msgrcv = modern->mpo_sysvmsq_check_msgrcv;
++	legacy->mpo_sysvmsq_check_msgrmid = modern->mpo_sysvmsq_check_msgrmid;
++	legacy->mpo_sysvmsq_check_msqctl = modern->mpo_sysvmsq_check_msqctl;
++	legacy->mpo_sysvmsq_check_msqget = modern->mpo_sysvmsq_check_msqget;
++	legacy->mpo_sysvmsq_check_msqrcv = modern->mpo_sysvmsq_check_msqrcv;
++	legacy->mpo_sysvmsq_check_msqsnd = modern->mpo_sysvmsq_check_msqsnd;
++	legacy->mpo_sysvmsq_label_associate = modern->mpo_sysvmsq_label_associate;
++	legacy->mpo_sysvmsq_label_destroy = modern->mpo_sysvmsq_label_destroy;
++	legacy->mpo_sysvmsq_label_init = modern->mpo_sysvmsq_label_init;
++	legacy->mpo_sysvmsq_label_recycle = modern->mpo_sysvmsq_label_recycle;
++	legacy->mpo_sysvsem_check_semctl = modern->mpo_sysvsem_check_semctl;
++	legacy->mpo_sysvsem_check_semget = modern->mpo_sysvsem_check_semget;
++	legacy->mpo_sysvsem_check_semop = modern->mpo_sysvsem_check_semop;
++	legacy->mpo_sysvsem_label_associate = modern->mpo_sysvsem_label_associate;
++	legacy->mpo_sysvsem_label_destroy = modern->mpo_sysvsem_label_destroy;
++	legacy->mpo_sysvsem_label_init = modern->mpo_sysvsem_label_init;
++	legacy->mpo_sysvsem_label_recycle = modern->mpo_sysvsem_label_recycle;
++	legacy->mpo_sysvshm_check_shmat = modern->mpo_sysvshm_check_shmat;
++	legacy->mpo_sysvshm_check_shmctl = modern->mpo_sysvshm_check_shmctl;
++	legacy->mpo_sysvshm_check_shmdt = modern->mpo_sysvshm_check_shmdt;
++	legacy->mpo_sysvshm_check_shmget = modern->mpo_sysvshm_check_shmget;
++	legacy->mpo_sysvshm_label_associate = modern->mpo_sysvshm_label_associate;
++	legacy->mpo_sysvshm_label_destroy = modern->mpo_sysvshm_label_destroy;
++	legacy->mpo_sysvshm_label_init = modern->mpo_sysvshm_label_init;
++	legacy->mpo_sysvshm_label_recycle = modern->mpo_sysvshm_label_recycle;
++	legacy->mpo_proc_notify_exit = modern->mpo_proc_notify_exit;
++	legacy->mpo_mount_check_snapshot_revert = modern->mpo_mount_check_snapshot_revert;
++	legacy->mpo_vnode_check_getattr = modern->mpo_vnode_check_getattr;
++	legacy->mpo_mount_check_snapshot_create = modern->mpo_mount_check_snapshot_create;
++	legacy->mpo_mount_check_snapshot_delete = modern->mpo_mount_check_snapshot_delete;
++	legacy->mpo_vnode_check_clone = modern->mpo_vnode_check_clone;
++	legacy->mpo_proc_check_get_cs_info = modern->mpo_proc_check_get_cs_info;
++	legacy->mpo_proc_check_set_cs_info = modern->mpo_proc_check_set_cs_info;
++	legacy->mpo_iokit_check_hid_control = modern->mpo_iokit_check_hid_control;
++	legacy->mpo_vnode_check_access = modern->mpo_vnode_check_access;
++	legacy->mpo_vnode_check_chdir = modern->mpo_vnode_check_chdir;
++	legacy->mpo_vnode_check_chroot = modern->mpo_vnode_check_chroot;
++	legacy->mpo_vnode_check_create = modern->mpo_vnode_check_create;
++	legacy->mpo_vnode_check_deleteextattr = modern->mpo_vnode_check_deleteextattr;
++	legacy->mpo_vnode_check_exchangedata = modern->mpo_vnode_check_exchangedata;
++	legacy->mpo_vnode_check_exec = modern->mpo_vnode_check_exec;
++	legacy->mpo_vnode_check_getextattr = modern->mpo_vnode_check_getextattr;
++	legacy->mpo_vnode_check_kqfilter = modern->mpo_vnode_check_kqfilter;
++	legacy->mpo_vnode_check_label_update = modern->mpo_vnode_check_label_update;
++	legacy->mpo_vnode_check_link = modern->mpo_vnode_check_link;
++	legacy->mpo_vnode_check_listextattr = modern->mpo_vnode_check_listextattr;
++	legacy->mpo_vnode_check_lookup = modern->mpo_vnode_check_lookup;
++	legacy->mpo_vnode_check_open = modern->mpo_vnode_check_open;
++	legacy->mpo_vnode_check_read = modern->mpo_vnode_check_read;
++	legacy->mpo_vnode_check_readdir = modern->mpo_vnode_check_readdir;
++	legacy->mpo_vnode_check_readlink = modern->mpo_vnode_check_readlink;
++	legacy->mpo_vnode_check_rename_from = modern->mpo_vnode_check_rename_from;
++	legacy->mpo_vnode_check_rename_to = modern->mpo_vnode_check_rename_to;
++	legacy->mpo_vnode_check_revoke = modern->mpo_vnode_check_revoke;
++	legacy->mpo_vnode_check_select = modern->mpo_vnode_check_select;
++	legacy->mpo_vnode_check_setattrlist = modern->mpo_vnode_check_setattrlist;
++	legacy->mpo_vnode_check_setextattr = modern->mpo_vnode_check_setextattr;
++	legacy->mpo_vnode_check_setflags = modern->mpo_vnode_check_setflags;
++	legacy->mpo_vnode_check_setmode = modern->mpo_vnode_check_setmode;
++	legacy->mpo_vnode_check_setowner = modern->mpo_vnode_check_setowner;
++	legacy->mpo_vnode_check_setutimes = modern->mpo_vnode_check_setutimes;
++	legacy->mpo_vnode_check_stat = modern->mpo_vnode_check_stat;
++	legacy->mpo_vnode_check_truncate = modern->mpo_vnode_check_truncate;
++	legacy->mpo_vnode_check_unlink = modern->mpo_vnode_check_unlink;
++	legacy->mpo_vnode_check_write = modern->mpo_vnode_check_write;
++	legacy->mpo_vnode_label_associate_devfs = modern->mpo_vnode_label_associate_devfs;
++	legacy->mpo_vnode_label_associate_extattr = modern->mpo_vnode_label_associate_extattr;
++	legacy->mpo_vnode_label_associate_file = modern->mpo_vnode_label_associate_file;
++	legacy->mpo_vnode_label_associate_pipe = modern->mpo_vnode_label_associate_pipe;
++	legacy->mpo_vnode_label_associate_posixsem = modern->mpo_vnode_label_associate_posixsem;
++	legacy->mpo_vnode_label_associate_posixshm = modern->mpo_vnode_label_associate_posixshm;
++	legacy->mpo_vnode_label_associate_singlelabel = modern->mpo_vnode_label_associate_singlelabel;
++	legacy->mpo_vnode_label_associate_socket = modern->mpo_vnode_label_associate_socket;
++	legacy->mpo_vnode_label_copy = modern->mpo_vnode_label_copy;
++	legacy->mpo_vnode_label_destroy = modern->mpo_vnode_label_destroy;
++	legacy->mpo_vnode_label_externalize_audit = modern->mpo_vnode_label_externalize_audit;
++	legacy->mpo_vnode_label_externalize = modern->mpo_vnode_label_externalize;
++	legacy->mpo_vnode_label_init = modern->mpo_vnode_label_init;
++	legacy->mpo_vnode_label_internalize = modern->mpo_vnode_label_internalize;
++	legacy->mpo_vnode_label_recycle = modern->mpo_vnode_label_recycle;
++	legacy->mpo_vnode_label_store = modern->mpo_vnode_label_store;
++	legacy->mpo_vnode_label_update_extattr = modern->mpo_vnode_label_update_extattr;
++	legacy->mpo_vnode_label_update = modern->mpo_vnode_label_update;
++	legacy->mpo_vnode_notify_create = modern->mpo_vnode_notify_create;
++	legacy->mpo_vnode_check_uipc_bind = modern->mpo_vnode_check_uipc_bind;
++	legacy->mpo_vnode_check_uipc_connect = modern->mpo_vnode_check_uipc_connect;
++	legacy->mpo_proc_check_run_cs_invalid = modern->mpo_proc_check_run_cs_invalid;
++	legacy->mpo_proc_check_suspend_resume = modern->mpo_proc_check_suspend_resume;
++	legacy->mpo_thread_userret = modern->mpo_thread_userret;
++	legacy->mpo_iokit_check_set_properties = modern->mpo_iokit_check_set_properties;
++	legacy->mpo_priv_check = modern->mpo_priv_check;
++	legacy->mpo_priv_grant = modern->mpo_priv_grant;
++	legacy->mpo_proc_check_map_anon = modern->mpo_proc_check_map_anon;
++	legacy->mpo_vnode_check_fsgetpath = modern->mpo_vnode_check_fsgetpath;
++	legacy->mpo_iokit_check_open = modern->mpo_iokit_check_open;
++	legacy->mpo_proc_check_ledger = modern->mpo_proc_check_ledger;
++	legacy->mpo_vnode_notify_rename = modern->mpo_vnode_notify_rename;
++	legacy->mpo_vnode_check_setacl = modern->mpo_vnode_check_setacl;
++	legacy->mpo_vnode_notify_deleteextattr = modern->mpo_vnode_notify_deleteextattr;
++	legacy->mpo_system_check_kas_info = modern->mpo_system_check_kas_info;
++	legacy->mpo_vnode_check_lookup_preflight = modern->mpo_vnode_check_lookup_preflight;
++	legacy->mpo_vnode_notify_open = modern->mpo_vnode_notify_open;
++	legacy->mpo_system_check_info = modern->mpo_system_check_info;
++	legacy->mpo_pty_notify_grant = modern->mpo_pty_notify_grant;
++	legacy->mpo_pty_notify_close = modern->mpo_pty_notify_close;
++	legacy->mpo_vnode_find_sigs = modern->mpo_vnode_find_sigs;
++	legacy->mpo_kext_check_load = modern->mpo_kext_check_load;
++	legacy->mpo_kext_check_unload = modern->mpo_kext_check_unload;
++	legacy->mpo_proc_check_proc_info = modern->mpo_proc_check_proc_info;
++	legacy->mpo_vnode_notify_link = modern->mpo_vnode_notify_link;
++	legacy->mpo_iokit_check_filter_properties = modern->mpo_iokit_check_filter_properties;
++	legacy->mpo_iokit_check_get_property = modern->mpo_iokit_check_get_property;
++	return 0;
++}
++
++/* Explicit ABI entry point; the legacy entry point never guesses a version. */
++int mac_policy_register_v80(struct mac_policy_conf *, mac_policy_handle_t *, void *);
++#endif

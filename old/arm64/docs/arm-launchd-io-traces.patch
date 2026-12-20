@@ -1,0 +1,63 @@
+--- a/src/ravynos/Kernel/xnu/bsd/vfs/vfs_syscalls.c
++++ b/src/ravynos/Kernel/xnu/bsd/vfs/vfs_syscalls.c
+@@ -3923,6 +3923,14 @@
+     int32_t *retval)
+ {
+ 	proc_t p = vfs_context_proc(ctx);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (proc_pid(p) == 1 && UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
++        char path[256];
++        size_t done;
++        if (copyinstr(ndp->ni_dirp, path, sizeof(path), &done) == 0)
++            printf("RAVYN LAUNCHD OPEN: flags=0x%x path=%s\n", uflags, path);
++    }
++#endif
+ 	uthread_t uu = get_bsdthread_info(vfs_context_thread(ctx));
+ 	struct fileproc *fp;
+ 	vnode_t vp;
+@@ -3951,6 +3959,10 @@
+ 	uu->uu_dupfd = -indx - 1;
+ 
+ 	if ((error = vn_open_auth(ndp, &flags, vap))) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++        if (proc_pid(p) == 1) printf("RAVYN LAUNCHD OPEN FAIL: error=%d\n", error);
++#endif
++
+ 		if ((error == ENODEV || error == ENXIO) && (uu->uu_dupfd >= 0)) {       /* XXX from fdopen */
+ 			if ((error = dupfdopen(p->p_fd, indx, uu->uu_dupfd, flags, error)) == 0) {
+ 				fp_drop(p, indx, NULL, 0);
+@@ -4111,7 +4123,9 @@
+ 	proc_fdunlock(p);
+ 
+ 	*retval = indx;
+-
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (proc_pid(p) == 1) printf("RAVYN LAUNCHD OPEN OK: fd=%d\n", indx);
++#endif
+ 	return 0;
+ bad:
+ 	context = *vfs_context_current();
+@@ -9516,6 +9530,11 @@
+ 
+ 	error = getdirentries_common(uap->fd, uap->buf, bufsize,
+ 	    &bytesread, &offset, &eofflag, VNODE_READDIR_EXTENDED);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (proc_pid(p) == 1)
++        printf("RAVYN LAUNCHD READDIR: fd=%d error=%d bytes=%lld\n",
++            uap->fd, error, error ? -1LL : (long long)bytesread);
++#endif
+ 
+ 	if (error == 0) {
+ 		*retval = bytesread;
+--- a/src/ravynos/Kernel/xnu/bsd/kern/sys_generic.c
++++ b/src/ravynos/Kernel/xnu/bsd/kern/sys_generic.c
+@@ -227,6 +227,9 @@
+ 
+ 	error = dofileread(&context, fp, uap->cbuf, uap->nbyte,
+ 	    (off_t)-1, 0, retval);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (proc_pid(p) == 1) printf("RAVYN LAUNCHD READ: fd=%d error=%d bytes=%lld\n", fd, error, error ? -1LL : (long long)*retval);
++#endif
+ 
+ 	donefileread(p, fp, fd);
+ 

@@ -1,0 +1,6 @@
+from pathlib import Path
+import plistlib,shutil,subprocess,json
+r=Path('/mnt/build/ravynOS/arm64');img=r/'images/bigsur-launchd-binary-plists-01.hfs';assert not img.exists();shutil.copyfile(r/'images/bigsur-launchd-jobs-04.hfs',img);d=r/'build/bigsur-launchd-binary-plists';d.mkdir(exist_ok=False);t=str(r/'build/libdmg-hfsplus/hfs/hfsplus');rows=[]
+for path,src in [('/System/Library/LaunchDaemons/com.apple.taskgated.plist',r/'build/bigsur-launchd-probe/System/Library/LaunchDaemons/com.apple.taskgated.plist')]+[(base+'/org.ravyn.arm64-'+n+'.plist',r/'build/bigsur-launchd-probe'/('org.ravyn.arm64-'+n+'.plist')) for base in ['/System/Library/LaunchDaemons','/Library/LaunchDaemons'] for n in ['probe','verify']]:
+ obj=plistlib.loads(src.read_bytes());p=d/(str(len(rows))+'.plist');p.write_bytes(plistlib.dumps(obj,fmt=plistlib.FMT_BINARY));assert plistlib.loads(p.read_bytes())==obj;subprocess.run([t,str(img),'rm',path],check=True);subprocess.run([t,str(img),'add',str(p),path],check=True);subprocess.run([t,str(img),'chmod','644',path],check=True);rows.append({'path':path,'decoded_values_unchanged':True})
+(r/'logs/launchd-binary-plist-inputs.json').write_text(json.dumps(rows,indent=2))

@@ -1,0 +1,134 @@
+--- a/Kernel/Extensions/IOACPIFamily/ACPICPU.cpp
++++ b/Kernel/Extensions/IOACPIFamily/ACPICPU.cpp
+@@ -79,10 +79,21 @@
+ 	return super::start(provider);
+ }
+ 
++void ACPICPU::prepareInterrupts() {
++	/* Install once before startup. initCPU() runs on the target processor
++	 * and is called again when a stopped processor is brought online. */
++	if (!cpuInterruptEnabled) {
++		cpuIC->enableCPUInterrupt(this);
++		cpuInterruptEnabled = true;
++	}
++}
++
+ void ACPICPU::initCPU(bool boot) {
+ 	(void)boot;
+-	cpuIC->enableCPUInterrupt(this);
+-	setCPUState(kIOCPUStateUninitalized);
++	prepareInterrupts();
++	/* The machine layer calls this on the CPU after it has actually started.
++	 * A successful registration request alone must not publish Running. */
++	setCPUState(kIOCPUStateRunning);
+ }
+ 
+ bool ACPICPU::registerMachineCPU(bool start) {
+--- a/Kernel/Extensions/IOACPIFamily/ACPICPU.h
++++ b/Kernel/Extensions/IOACPIFamily/ACPICPU.h
+@@ -38,6 +38,7 @@
+ 
+ 	IOCPUInterruptController *cpuIC;
+ 	bool startCommonCompleted;
++	bool cpuInterruptEnabled;
+ 
+ public:
+ 	virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+@@ -50,7 +51,7 @@
+ 	bool startCommon(void);
+ 	uint32_t getAPICID(void) const { return apicId; }
+ 	void assignLogicalNumber(uint32_t number) { setCPUNumber(number); }
+-	void markMachineRunning(void) { setCPUState(kIOCPUStateRunning); }
++	void prepareInterrupts(void);
+ 	bool registerMachineCPU(bool start);
+ };
+ 
+--- a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
++++ b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
+@@ -291,13 +291,16 @@
+             iter->release();
+             return false;
+         }
+-        cpu->initCPU(cpu == bootCPU);
++        cpu->prepareInterrupts();
+     }
+     iter->release();
+ 
+-    /* XNU entered on the BSP already; only APs go through processor_start(). */
+-    bootCPU->markMachineRunning();
+-    IOLog("ACPIPlatformExpert: BSP APIC ID %u remains on boot context\n",
++    /* The BSP also needs the second registration phase. It finalizes XNU's
++     * topology and binds cpu_datap(0)->cpu_id to its IOCPU before invoking
++     * cpu_machine_init() on the existing boot context. It does not send an IPI
++     * or reset the BSP. This phase is required even on a one-CPU machine. */
++    if (!bootCPU->registerMachineCPU(true)) return false;
++    IOLog("ACPIPlatformExpert: BSP APIC ID %u bound on boot context\n",
+         bootCPU->getAPICID());
+     for (uint32_t logical = 1; logical < cpuCount; ++logical) {
+         ACPICPU *next = NULL;
+@@ -315,7 +318,6 @@
+         IOLog("ACPIPlatformExpert: starting logical CPU %u APIC ID %u\n",
+             logical, next->getAPICID());
+         if (!next->registerMachineCPU(true)) return false;
+-        next->markMachineRunning();
+         IOLog("ACPIPlatformExpert: logical CPU %u APIC ID %u is running\n",
+             logical, next->getAPICID());
+     }
+--- a/Kernel/xnu/osfmk/i386/cpu_topology.c
++++ b/Kernel/xnu/osfmk/i386/cpu_topology.c
+@@ -223,10 +223,11 @@
+ 
+ 	/* Decide whether to start a CPU, and actually start it */
+ 	TOPO_DBG("cpu_topology_start() processor_start():\n");
+-	if (i < ncpus) {
++	if (i >= 0 && i < ncpus) {
+ 		TOPO_DBG("\tlcpu %d\n", cpu_datap(i)->cpu_number);
+-		processor_start(cpu_datap(i)->cpu_processor);
+-		return KERN_SUCCESS;
++		/* A failed CPU launch must reach the platform caller. Publishing
++		 * success here used to hide processor_start() failures. */
++		return processor_start(cpu_datap(i)->cpu_processor);
+ 	} else {
+ 		return KERN_FAILURE;
+ 	}
+--- a/Kernel/xnu/osfmk/i386/machine_routines.c
++++ b/Kernel/xnu/osfmk/i386/machine_routines.c
+@@ -552,14 +552,32 @@
+ {
+ 	static boolean_t done_topo_sort = FALSE;
+ 	static uint32_t num_registered = 0;
+-
+-	/* Register all CPUs first, and track max */
++	static kern_return_t registration_error = KERN_SUCCESS;
++
++	/* The LAPIC map is fixed-size, even when MADT supplies x2APIC IDs.
++	 * Reject unsupported IDs before register_cpu() can index that map. */
++	if (processor_out == NULL || lapic_id >= MAX_LAPICIDS) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	/* register_cpu() cannot roll back every reserved CPU/topology resource.
++	 * Once it fails, neither a retry nor topology startup is safe this boot. */
++	if (registration_error != KERN_SUCCESS) {
++		return registration_error;
++	}
++
++	/* Register all CPUs first, and track only successful registrations. */
+ 	if (start == FALSE) {
+-		num_registered++;
+-
++		if (num_registered >= MAX_CPUS) {
++			return KERN_RESOURCE_SHORTAGE;
++		}
+ 		DBG( "registering CPU lapic id %d\n", lapic_id );
+-
+-		return register_cpu( lapic_id, processor_out, boot_cpu );
++		kern_return_t result = register_cpu(lapic_id, processor_out, boot_cpu);
++		if (result == KERN_SUCCESS) {
++			num_registered++;
++		} else {
++			registration_error = result;
++		}
++		return result;
+ 	}
+ 
+ 	/* Sort by topology before we start anything */

@@ -1,0 +1,733 @@
+--- /dev/null
++++ b/libkern/libkern/ravyn_amfi.h
+@@ -0,0 +1,59 @@
++/*
++ * Copyright (c) 2020 Apple Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++
++
++#ifndef _LIBKERN_RAVYN_AMFI_H_
++#define _LIBKERN_RAVYN_AMFI_H_
++#include <sys/types.h>
++#include <stdbool.h>
++#include <kern/cs_blobs.h>
++struct _amfi;
++struct _coretrust;
++struct cs_blob;
++/* Opaque full interfaces; only the pinned AMFI v5 prefix is consumed here. */
++void amfi_interface_register(const struct _amfi *);
++void coretrust_interface_register(const struct _coretrust *);
++bool ravyn_amfi_registered(void);
++void ravyn_amfi_entitlements_invalidate(void *);
++void *ravyn_amfi_entitlements_dictionary(void *);
++bool ravyn_amfi_entitlements_xml(void *, CS_GenericBlob **);
++bool ravyn_amfi_entitlements_der(void *, const CS_GenericBlob **);
++void csblob_os_entitlements_set(struct cs_blob *, void *);
++void *csblob_os_entitlements_copy(struct cs_blob *);
++void *csblob_get_storage_addr(struct cs_blob *);
++int csblob_register_profile(struct cs_blob *, void *, vm_size_t);
++void csvnode_invalidate_flags(struct vnode *);
++bool pmap_cs_enabled(void);
++void pmap_set_compilation_service_cdhash(const uint8_t [CS_CDHASH_LEN]);
++bool pmap_match_compilation_service_cdhash(const uint8_t [CS_CDHASH_LEN]);
++void pmap_set_local_signing_public_key(const uint8_t [97]);
++uint8_t *pmap_get_local_signing_public_key(void);
++void pmap_unrestrict_local_signing(const uint8_t [CS_CDHASH_LEN]);
++uint64_t ptrauth_utils_sign_blob_generic(const void *, size_t, uint64_t, int);
++void ptrauth_utils_auth_blob_generic(const void *, size_t, uint64_t, int, uint64_t);
++#endif
+--- /dev/null
++++ b/libkern/amfi_compat.c
+@@ -0,0 +1,197 @@
++/*
++ * Copyright (c) 2020 Apple Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++
++
++#include <libkern/libkern.h>
++#include <libkern/section_keywords.h>
++#include <libkern/ravyn_amfi.h>
++#include <libkern/OSAtomic.h>
++#include <kern/lock.h>
++#include <kern/assert.h>
++#include <sys/codesign.h>
++#include <sys/ubc_internal.h>
++#include <sys/vnode_internal.h>
++
++/* Exact first five pointer-sized fields of xnu-8020.140.41 amfi_t.  The
++ * CoreEntitlements implementation and its private types remain in Apple AMFI.
++ * The query slot is never invoked or reinterpreted by this bridge. */
++struct ravyn_amfi_prefix {
++    void (*invalidate)(void *);
++    void *(*as_dictionary)(void *);
++    void (*private_query)(void);
++    bool (*transmuted)(void *, const CS_GenericBlob **);
++    bool (*xml)(void *, CS_GenericBlob **);
++};
++static SECURITY_READ_ONLY_LATE(const struct _amfi *) amfi_interface = NULL;
++static SECURITY_READ_ONLY_LATE(const struct _coretrust *) coretrust_interface = NULL;
++
++static const struct ravyn_amfi_prefix *
++amfi_prefix(void)
++{
++    return (const struct ravyn_amfi_prefix *)(const void *)amfi_interface;
++}
++
++void
++amfi_interface_register(const struct _amfi *interface)
++{
++    if (amfi_interface || interface == NULL)
++        panic("AppleMobileFileIntegrity interface already set or null");
++    amfi_interface = interface;
++}
++
++void
++coretrust_interface_register(const struct _coretrust *interface)
++{
++    if (coretrust_interface || interface == NULL)
++        panic("CoreTrust interface already set or null");
++    coretrust_interface = interface;
++}
++
++bool ravyn_amfi_registered(void) { return amfi_interface != NULL; }
++void
++ravyn_amfi_entitlements_invalidate(void *entitlements)
++{
++    if (amfi_interface && entitlements) amfi_prefix()->invalidate(entitlements);
++}
++void *
++ravyn_amfi_entitlements_dictionary(void *entitlements)
++{
++    assert(amfi_interface != NULL);
++    return amfi_prefix()->as_dictionary(entitlements);
++}
++bool
++ravyn_amfi_entitlements_xml(void *entitlements, CS_GenericBlob **blob)
++{
++    *blob = NULL;
++    return amfi_interface && entitlements && amfi_prefix()->xml(entitlements, blob);
++}
++bool
++ravyn_amfi_entitlements_der(void *entitlements, const CS_GenericBlob **blob)
++{
++    *blob = NULL;
++    return amfi_interface && entitlements && amfi_prefix()->transmuted(entitlements, blob);
++}
++
++void
++csblob_os_entitlements_set(struct cs_blob *blob, void *entitlements)
++{
++    assert(blob->csb_entitlements == NULL);
++    if (entitlements) osobject_retain(entitlements);
++    blob->csb_entitlements = entitlements;
++}
++void *
++csblob_os_entitlements_copy(struct cs_blob *blob)
++{
++    if (blob->csb_entitlements) osobject_retain(blob->csb_entitlements);
++    return blob->csb_entitlements;
++}
++void *
++csblob_get_storage_addr(struct cs_blob *blob)
++{
++    /* Darwin19 has no RO-zone alias.  Its allocated cs_blob itself is the
++     * stable storage object, also used by subsequent getter callbacks. */
++    return blob;
++}
++int
++csblob_register_profile(struct cs_blob *__unused blob,
++    void *__unused profile, vm_size_t __unused size)
++{
++    /* Exact Intel xnu-8020 behavior: AMFI validates provisioning profiles;
++     * this architecture has no PMAP/PPL profile registration backend. */
++    return 0;
++}
++void
++csvnode_invalidate_flags(struct vnode *vp)
++{
++    struct cs_blob *blob = ubc_get_cs_blobs(vp);
++    if (blob == NULL) return;
++    vnode_lock(vp);
++    if (vp->v_ubcinfo) vp->v_ubcinfo->ui_flags |= UI_CSBLOBINVALID;
++    vnode_unlock(vp);
++    /* Vnode iocount protects the list, which is reclaimed only at inactive. */
++    for (; blob != NULL; blob = blob->csb_next) {
++        OSBitAndAtomic(~CS_VALID, &blob->csb_flags);
++        ravyn_amfi_entitlements_invalidate(blob->csb_entitlements);
++    }
++}
++
++#if defined(__x86_64__)
++/* Intel behavior from xnu-8020 x86_64/pmap.c and ptrauth_utils.c.  This does
++ * not advertise ARM PPL, pointer authentication, or PMAP code-signing support. */
++SIMPLE_LOCK_DECLARE(amfi_signing_lock, 0);
++static uint8_t compilation_cdhash[CS_CDHASH_LEN];
++static uint8_t local_signing_public_key[97];
++static bool local_signing_public_key_set;
++bool pmap_cs_enabled(void) { return false; }
++void
++pmap_set_compilation_service_cdhash(const uint8_t hash[CS_CDHASH_LEN])
++{
++    simple_lock(&amfi_signing_lock, LCK_GRP_NULL);
++    memcpy(compilation_cdhash, hash, sizeof(compilation_cdhash));
++    simple_unlock(&amfi_signing_lock);
++}
++bool
++pmap_match_compilation_service_cdhash(const uint8_t hash[CS_CDHASH_LEN])
++{
++    bool match;
++    simple_lock(&amfi_signing_lock, LCK_GRP_NULL);
++    match = memcmp(compilation_cdhash, hash, sizeof(compilation_cdhash)) == 0;
++    simple_unlock(&amfi_signing_lock);
++    return match;
++}
++void
++pmap_set_local_signing_public_key(const uint8_t key[97])
++{
++    simple_lock(&amfi_signing_lock, LCK_GRP_NULL);
++    if (local_signing_public_key_set)
++        panic("attempted to set the local signing public key multiple times");
++    memcpy(local_signing_public_key, key, sizeof(local_signing_public_key));
++    /* Publish only after the complete key has been copied. */
++    local_signing_public_key_set = true;
++    simple_unlock(&amfi_signing_lock);
++}
++uint8_t *
++pmap_get_local_signing_public_key(void)
++{
++    uint8_t *key;
++    simple_lock(&amfi_signing_lock, LCK_GRP_NULL);
++    key = local_signing_public_key_set ? local_signing_public_key : NULL;
++    simple_unlock(&amfi_signing_lock);
++    return key;
++}
++void pmap_unrestrict_local_signing(const uint8_t __unused hash[CS_CDHASH_LEN]) { }
++uint64_t
++ptrauth_utils_sign_blob_generic(const void *__unused p, size_t __unused size,
++    uint64_t __unused data, int __unused flags)
++{
++    return 0;
++}
++void
++ptrauth_utils_auth_blob_generic(const void *__unused p, size_t __unused size,
++    uint64_t __unused data, int __unused flags, uint64_t __unused signature) { }
++#endif
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -11,6 +11,8 @@
+ OPTIONS/zlibc						optional zlibc
+ 
+ # libkern
++
++libkern/amfi_compat.c			standard
+ 
+ libkern/gen/OSAtomicOperations.c			standard
+ libkern/gen/OSDebug.cpp					standard
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -72,6 +72,7 @@
+ #include <mach/shared_region.h>
+ 
+ #include <libkern/section_keywords.h>
++#include <libkern/ravyn_amfi.h>
+ 
+ unsigned long cs_procs_killed = 0;
+ unsigned long cs_procs_invalidated = 0;
+@@ -571,6 +572,8 @@
+ 	if (!csblob->csb_entitlements) {
+ 		return NULL;
+ 	}
++	if (ravyn_amfi_registered())
++		return ravyn_amfi_entitlements_dictionary(csblob->csb_entitlements);
+ 	osobject_retain(csblob->csb_entitlements);
+ 	return csblob->csb_entitlements;
+ }
+@@ -578,6 +581,8 @@
+ void
+ csblob_entitlements_dictionary_set(struct cs_blob *csblob, void * entitlements)
+ {
++	if (ravyn_amfi_registered())
++		panic("CoreEntitlements: legacy dictionary setter is unsupported");
+ 	assert(csblob->csb_entitlements == NULL);
+ 	if (entitlements) {
+ 		osobject_retain(entitlements);
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -50,6 +50,7 @@
+ #include <sys/buf.h>
+ #include <sys/user.h>
+ #include <sys/codesign.h>
++#include <libkern/ravyn_amfi.h>
+ #include <sys/codedir_internal.h>
+ #include <sys/fsevents.h>
+ #include <sys/fcntl.h>
+@@ -3399,6 +3400,7 @@
+ 	blob->csb_entitlements_blob = NULL;
+ 	blob->csb_entitlements = NULL;
+ 	blob->csb_reconstituted = false;
++	blob->csb_macho_platform = 0;
+ 
+ 	/* Transfer ownership. Even on error, this function will deallocate */
+ 	*addr = 0;
+@@ -3485,6 +3487,7 @@
+ 			blob->csb_mem_kaddr = 0;
+ 		}
+ 		if (blob->csb_entitlements != NULL) {
++			ravyn_amfi_entitlements_invalidate(blob->csb_entitlements);
+ 			osobject_release(blob->csb_entitlements);
+ 			blob->csb_entitlements = NULL;
+ 		}
+@@ -3493,15 +3496,18 @@
+ }
+ 
+ int
+-ubc_cs_blob_add(
+-	struct vnode    *vp,
+-	cpu_type_t      cputype,
+-	off_t           base_offset,
+-	vm_address_t    *addr,
+-	vm_size_t       size,
+-	struct image_params *imgp,
+-	__unused int    flags,
+-	struct cs_blob  **ret_blob)
++ubc_cs_blob_add(struct vnode *vp, cpu_type_t cputype, off_t base_offset,
++    vm_address_t *addr, vm_size_t size, struct image_params *imgp,
++    int flags, struct cs_blob **ret_blob)
++{
++    return ubc_cs_blob_add_platform(vp, cputype, base_offset, addr, size,
++        imgp, flags, ret_blob, 0);
++}
++
++int
++ubc_cs_blob_add_platform(struct vnode *vp, cpu_type_t cputype, off_t base_offset,
++    vm_address_t *addr, vm_size_t size, struct image_params *imgp,
++    int flags, struct cs_blob **ret_blob, uint32_t platform)
+ {
+ 	kern_return_t           kr;
+ 	struct ubc_info         *uip;
+@@ -3526,6 +3532,7 @@
+ 	}
+ 
+ 	blob->csb_cpu_type = cputype;
++	blob->csb_macho_platform = platform;
+ 	blob->csb_base_offset = base_offset;
+ 
+ 	/*
+@@ -3904,6 +3911,33 @@
+ 	uip->cs_blobs = NULL;
+ }
+ 
++
++/* Caller has the vnode lock and the inactive-path exclusive iocount. */
++void
++ubc_cs_free_and_vnode_unlock(vnode_t vp)
++{
++    struct ubc_info *uip = vp->v_ubcinfo;
++    struct cs_blob *blob, *next;
++    if (!(uip->ui_flags & UI_CSBLOBINVALID)) {
++        vnode_unlock(vp);
++        return;
++    }
++    uip->ui_flags &= ~UI_CSBLOBINVALID;
++    blob = uip->cs_blobs;
++    uip->cs_blobs = NULL;
++    uip->cs_add_gen = 0;
++#if CHECK_CS_VALIDATION_BITMAP
++    ubc_cs_validation_bitmap_deallocate(vp);
++#endif
++    vnode_unlock(vp);
++    for (; blob != NULL; blob = next) {
++        next = blob->csb_next;
++        OSAddAtomic(-1, &cs_blob_count);
++        OSAddAtomic((SInt32)-blob->csb_mem_size, &cs_blob_size);
++        cs_blob_free(blob);
++    }
++}
++
+ /* check cs blob generation on vnode
+  * returns:
+  *    0         : Success, the cs_blob attached is current
+--- a/bsd/sys/ubc_internal.h
++++ b/bsd/sys/ubc_internal.h
+@@ -124,6 +124,7 @@
+ 	/* The following two will be replaced by the csb_signer_type. */
+ 	unsigned int    csb_platform_binary:1;
+ 	unsigned int    csb_platform_path:1;
++	uint32_t        csb_macho_platform; /* parsed LC_BUILD_VERSION; zero if unspecified */
+ 
+ };
+ 
+@@ -165,6 +166,7 @@
+ #define UI_MAPBUSY      0x00000020      /* vnode is being mapped or unmapped */
+ #define UI_MAPWAITING   0x00000040      /* someone waiting for UI_MAPBUSY */
+ #define UI_MAPPEDWRITE  0x00000080      /* it's mapped with PROT_WRITE */
++#define UI_CSBLOBINVALID 0x00000100     /* signatures invalidated by a writable open */
+ 
+ /*
+  * exported primitives for loadable file systems.
+@@ -205,6 +207,8 @@
+ /* code signing */
+ struct cs_blob;
+ int     ubc_cs_blob_add(vnode_t, cpu_type_t, off_t, vm_address_t *, vm_size_t, struct image_params *, int, struct cs_blob **);
++int ubc_cs_blob_add_platform(vnode_t, cpu_type_t, off_t, vm_address_t *, vm_size_t, struct image_params *, int, struct cs_blob **, uint32_t);
++void ubc_cs_free_and_vnode_unlock(vnode_t);
+ int     ubc_cs_sigpup_add(vnode_t, vm_address_t, vm_size_t);
+ struct cs_blob *ubc_get_cs_blobs(vnode_t);
+ void    ubc_get_cs_mtime(vnode_t, struct timespec *);
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -2902,14 +2902,14 @@
+ 		goto out;
+ 	}
+ 
+-	if (ubc_cs_blob_add(vp,
++	if (ubc_cs_blob_add_platform(vp,
+ 	    cputype,
+ 	    macho_offset,
+ 	    &addr,
+ 	    lcp->datasize,
+ 	    imgp,
+ 	    0,
+-	    &blob)) {
++	    &blob, result->ip_platform)) {
+ 		if (addr) {
+ 			ubc_cs_blob_deallocate(addr, blob_size);
+ 			addr = 0;
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -2113,7 +2113,10 @@
+ 	record_vp(vp, 1);
+ #endif
+ 	vp->v_lflag &= ~VL_NEEDINACTIVE;
+-	vnode_unlock(vp);
++	if (UBCINFOEXISTS(vp))
++		ubc_cs_free_and_vnode_unlock(vp);
++	else
++		vnode_unlock(vp);
+ 
+ 	VNOP_INACTIVE(vp, vfs_context_current());
+ 
+@@ -4889,7 +4892,10 @@
+ 	}
+ 	if ((vp->v_lflag & (VL_DEAD | VL_NEEDINACTIVE)) == VL_NEEDINACTIVE) {
+ 		vp->v_lflag &= ~VL_NEEDINACTIVE;
+-		vnode_unlock(vp);
++		if (UBCINFOEXISTS(vp))
++			ubc_cs_free_and_vnode_unlock(vp);
++		else
++			vnode_unlock(vp);
+ 
+ 		VNOP_INACTIVE(vp, ctx);
+ 
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -96,6 +96,7 @@
+ #include <sys/sysproto.h>
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
++#include <libkern/ravyn_amfi.h>
+ #include <sys/kernel_types.h>
+ #include <sys/ubc.h>
+ #include <kern/kalloc.h>
+@@ -2490,6 +2491,18 @@
+ 			break;
+ 		}
+ 
++        if (ravyn_amfi_registered()) {
++            struct cs_blob *blob = csproc_get_blob(pt);
++            CS_GenericBlob *xml = NULL;
++            proc_unlock(pt);
++            if (blob == NULL) { error = EBADEXEC; break; }
++            if (ravyn_amfi_entitlements_xml(blob->csb_entitlements, &xml)) {
++                length = ntohl(xml->length);
++                error = csops_copy_token(xml, length, usize, uaddr);
++                kfree(xml, length);
++            }
++            break;
++        }
+ 		error = cs_entitlements_blob_get(pt, &start, &length);
+ 		proc_unlock(pt);
+ 		if (error) {
+@@ -2518,6 +2531,14 @@
+ 			break;
+ 		}
+ 		error = csblob_get_der_entitlements(blob, &start, &length);
++        /* A malformed signed DER slot never falls back to a converted blob. */
++        if (error == 0 && start == NULL) {
++            const CS_GenericBlob *converted = NULL;
++            if (ravyn_amfi_entitlements_der(blob->csb_entitlements, &converted)) {
++                start = (void *)converted;
++                length = ntohl(converted->length);
++            }
++        }
+ 		if (error == 0) {
+ 			error = csops_copy_token(start, length, usize, uaddr);
+ 		}
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -143,6 +143,22 @@
+ 	int err,
+ 	const void *data,
+ 	size_t length
++	);
++
++typedef int mpo_proc_check_get_movable_control_port_v80_t(
++	kauth_cred_t cred
++	);
++
++typedef int mpo_vnode_check_signature_v80_t(
++	struct vnode *vp,
++	struct label *label,
++	cpu_type_t cpu_type,
++	struct cs_blob *cs_blob,
++	unsigned int *cs_flags,
++	unsigned int *signer_type,
++	int flags,
++	unsigned int platform,
++	char **fatal_failure_desc, size_t *fatal_failure_desc_len
+ 	);
+ 
+ struct mac_policy_ops_v80 {
+@@ -335,7 +351,7 @@
+ 	mpo_socket_check_stat_t *mpo_socket_check_stat; /* 186: mpo_socket_check_stat */
+ 	mpo_socket_check_setsockopt_t *mpo_socket_check_setsockopt; /* 187: mpo_socket_check_setsockopt */
+ 	mpo_socket_check_getsockopt_t *mpo_socket_check_getsockopt; /* 188: mpo_socket_check_getsockopt */
+-	uintptr_t unsupported_slot_189; /* 189: mpo_proc_check_get_movable_control_port */
++	mpo_proc_check_get_movable_control_port_v80_t *mpo_proc_check_get_movable_control_port; /* 189: mpo_proc_check_get_movable_control_port */
+ 	uintptr_t unsupported_slot_190; /* 190: mpo_proc_check_dyld_process_info_notify_register */
+ 	uintptr_t unsupported_slot_191; /* 191: mpo_proc_check_setuid */
+ 	uintptr_t unsupported_slot_192; /* 192: mpo_proc_check_seteuid */
+@@ -450,7 +466,7 @@
+ 	mpo_vnode_label_update_extattr_t *mpo_vnode_label_update_extattr; /* 301: mpo_vnode_label_update_extattr */
+ 	mpo_vnode_label_update_t *mpo_vnode_label_update; /* 302: mpo_vnode_label_update */
+ 	mpo_vnode_notify_create_t *mpo_vnode_notify_create; /* 303: mpo_vnode_notify_create */
+-	uintptr_t unsupported_slot_304; /* 304: mpo_vnode_check_signature */
++	mpo_vnode_check_signature_v80_t *mpo_vnode_check_signature; /* 304: mpo_vnode_check_signature */
+ 	mpo_vnode_check_uipc_bind_t *mpo_vnode_check_uipc_bind; /* 305: mpo_vnode_check_uipc_bind */
+ 	mpo_vnode_check_uipc_connect_t *mpo_vnode_check_uipc_connect; /* 306: mpo_vnode_check_uipc_connect */
+ 	mpo_proc_check_run_cs_invalid_t *mpo_proc_check_run_cs_invalid; /* 307: mpo_proc_check_run_cs_invalid */
+@@ -678,7 +694,7 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_stat) == 186 * sizeof(void *), "v80 slot 186");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_setsockopt) == 187 * sizeof(void *), "v80 slot 187");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_getsockopt) == 188 * sizeof(void *), "v80 slot 188");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_189) == 189 * sizeof(void *), "v80 slot 189");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_movable_control_port) == 189 * sizeof(void *), "v80 slot 189");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_190) == 190 * sizeof(void *), "v80 slot 190");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_191) == 191 * sizeof(void *), "v80 slot 191");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_192) == 192 * sizeof(void *), "v80 slot 192");
+@@ -793,7 +809,7 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_update_extattr) == 301 * sizeof(void *), "v80 slot 301");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_update) == 302 * sizeof(void *), "v80 slot 302");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_create) == 303 * sizeof(void *), "v80 slot 303");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_304) == 304 * sizeof(void *), "v80 slot 304");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_signature) == 304 * sizeof(void *), "v80 slot 304");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_uipc_bind) == 305 * sizeof(void *), "v80 slot 305");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_uipc_connect) == 306 * sizeof(void *), "v80 slot 306");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_run_cs_invalid) == 307 * sizeof(void *), "v80 slot 307");
+@@ -881,7 +897,6 @@
+ 	if (modern->unsupported_slot_179 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_180 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_184 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_189 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_190 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_191 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_192 != 0) return ENOTSUP;
+@@ -891,7 +906,6 @@
+ 	if (modern->unsupported_slot_196 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_197 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_199 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_304 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_311 != 0) return ENOTSUP;
+ 	bzero(legacy, sizeof(*legacy));
+ 	legacy->mpo_audit_check_postselect = modern->mpo_audit_check_postselect;
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1392,8 +1392,11 @@
+ #endif
+ 
+ 	VFS_KERNEL_DEBUG_START1(43, vp);
+-	MAC_CHECK(vnode_check_signature, vp, vp->v_label, cpu_type, cs_blob,
+-	    cs_flags, signer_type, flags, &fatal_failure_desc, &fatal_failure_desc_len);
++	MAC_CHECK_ABI(vnode_check_signature,
++	    (vp, vp->v_label, cpu_type, cs_blob, cs_flags, signer_type, flags,
++	     &fatal_failure_desc, &fatal_failure_desc_len),
++	    (vp, vp->v_label, cpu_type, cs_blob, cs_flags, signer_type, flags,
++	     cs_blob->csb_macho_platform, &fatal_failure_desc, &fatal_failure_desc_len), 1, 1);
+ 	VFS_KERNEL_DEBUG_END1(43, vp);
+ 
+ 	if (fatal_failure_desc_len) {
+--- a/security/mac_mach.c
++++ b/security/mac_mach.c
+@@ -150,6 +150,17 @@
+ 	return error;
+ }
+ 
++
++int
++mac_task_check_get_movable_control_port(void)
++{
++    int error;
++    kauth_cred_t cred = kauth_cred_proc_ref(current_proc());
++    MAC_CHECK_V80(proc_check_get_movable_control_port, (cred));
++    kauth_cred_unref(&cred);
++    return error;
++}
++
+ void
+ mac_thread_userret(struct thread *td)
+ {
+--- a/security/mac_mach_internal.h
++++ b/security/mac_mach_internal.h
+@@ -93,6 +93,7 @@
+ void mac_policy_initmach(void);
+ 
+ /* tasks */
++int mac_task_check_get_movable_control_port(void);
+ int	mac_task_check_expose_task(struct task *t);
+ 
+ int	mac_task_check_set_host_special_port(struct task *task,
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -1041,6 +1041,10 @@
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++#if CONFIG_MACF
++	if (thread->task == current_task() && which == THREAD_KERNEL_PORT &&
++	    mac_task_check_get_movable_control_port()) return KERN_DENIED;
++#endif
+ 	switch (which) {
+ 	case THREAD_KERNEL_PORT:
+ 		whichp = &thread->ith_sself;
+@@ -1143,6 +1147,10 @@
+ 	if (task == TASK_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
++#if CONFIG_MACF
++	if (task == current_task() && which == TASK_KERNEL_PORT &&
++	    mac_task_check_get_movable_control_port()) return KERN_DENIED;
++#endif
+ 
+ 	itk_lock(task);
+ 	if (task->itk_self == IP_NULL) {
+--- a/libkern/libkern/c++/OSArray.h
++++ b/libkern/libkern/c++/OSArray.h
+@@ -459,6 +459,7 @@
+  * If successfully added, the object is retained.
+  */
+ 	virtual bool setObject(const OSMetaClassBase * anObject);
++	bool setObject(const OSSharedPtr<const OSMetaClassBase>& object);
+ 
+ 
+ /*!
+--- a/libkern/c++/OSArray.cpp
++++ b/libkern/c++/OSArray.cpp
+@@ -560,3 +560,11 @@
+ 
+ 	return ret;
+ }
++
++#include <libkern/c++/OSSharedPtr.h>
++
++bool
++OSArray::setObject(const OSSharedPtr<const OSMetaClassBase>& object)
++{
++    return setObject(object.get());
++}
+--- a/libkern/libkern/c++/OSDictionary.h
++++ b/libkern/libkern/c++/OSDictionary.h
+@@ -602,6 +602,7 @@
+ 	virtual bool setObject(
+ 		const OSSymbol        * aKey,
+ 		const OSMetaClassBase * anObject);
++	bool setObject(const OSSharedPtr<const OSSymbol>& key, const OSSharedPtr<const OSMetaClassBase>& object);
+ 
+ 
+ /*!
+--- a/libkern/c++/OSDictionary.cpp
++++ b/libkern/c++/OSDictionary.cpp
+@@ -901,3 +901,11 @@
+ {
+ 	return iterateObjects((void *)block, &OSDictionaryIterateObjectsBlock);
+ }
++
++#include <libkern/c++/OSSharedPtr.h>
++
++bool
++OSDictionary::setObject(const OSSharedPtr<const OSSymbol>& key, const OSSharedPtr<const OSMetaClassBase>& object)
++{
++    return setObject(key.get(), object.get());
++}
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -837,3 +837,22 @@
+ _kern_os_zfree
+ _task_id_token_port_name_to_task
+ _zalloc_flags
++
++/* Monterey Intel AMFI compatibility */
++_amfi_interface_register
++_coretrust_interface_register
++_csblob_get_storage_addr
++_csblob_os_entitlements_copy
++_csblob_os_entitlements_set
++_csblob_register_profile
++_csvnode_invalidate_flags
++_pmap_cs_enabled
++_pmap_get_local_signing_public_key
++_pmap_match_compilation_service_cdhash
++_pmap_set_compilation_service_cdhash
++_pmap_set_local_signing_public_key
++_pmap_unrestrict_local_signing
++_ptrauth_utils_auth_blob_generic
++_ptrauth_utils_sign_blob_generic
++__ZN12OSDictionary9setObjectERK11OSSharedPtrIK8OSSymbolERKS0_IK15OSMetaClassBaseE
++__ZN7OSArray9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE

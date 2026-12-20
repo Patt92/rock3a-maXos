@@ -1,0 +1,23 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-platform-timer-router.s	2026-10-18 04:03:40.900175065 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/start.s	2026-10-28 11:34:53.214181451 -0500
+@@ -832,6 +832,12 @@
+ #endif
+ 
+ #if defined(BCM2837)
++    /* The shared bring-up configuration also supports the A76/GICv2 VM.
++     * Only the A53 BCM2837 has the local timer router at 0x40000040. */
++    mrs x2, MIDR_EL1
++    ubfx x2, x2, #4, #12
++    cmp x2, #0xd03
++    b.ne Lskip_bcm2837_timer_route
+ 	// Setup timer interrupt routing; must be done before MMU is enabled
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+ 	and		x15, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+@@ -842,6 +848,7 @@
+ 	mov		w1, #0xF0 						// x1: 0xF0 	  Route to Core FIQs
+ 	str		w1, [x0]
+ 	isb		sy
++Lskip_bcm2837_timer_route:
+ #endif
+ 
+ 

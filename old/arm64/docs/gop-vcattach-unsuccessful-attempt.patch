@@ -1,0 +1,22 @@
+--- before/video_console.c
++++ attempt/video_console.c
+@@ -3063,6 +3063,19 @@
+ #endif
+ 	simple_lock_init(&vc_progress_lock, 0);
+ 
++#if defined(__arm64__) && defined(RAVYN_ARM64_STATIC_IOGRAPHICS)
++    /*
++     * The static boot framebuffer can acquire the console before vcattach(),
++     * while gc_enable() is still unable to allocate its text buffers. Finish
++     * that initialization now that VM is ready; otherwise scrolling and clear
++     * operations silently return when gc_buffer_size is zero.
++     */
++    if (gc_graphics_boot && gc_acquired && gc_enabled && !gc_buffer_size &&
++        vinfo.v_depth && vinfo.v_columns && vinfo.v_rows) {
++        gc_enable(TRUE);
++    }
++#endif
++
+ 	if ( gc_graphics_boot == FALSE )
+ 	{
+ 		long index;

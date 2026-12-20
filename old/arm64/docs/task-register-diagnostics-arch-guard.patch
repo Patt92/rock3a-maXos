@@ -1,0 +1,18 @@
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -2128,6 +2128,7 @@
+ 			ipc_thread_reset(th_iter);
+ 		}
+ 
++#if defined(__x86_64__)
+                 x86_saved_state64_t *ss = USER_REGS64(th_iter);
+ 
+                 if (ss == NULL || task->mach_header_vm_address == 0)
+@@ -2149,7 +2150,6 @@
+                 printf("  CS:%08x DS:%08x ES:%08x FS:%08x GS:%08x\n",
+                         ss->isf.cs, ss->ds, ss->es, ss->fs, ss->gs);
+ 
+-#if defined(__x86_64__)
+                 /* Preserve the faulting RunningBoard frame for a bounded, map-aware
+                  * stack walk after dropping task_lock. Never dereference user RBP. */
+                 if (ravyn_stack_map == VM_MAP_NULL &&

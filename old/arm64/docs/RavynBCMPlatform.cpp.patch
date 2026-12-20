@@ -1,0 +1,54 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/RavynBCMPlatform.cpp	2026-10-19 09:19:36.528436181 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/iokit/Kernel/IOPlatformExpert.cpp	2026-10-28 11:38:42.923157313 -0500
+@@ -2006,3 +2006,51 @@
+ 
+ 	return false;
+ }
++
++
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Open Darwin platform support: enumerate the actual supplied device tree.
++ * Controller, storage and CPU drivers match the published nubs separately.
++ * This class does not advertise hardware that lacks an implementation.
++ */
++class RavynBCMPlatform : public IODTPlatformExpert {
++    OSDeclareDefaultStructors(RavynBCMPlatform);
++public:
++    const char *deleteList(void) APPLE_KEXT_OVERRIDE { return "()"; }
++    const char *excludeList(void) APPLE_KEXT_OVERRIDE {
++        return "('chosen', 'memory', 'cpus', 'defaults')";
++    }
++    bool configure(IOService *provider) APPLE_KEXT_OVERRIDE;
++    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(RavynBCMPlatform, IODTPlatformExpert);
++
++bool RavynBCMPlatform::configure(IOService *provider)
++{
++    IORegistryEntry *cpus = provider->childFromPath("cpus", gIODTPlane);
++    IORegistryEntry *soc = provider->childFromPath("arm-io", gIODTPlane);
++    bool valid = cpus && soc;
++    OSSafeReleaseNULL(cpus);
++    OSSafeReleaseNULL(soc);
++    if (!valid) {
++        kprintf("RavynBCMPlatform: missing cpus or arm-io device tree node\n");
++        return false;
++    }
++    if (!IODTPlatformExpert::configure(provider)) return false;
++    kprintf("RavynBCMPlatform: published CPU and SoC device-tree nubs\n");
++    return true;
++}
++
++bool RavynBCMPlatform::start(IOService *provider)
++{
++    if (!IODTPlatformExpert::start(provider)) return false;
++    setProperty("RavynPlatformSupport", "early-device-tree; no storage/graphics claim");
++    kprintf("RavynBCMPlatform: attached to %s\n", provider->getName());
++    registerService();
++    unsigned int count = ml_get_cpu_count();
++    if (!count) panic("RavynBCMPlatform: no discovered CPUs");
++    kprintf("RavynBCMPlatform: finalized %u discovered/capped CPUs\n", count);
++    ml_init_max_cpus(count);
++    return true;
++}
++#endif

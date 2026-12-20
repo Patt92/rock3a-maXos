@@ -1,0 +1,222 @@
+diff --git a/Kernel/xnu/bsd/kern/kern_exit.c b/Kernel/xnu/bsd/kern/kern_exit.c
+index 7349f618f..227d0e285 100644
+--- a/Kernel/xnu/bsd/kern/kern_exit.c
++++ b/Kernel/xnu/bsd/kern/kern_exit.c
+@@ -759,6 +759,19 @@ int
+ abort_with_payload(struct proc *cur_proc, struct abort_with_payload_args *args,
+     __unused void *retval)
+ {
++	/* Read the caller's reason while its address space is still current. */
++	char diag_reason[192] = "";
++	size_t diag_copied = 0;
++	int diag_error = 0;
++	if (args->reason_string != USER_ADDR_NULL) {
++		diag_error = copyinstr(args->reason_string, diag_reason,
++		    sizeof(diag_reason), &diag_copied);
++		diag_reason[sizeof(diag_reason) - 1] = '\0';
++	}
++	printf("RAVYN-ABORT pid=%d name=%s namespace=%u code=0x%llx payload_bytes=%u flags=0x%llx reason_error=%d reason=%s\n",
++	    cur_proc->p_pid, cur_proc->p_comm, args->reason_namespace,
++	    (unsigned long long)args->reason_code, args->payload_size,
++	    (unsigned long long)args->reason_flags, diag_error, diag_reason);
+ 	abort_with_payload_internal(cur_proc, args->reason_namespace,
+ 	    args->reason_code, args->payload, args->payload_size,
+ 	    args->reason_string, args->reason_flags, 0);
+@@ -825,6 +838,13 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	struct uthread *ut;
+ 	int error = 0;
+ 
++	if (WIFSIGNALED(rv)) {
++		printf("RAVYN-EXIT pid=%d name=%s signal=%d status=0x%x reason_namespace=%u reason_code=0x%llx\n",
++		    p->p_pid, p->p_comm, WTERMSIG(rv), rv,
++		    exit_reason ? exit_reason->osr_namespace : 0,
++		    exit_reason ? (unsigned long long)exit_reason->osr_code : 0);
++	}
++
+ 	/*
+ 	 * If a thread in this task has already
+ 	 * called exit(), then halt any others
+diff --git a/Kernel/xnu/bsd/kern/kern_proc.c b/Kernel/xnu/bsd/kern/kern_proc.c
+index 01f548e79..62eddc3ab 100644
+--- a/Kernel/xnu/bsd/kern/kern_proc.c
++++ b/Kernel/xnu/bsd/kern/kern_proc.c
+@@ -941,6 +941,12 @@ proc_parent_is_currentproc(proc_t p)
+ 	return ret;
+ }
+ 
++bool
++proc_allow_low_space_writes(proc_t p)
++{
++	return (p->p_vfs_iopolicy & P_VFS_IOPOLICY_ALLOW_LOW_SPACE_WRITES) != 0;
++}
++
+ void
+ proc_name(int pid, char * buf, int size)
+ {
+diff --git a/Kernel/xnu/bsd/kern/kern_resource.c b/Kernel/xnu/bsd/kern/kern_resource.c
+index 7978cff02..f21f9244f 100644
+--- a/Kernel/xnu/bsd/kern/kern_resource.c
++++ b/Kernel/xnu/bsd/kern/kern_resource.c
+@@ -1498,6 +1498,8 @@ static int
+ iopolicysys_vfs_materialize_dataless_files(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param);
+ static int
+ iopolicysys_vfs_statfs_no_data_volume(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param);
++static int
++iopolicysys_vfs_allow_lowspace_writes(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param);
+ 
+ /*
+  * iopolicysys
+@@ -1555,7 +1557,20 @@ iopolicysys(struct proc *p, struct iopolicysys_args *uap, int32_t *retval)
+ 		if (error) {
+ 			goto out;
+ 		}
++		break;
++	case IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES:
++		error = iopolicysys_vfs_allow_lowspace_writes(p, uap->cmd, iop_param.iop_scope, iop_param.iop_policy, &iop_param);
++		if (error) {
++			goto out;
++		}
++		printf("RAVYN-IOPOL-LOWSPACE pid=%d name=%s cmd=%d scope=%d policy=%d stored=%d\n",
++		    p->p_pid, p->p_comm, uap->cmd, iop_param.iop_scope,
++		    iop_param.iop_policy, proc_allow_low_space_writes(p));
++		break;
+ 	default:
++		printf("RAVYN-IOPOL-UNSUPPORTED pid=%d name=%s type=%d cmd=%d scope=%d policy=%d\n",
++		    p->p_pid, p->p_comm, iop_param.iop_iotype, uap->cmd,
++		    iop_param.iop_scope, iop_param.iop_policy);
+ 		error = EINVAL;
+ 		goto out;
+ 	}
+@@ -2030,6 +2045,35 @@ out:
+ 	return error;
+ }
+ 
++/* XNU 8020 policy state, using Darwin 19's 16-bit atomic flag operations. */
++static int
++iopolicysys_vfs_allow_lowspace_writes(struct proc *p, int cmd, int scope,
++    int policy, struct _iopol_param_t *iop_param)
++{
++	if (scope != IOPOL_SCOPE_PROCESS) {
++		return EINVAL;
++	}
++	if (cmd == IOPOL_CMD_GET) {
++		iop_param->iop_policy = proc_allow_low_space_writes(p) ?
++		    IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_ON : IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_OFF;
++		return 0;
++	}
++	if (cmd != IOPOL_CMD_SET ||
++	    (policy != IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_OFF &&
++	    policy != IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_ON)) {
++		return EINVAL;
++	}
++	if (!IOTaskHasEntitlement(current_task(), "com.apple.private.vfs.allow-low-space-writes")) {
++		return EPERM;
++	}
++	if (policy == IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_ON) {
++		OSBitOrAtomic16(P_VFS_IOPOLICY_ALLOW_LOW_SPACE_WRITES, &p->p_vfs_iopolicy);
++	} else {
++		OSBitAndAtomic16((uint32_t)~P_VFS_IOPOLICY_ALLOW_LOW_SPACE_WRITES, &p->p_vfs_iopolicy);
++	}
++	return 0;
++}
++
+ /* BSD call back function for task_policy networking changes */
+ void
+ proc_apply_task_networkbg(void * bsd_info, thread_t thread)
+diff --git a/Kernel/xnu/bsd/kern/kern_sig.c b/Kernel/xnu/bsd/kern/kern_sig.c
+index dc26af6f3..f3bbf5574 100644
+--- a/Kernel/xnu/bsd/kern/kern_sig.c
++++ b/Kernel/xnu/bsd/kern/kern_sig.c
+@@ -129,6 +129,9 @@
+ extern int thread_enable_fpe(thread_t act, int onoff);
+ extern kern_return_t get_signalact(task_t, thread_t *, int);
+ extern unsigned int get_useraddr(void);
++#if defined(__x86_64__)
++extern void *find_user_regs(thread_t);
++#endif
+ extern boolean_t task_did_exec(task_t task);
+ extern boolean_t task_is_exec_copy(task_t task);
+ 
+@@ -1264,6 +1267,34 @@ __pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
+ 	int signum = uap->sig;
+ 	struct uthread *uth;
+ 
++#if defined(__x86_64__)
++	/* This syscall still runs in the caller's map; never dereference user frames. */
++	if (signum == SIGABRT && IS_64BIT_PROCESS(p)) {
++		x86_saved_state64_t *ss = saved_state64(find_user_regs(current_thread()));
++		if (ss != NULL) {
++			uint64_t frame = ss->rbp;
++			printf("RAVYN-ABRT-STACK pid=%d name=%s rip=0x%llx rbp=0x%llx\n",
++			    p->p_pid, p->p_comm, ss->isf.rip, frame);
++			for (int i = 0; i < 12; i++) {
++				uint64_t pair[2];
++				if (frame < ss->isf.rsp || frame >= 0x0000800000000000ULL || (frame & 7)) {
++					break;
++				}
++				int copy_error = copyin((user_addr_t)frame, pair, sizeof(pair));
++				if (copy_error) {
++					printf("RAVYN-ABRT-FRAME pid=%d index=%d copy_error=%d\n", p->p_pid, i, copy_error);
++					break;
++				}
++				printf("RAVYN-ABRT-FRAME pid=%d index=%d pc=0x%llx\n", p->p_pid, i, pair[1]);
++				if (pair[0] <= frame || pair[0] - frame > 0x100000) {
++					break;
++				}
++				frame = pair[0];
++			}
++		}
++	}
++#endif
++
+ 	target_act = (thread_t)port_name_to_thread(uap->thread_port,
+ 	    PORT_TO_THREAD_NONE);
+ 
+diff --git a/Kernel/xnu/bsd/sys/proc.h b/Kernel/xnu/bsd/sys/proc.h
+index 65ab9901a..1c2ffa591 100644
+--- a/Kernel/xnu/bsd/sys/proc.h
++++ b/Kernel/xnu/bsd/sys/proc.h
+@@ -401,6 +401,7 @@ extern int proc_is_forcing_hfs_case_sensitivity(proc_t);
+  *  @return      Value in the same format as wait()'s output parameter.
+  */
+ extern int proc_exitstatus(proc_t p);
++extern bool proc_allow_low_space_writes(proc_t p);
+ 
+ #endif /* KERNEL_PRIVATE */
+ 
+diff --git a/Kernel/xnu/bsd/sys/proc_internal.h b/Kernel/xnu/bsd/sys/proc_internal.h
+index 57e827b40..fb185af28 100644
+--- a/Kernel/xnu/bsd/sys/proc_internal.h
++++ b/Kernel/xnu/bsd/sys/proc_internal.h
+@@ -512,7 +512,8 @@ struct  proc {
+ #define P_VFS_IOPOLICY_ATIME_UPDATES                    0x0002
+ #define P_VFS_IOPOLICY_MATERIALIZE_DATALESS_FILES       0x0004
+ #define P_VFS_IOPOLICY_STATFS_NO_DATA_VOLUME            0x0008
+-#define P_VFS_IOPOLICY_VALID_MASK                       (P_VFS_IOPOLICY_ATIME_UPDATES | P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY | P_VFS_IOPOLICY_MATERIALIZE_DATALESS_FILES | P_VFS_IOPOLICY_STATFS_NO_DATA_VOLUME)
++#define P_VFS_IOPOLICY_ALLOW_LOW_SPACE_WRITES           0x0100
++#define P_VFS_IOPOLICY_VALID_MASK                       (P_VFS_IOPOLICY_ATIME_UPDATES | P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY | P_VFS_IOPOLICY_MATERIALIZE_DATALESS_FILES | P_VFS_IOPOLICY_STATFS_NO_DATA_VOLUME | P_VFS_IOPOLICY_ALLOW_LOW_SPACE_WRITES)
+ 
+ /* process creation arguments */
+ #define PROC_CREATE_FORK        0       /* independent child (running) */
+diff --git a/Kernel/xnu/bsd/sys/resource.h b/Kernel/xnu/bsd/sys/resource.h
+index 0cc5a3983..1b08d2e51 100644
+--- a/Kernel/xnu/bsd/sys/resource.h
++++ b/Kernel/xnu/bsd/sys/resource.h
+@@ -499,6 +499,7 @@ struct proc_rlimit_control_wakeupmon {
+ #define IOPOL_TYPE_VFS_ATIME_UPDATES 2
+ #define IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES 3
+ #define IOPOL_TYPE_VFS_STATFS_NO_DATA_VOLUME 4
++#define IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES 9
+ 
+ /* scope */
+ #define IOPOL_SCOPE_PROCESS   0
+@@ -532,6 +533,9 @@ struct proc_rlimit_control_wakeupmon {
+ #define IOPOL_VFS_STATFS_NO_DATA_VOLUME_DEFAULT 0
+ #define IOPOL_VFS_STATFS_FORCE_NO_DATA_VOLUME   1
+ 
++#define IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_OFF 0
++#define IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_ON  1
++
+ #ifdef PRIVATE
+ /*
+  * Structures for use in communicating via iopolicysys() between Libc and the

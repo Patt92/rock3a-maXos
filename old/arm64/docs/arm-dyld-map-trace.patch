@@ -1,0 +1,15 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/mach-loader-before-arm-dyld-trace.c	2026-10-25 13:57:10.650792471 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/bsd/kern/mach_loader.c	2026-10-28 17:05:17.124725012 -0500
+@@ -2778,6 +2778,12 @@
+ 		result->threadstate = myresult->threadstate;
+ 		result->threadstate_sz = myresult->threadstate_sz;
+ 
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++        int trace_arm_dyld=0;
++        if (PE_parse_boot_argn("ravyn_user_fault", &trace_arm_dyld, sizeof(trace_arm_dyld)) && trace_arm_dyld)
++            printf("RAVYN ARM DYLD MAP: header=0x%llx entry=0x%llx slide=0x%llx\n",
++                myresult->mach_header, myresult->entry_point, slide);
++#endif
+ 		result->dynlinker = TRUE;
+ 		result->entry_point = myresult->entry_point;
+ 		result->validentry = myresult->validentry;

@@ -1,0 +1,424 @@
+--- a/osfmk/arm/task.h
++++ b/osfmk/arm/task.h
+@@ -64,6 +64,11 @@
+ 	void*                   task_debug; \
+ 	uint64_t rop_pid; \
+ 	boolean_t disable_user_jop;
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Architectural PAuth reference path, independent of Apple's PAC registers. */
++#define MACHINE_TASK \
++    void* task_debug; \
++    uint64_t ravyn_user_pauth_keys[10];
+ #else
+ #define MACHINE_TASK \
+ 	void*                   task_debug;
+--- a/osfmk/arm64/machine_task.c
++++ b/osfmk/arm64/machine_task.c
+@@ -250,4 +250,107 @@
+     __unused task_t parent_task,
+     __unused boolean_t memory_inherit)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    extern void ravyn_user_pauth_exec(task_t);
++    if (memory_inherit && parent_task != TASK_NULL)
++        memcpy(new_task->ravyn_user_pauth_keys, parent_task->ravyn_user_pauth_keys,
++            sizeof(new_task->ravyn_user_pauth_keys));
++    else
++        ravyn_user_pauth_exec(new_task);
++#endif
+ }
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <pexpert/pexpert.h>
++extern void read_random(void *, unsigned int);
++
++boolean_t
++ravyn_arm64e_reference_enabled(void)
++{
++    int optin = 0;
++    uint64_t isar1;
++    if (!PE_parse_boot_argn("ravyn_arm64e", &optin, sizeof(optin)) || optin != 1)
++        return FALSE;
++    __asm__ volatile("mrs %0, ID_AA64ISAR1_EL1" : "=r"(isar1));
++    return (isar1 & 0xff0) != 0 && (isar1 & 0xff000000) != 0;
++}
++
++/* arm64e uses process-independent IA/DA keys for shared-cache pointers.
++ * IB/DB/GA remain task-owned and are inherited across fork, renewed on exec. */
++static uint64_t ravyn_shared_pauth_keys[4];
++static int ravyn_shared_pauth_ready;
++static void ravyn_shared_pauth_initialize(void)
++{
++    int expected=0;
++    if (__atomic_compare_exchange_n(&ravyn_shared_pauth_ready,&expected,1,FALSE,
++            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++        read_random(ravyn_shared_pauth_keys,sizeof(ravyn_shared_pauth_keys));
++        __atomic_store_n(&ravyn_shared_pauth_ready,2,__ATOMIC_RELEASE);
++    } else {
++        while (__atomic_load_n(&ravyn_shared_pauth_ready,__ATOMIC_ACQUIRE)!=2)
++            __asm__ volatile("yield");
++    }
++}
++
++boolean_t
++ravyn_sign_shared_cache_ptr(uint64_t value, unsigned key, uint64_t modifier,
++    uint64_t *signed_value)
++{
++    if (!ravyn_arm64e_reference_enabled() || (key!=0 && key!=2))
++        return FALSE;
++    ravyn_shared_pauth_initialize();
++    boolean_t interrupts=ml_set_interrupts_enabled(FALSE);
++    uint64_t oldlo,oldhi,oldctl,ctl;
++    __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(oldctl));
++    ctl=oldctl | (1ULL<<31) | (1ULL<<27);
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(ctl) : "memory");
++    if (key==0) {
++        __asm__ volatile("mrs %0, S3_0_C2_C1_0\n\tmrs %1, S3_0_C2_C1_1" : "=r"(oldlo),"=r"(oldhi));
++        __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1" :: "r"(ravyn_shared_pauth_keys[0]),"r"(ravyn_shared_pauth_keys[1]) : "memory");
++        __asm__ volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(value) : "r"(modifier));
++        __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1" :: "r"(oldlo),"r"(oldhi) : "memory");
++    } else {
++        __asm__ volatile("mrs %0, S3_0_C2_C2_0\n\tmrs %1, S3_0_C2_C2_1" : "=r"(oldlo),"=r"(oldhi));
++        __asm__ volatile("msr S3_0_C2_C2_0, %0\n\tmsr S3_0_C2_C2_1, %1" :: "r"(ravyn_shared_pauth_keys[2]),"r"(ravyn_shared_pauth_keys[3]) : "memory");
++        __asm__ volatile(".arch_extension pauth\n\tpacda %0, %1" : "+r"(value) : "r"(modifier));
++        __asm__ volatile("msr S3_0_C2_C2_0, %0\n\tmsr S3_0_C2_C2_1, %1" :: "r"(oldlo),"r"(oldhi) : "memory");
++    }
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(oldctl) : "memory");
++    ml_set_interrupts_enabled(interrupts);
++    *signed_value=value;
++    return TRUE;
++}
++
++void
++ravyn_user_pauth_exec(task_t task)
++{
++    if (ravyn_arm64e_reference_enabled()) {
++        ravyn_shared_pauth_initialize();
++        read_random(task->ravyn_user_pauth_keys, sizeof(task->ravyn_user_pauth_keys));
++        memcpy(task->ravyn_user_pauth_keys,ravyn_shared_pauth_keys,2*sizeof(uint64_t));
++        memcpy(task->ravyn_user_pauth_keys+4,ravyn_shared_pauth_keys+2,2*sizeof(uint64_t));
++    }
++}
++
++/* Called with interrupts masked, immediately before EL0 register restoration.
++ * Every return reloads this task's keys, covering scheduling and CPU migration.
++ * The kernel itself continues using its ordinary unsigned ARM64 ABI. */
++void
++ravyn_user_pauth_restore(thread_t thread)
++{
++    if (!ravyn_arm64e_reference_enabled())
++        return;
++    const uint64_t *k = thread->task->ravyn_user_pauth_keys;
++#define KEY(reg, index) __asm__ volatile("msr " reg ", %0" :: "r"(k[index]) : "memory")
++    KEY("S3_0_C2_C1_0",0); KEY("S3_0_C2_C1_1",1);
++    KEY("S3_0_C2_C1_2",2); KEY("S3_0_C2_C1_3",3);
++    KEY("S3_0_C2_C2_0",4); KEY("S3_0_C2_C2_1",5);
++    KEY("S3_0_C2_C2_2",6); KEY("S3_0_C2_C2_3",7);
++    KEY("S3_0_C2_C3_0",8); KEY("S3_0_C2_C3_1",9);
++#undef KEY
++    uint64_t control;
++    __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(control));
++    control |= (1ULL<<31) | (1ULL<<30) | (1ULL<<27) | (1ULL<<13);
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(control) : "memory");
++}
++#endif
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -777,6 +777,11 @@
+ 		OSBitAndAtomic(~((uint32_t)P_LP64), &p->p_flag);
+ 	}
+ 	task_set_mach_header_address(task, result->mach_header);
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    extern void ravyn_user_pauth_exec(task_t);
++    ravyn_user_pauth_exec(task);
++#endif
++
+ 
+ 	ret = thread_state_initialize(thread);
+ 	if (ret != KERN_SUCCESS) {
+@@ -1100,7 +1105,7 @@
+ 	 */
+ 	int cpu_subtype;
+ 	cpu_subtype = 0; /* all cpu_subtypes use the same shared region */
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	if (cpu_type() == CPU_TYPE_ARM64 &&
+ 	    (p->p_cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) {
+ 		assertf(p->p_cputype == CPU_TYPE_ARM64,
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -1116,6 +1116,14 @@
+ exception_return_unint:
+ 	mrs		x3, TPIDR_EL1					// Load thread pointer
+ exception_return_unint_tpidr_x3:
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    ldr w0, [x21, SS64_CPSR]
++    tbnz w0, PSR64_MODE_EL_SHIFT, Lravyn_pauth_skip_el1
++    mov x0, x3
++    bl EXT(ravyn_user_pauth_restore)
++    mrs x3, TPIDR_EL1
++Lravyn_pauth_skip_el1:
++#endif
+ 	mov		sp, x21						// Reload the pcb pointer
+ 
+ 	/* ARM64_TODO Reserve x18 until we decide what to do with it */
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -65,6 +65,12 @@
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++            case CPU_SUBTYPE_ARM64E: {
++                extern boolean_t ravyn_arm64e_reference_enabled(void);
++                return ravyn_arm64e_reference_enabled() ? 8 : 0;
++            }
++#endif
+ 			}
+ 			break;
+ 
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -54,6 +54,7 @@
+ #include <vm/vm_kern.h>
+ 
+ #include <sys/kdebug.h>
++extern int proc_selfpid(void);
+ #include <kperf/kperf.h>
+ 
+ #include <kern/policy_internal.h>
+@@ -486,6 +487,21 @@
+ 		ml_set_interrupts_enabled(TRUE);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (PSR64_IS_USER(get_saved_state_cpsr(state)) &&
++        class != ESR_EC_SVC_64 && class != ESR_EC_DABORT_EL0 && class != ESR_EC_IABORT_EL0) {
++        int trace_arm_trap=0;
++        if (PE_parse_boot_argn("ravyn_user_fault", &trace_arm_trap, sizeof(trace_arm_trap)) && trace_arm_trap) {
++            uint32_t instruction=0;
++            (void)copyin(get_saved_state_pc(state),&instruction,sizeof(instruction));
++            kprintf("RAVYN ARM USER TRAP: pid=%d ec=0x%x esr=0x%x pc=0x%llx lr=0x%llx op=0x%x x0=0x%llx x1=0x%llx x8=0x%llx x16=0x%llx\n",
++                proc_selfpid(),class,esr,(uint64_t)get_saved_state_pc(state),
++                (uint64_t)get_saved_state_lr(state),instruction,
++                (uint64_t)get_saved_state_reg(state,0),(uint64_t)get_saved_state_reg(state,1),
++                (uint64_t)get_saved_state_reg(state,8),(uint64_t)get_saved_state_reg(state,16));
++        }
++    }
++#endif
+ 	switch (class) {
+ 	case ESR_EC_SVC_64:
+ 		if (!is_saved_state64(state) || !PSR64_IS_USER(get_saved_state_cpsr(state))) {
+@@ -495,6 +511,17 @@
+ 		handle_svc(state);
+ 		break;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    case 0x1c: { /* FEAT_FPAC: failed pointer authentication. */
++        if (!is_saved_state64(state) || !PSR64_IS_USER(get_saved_state_cpsr(state)))
++            panic_with_thread_kernel_state("Kernel pointer authentication failure", state);
++        mach_exception_data_type_t codes[2] = {
++            KERN_PROTECTION_FAILURE, get_saved_state_pc(state)
++        };
++        exception_triage(EXC_BAD_ACCESS, codes, 2);
++        __builtin_unreachable();
++    }
++#endif
+ 	case ESR_EC_DABORT_EL0:
+ 		handle_abort(state, esr, far, recover, inspect_data_abort, handle_user_abort);
+ 		thread_exception_return();
+@@ -1198,6 +1225,19 @@
+ 		exc |= EXC_PTRAUTH_BIT;
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    int trace_user_fault = 0;
++    if (PE_parse_boot_argn("ravyn_user_fault", &trace_user_fault, sizeof(trace_user_fault)) && trace_user_fault) {
++        uint64_t sctlr;
++        __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(sctlr));
++        kprintf("RAVYN ARM USER CONTROL: sctlr=0x%llx\n", sctlr);
++        kprintf("RAVYN ARM USER ABORT: pid=%d pc=0x%llx lr=0x%llx far=0x%llx esr=0x%x code=%lld\n",
++            proc_selfpid(), (uint64_t)get_saved_state_pc(state),
++            (uint64_t)get_saved_state_lr(state), (uint64_t)fault_addr, esr, codes[0]);
++        for (unsigned int reg=0; reg<10; reg++)
++            kprintf("RAVYN ARM USER REG: x%u=0x%llx\n", reg, (uint64_t)get_saved_state_reg(state,reg));
++    }
++#endif
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -69,6 +69,7 @@
+ #include <kern/kern_types.h>
+ #include <kern/cpu_number.h>
+ #include <kern/mach_loader.h>
++#include <pexpert/pexpert.h>
+ #include <kern/mach_fat.h>
+ #include <kern/kalloc.h>
+ #include <kern/task.h>
+@@ -2778,6 +2779,12 @@
+ 		result->threadstate = myresult->threadstate;
+ 		result->threadstate_sz = myresult->threadstate_sz;
+ 
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++        int trace_arm_dyld=0;
++        if (PE_parse_boot_argn("ravyn_user_fault", &trace_arm_dyld, sizeof(trace_arm_dyld)) && trace_arm_dyld)
++            printf("RAVYN ARM DYLD MAP: header=0x%llx entry=0x%llx slide=0x%llx\n",
++                myresult->mach_header, myresult->entry_point, slide);
++#endif
+ 		result->dynlinker = TRUE;
+ 		result->entry_point = myresult->entry_point;
+ 		result->validentry = myresult->validentry;
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -459,6 +459,12 @@
+ 	__builtin_arm_wsr("pan", 1);
+ #elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* One image supports A53 without PAN and A76 with architectural PAN. */
++    /* The loader sets CNTVOFF=0 and the platform publishes CNTFRQ. Permit
++     * EL0 reads of the counters, while keeping timer programming privileged. */
++    uint64_t ravyn_cntkctl;
++    __asm__ volatile("mrs %0, CNTKCTL_EL1" : "=r"(ravyn_cntkctl));
++    ravyn_cntkctl |= 3;
++    __asm__ volatile("msr CNTKCTL_EL1, %0\n\tisb" :: "r"(ravyn_cntkctl) : "memory");
+     uint64_t ravyn_mmfr1;
+     __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
+     if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
+@@ -586,6 +592,12 @@
+ 	__builtin_arm_wsr("pan", 1);
+ #elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* One image supports A53 without PAN and A76 with architectural PAN. */
++    /* The loader sets CNTVOFF=0 and the platform publishes CNTFRQ. Permit
++     * EL0 reads of the counters, while keeping timer programming privileged. */
++    uint64_t ravyn_cntkctl;
++    __asm__ volatile("mrs %0, CNTKCTL_EL1" : "=r"(ravyn_cntkctl));
++    ravyn_cntkctl |= 3;
++    __asm__ volatile("msr CNTKCTL_EL1, %0\n\tisb" :: "r"(ravyn_cntkctl) : "memory");
+     uint64_t ravyn_mmfr1;
+     __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
+     if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
+@@ -683,6 +695,12 @@
+ 	__builtin_arm_wsr("pan", 1);
+ #elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
+     /* One image supports A53 without PAN and A76 with architectural PAN. */
++    /* The loader sets CNTVOFF=0 and the platform publishes CNTFRQ. Permit
++     * EL0 reads of the counters, while keeping timer programming privileged. */
++    uint64_t ravyn_cntkctl;
++    __asm__ volatile("mrs %0, CNTKCTL_EL1" : "=r"(ravyn_cntkctl));
++    ravyn_cntkctl |= 3;
++    __asm__ volatile("msr CNTKCTL_EL1, %0\n\tisb" :: "r"(ravyn_cntkctl) : "memory");
+     uint64_t ravyn_mmfr1;
+     __asm__ volatile("mrs %0, ID_AA64MMFR1_EL1" : "=r"(ravyn_mmfr1));
+     if (((ravyn_mmfr1 >> 20) & 0xf) != 0)
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -864,7 +864,7 @@
+ 	si->start = 0;
+ 	si->end = 0;
+ 	si->slide = 0;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	si->si_ptrauth = FALSE; /* no pointer authentication by default */
+ #endif /* HAS_APPLE_PAC */
+ 	si->slide_object = NULL;
+@@ -2297,11 +2297,14 @@
+ 	si->start = start;
+ 	si->end = si->start + size;
+ 	si->slide = slide;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	if (sr->sr_cpu_type == CPU_TYPE_ARM64 &&
+ 	    sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E) {
+ 		/* arm64e has pointer authentication */
+ 		si->si_ptrauth = TRUE;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++        printf("RAVYN ARM CACHE: arm64e shared region enables authenticated rebases\n");
++#endif
+ 	}
+ #endif /* HAS_APPLE_PAC */
+ 
+@@ -2640,6 +2643,15 @@
+ 	}
+ 	bzero(si, sizeof(*si));
+ 	si->si_dynamic = TRUE;
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
++    si->si_ptrauth = sr->sr_cpu_type == CPU_TYPE_ARM64 &&
++        sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (si->si_ptrauth)
++        printf("RAVYN ARM CACHE: dynamic arm64e mapping enables authenticated rebases\n");
++#endif
++#endif
++
+ 
+ 	kr = kmem_alloc(kernel_map,
+ 	    (vm_offset_t *)&si->slide_info_entry,
+@@ -3036,6 +3048,10 @@
+ 		uint16_t diversity_data = (uint16_t)(value >> 32);
+ 		bool hasAddressDiversity = (value & (1ULL << 48)) != 0;
+ 		ptrauth_key key = (ptrauth_key)((value >> 49) & 0x3);
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++        uint16_t diversity_data=(uint16_t)(value>>32);
++        bool hasAddressDiversity=(value & (1ULL<<48))!=0;
++        unsigned int key=(unsigned int)((value>>49)&3);
+ #endif /* HAS_APPLE_PAC */
+ 		bool isAuthenticated = (value & (1ULL << 63)) != 0;
+ 
+@@ -3062,6 +3078,18 @@
+ 				 */
+ 				value = (uintptr_t)pmap_sign_user_ptr((void *)value, key, discriminator);
+ 			}
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++            if (si->si_ptrauth) {
++                uint64_t discriminator=diversity_data;
++                if (hasAddressDiversity) {
++                    uintptr_t pageOffset=rebaseLocation-page_content;
++                    discriminator=(((uintptr_t)uservaddr+pageOffset)&0x0000ffffffffffffULL)
++                        | ((uint64_t)diversity_data<<48);
++                }
++                extern boolean_t ravyn_sign_shared_cache_ptr(uint64_t,unsigned,uint64_t,uint64_t*);
++                if (!ravyn_sign_shared_cache_ptr(value,key,discriminator,&value))
++                    return KERN_NOT_SUPPORTED;
++            }
+ #endif /* HAS_APPLE_PAC */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+--- a/osfmk/vm/vm_shared_region.h
++++ b/osfmk/vm/vm_shared_region.h
+@@ -188,7 +188,7 @@
+ 	mach_vm_offset_t        end;
+ 	uint32_t                slide;
+ 	boolean_t               si_dynamic;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	boolean_t               si_ptrauth;
+ #endif /* HAS_APPLE_PAC */
+ 	vm_object_t             slide_object;
+--- a/osfmk/arm/pmap.c
++++ b/osfmk/arm/pmap.c
+@@ -6229,6 +6229,11 @@
+ 			 * We should break out as a consequence of checking pa_valid.
+ 			 */
+ 			//assert(!ARM_PTE_IS_COMPRESSED(spte));
++            /* Empty/compressed entries do not name a physical mapping.
++             * On low-DDR boards PA 0 is valid, so pa_valid(0) cannot serve
++             * as an implicit invalid-PTE check. Keep all PV assertions. */
++            if ((spte & ARM_PTE_TYPE_VALID) != ARM_PTE_TYPE)
++                break;
+ 			pa = pte_to_pa(spte);
+ 			if (!pa_valid(pa)) {
+ #if XNU_MONITOR || HAS_MILD_DSB
+--- a/osfmk/arm/proc_reg.h
++++ b/osfmk/arm/proc_reg.h
+@@ -215,7 +215,9 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+-#define __ARM64_PMAP_SUBPAGE_L1__ 1
++/* macOS arm64e assumes 47-bit pointers when stripping signed metadata.
++ * Native 16 KiB, three-level tables cover 47 bits without a subpage root. */
++#define __ARM_16K_PG__            1
+ #else
+ #error processor not supported
+ #endif

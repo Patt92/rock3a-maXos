@@ -1,0 +1,146 @@
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 219597c..6d968f5 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -172,6 +172,14 @@ static void arm_virt_compat_default_set(MachineClass *mc)
+  * Note that devices should generally be placed at multiples of 0x10000,
+  * to accommodate guests using 64K pages.
+  */
++/* Pi 5 core development model. Non-Pi virtual peripherals remain labelled
++ * as such. No RP1, VideoCore, EEPROM or BCM2712 storage implementation. */
++#define TYPE_RAVYN_PI5_CORE MACHINE_TYPE_NAME("ravyn-pi5-core")
++static bool ravyn_pi5_core(const VirtMachineState *vms)
++{
++    return !strcmp(object_get_typename(OBJECT(vms)), TYPE_RAVYN_PI5_CORE);
++}
++
+ static const MemMapEntry base_memmap[] = {
+     /* Space up to 0x8000000 is reserved for a boot ROM */
+     [VIRT_FLASH] =              {          0, 0x08000000 },
+@@ -1291,7 +1299,7 @@ static void gic_connect_ppis(VirtMachineState *vms)
+ 
+     for (int i = 0; i < smp_cpus; i++) {
+         DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
+-        int intidbase = NUM_IRQS + i * GIC_INTERNAL;
++        int intidbase = (ravyn_pi5_core(vms) ? 480 : NUM_IRQS) + i * GIC_INTERNAL;
+         /*
+          * Mapping from the output timer irq lines from the CPU to the
+          * GIC PPI inputs we use for the virt board.
+@@ -1363,7 +1371,7 @@ static void create_gicv2(VirtMachineState *vms, MemoryRegion *mem)
+      * Note that the num-irq property counts both internal and external
+      * interrupts; there are always 32 of the former (mandated by GIC spec).
+      */
+-    qdev_prop_set_uint32(vms->gic, "num-irq", NUM_IRQS + 32);
++    qdev_prop_set_uint32(vms->gic, "num-irq", ravyn_pi5_core(vms) ? 512 : NUM_IRQS + 32);
+     if (!kvm_irqchip_in_kernel()) {
+         qdev_prop_set_bit(vms->gic, "has-security-extensions", vms->secure);
+         qdev_prop_set_bit(vms->gic, "has-virtualization-extensions", vms->virt);
+@@ -1419,7 +1427,7 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
+      * Note that the num-irq property counts both internal and external
+      * interrupts; there are always 32 of the former (mandated by GIC spec).
+      */
+-    qdev_prop_set_uint32(vms->gic, "num-irq", NUM_IRQS + 32);
++    qdev_prop_set_uint32(vms->gic, "num-irq", ravyn_pi5_core(vms) ? 512 : NUM_IRQS + 32);
+     if (!kvm_irqchip_in_kernel() && !hvf_irqchip_in_kernel()) {
+         qdev_prop_set_bit(vms->gic, "has-security-extensions", vms->secure);
+     }
+@@ -1506,7 +1514,7 @@ static void create_uart(const VirtMachineState *vms, int uart,
+     char *nodename;
+     hwaddr base = vms->memmap[uart].base;
+     hwaddr size = vms->memmap[uart].size;
+-    int irq = vms->irqmap[uart];
++    int irq = (ravyn_pi5_core(vms) && uart == VIRT_UART0) ? 121 : vms->irqmap[uart];
+     const char compat[] = "arm,pl011\0arm,primecell";
+     const char clocknames[] = "uartclk\0apb_pclk";
+     DeviceState *dev = qdev_new(TYPE_PL011);
+@@ -2440,6 +2448,7 @@ void virt_machine_done(Notifier *notifier, void *data)
+                                        vms->memmap[VIRT_PLATFORM_BUS].size,
+                                        vms->irqmap[VIRT_PLATFORM_BUS]);
+     }
++    if (ravyn_pi5_core(vms)) info->dtb_start = 0x02000000;
+     if (arm_load_dtb(info->dtb_start, info, info->dtb_limit, as, ms, cpu) < 0) {
+         exit(1);
+     }
+@@ -2455,6 +2464,8 @@ static uint64_t virt_cpu_mp_affinity(VirtMachineState *vms, int idx)
+ {
+     uint8_t clustersz;
+ 
++    if (ravyn_pi5_core(vms)) return (uint64_t)idx << 8;
++
+     /*
+      * Adjust MPIDR to make TCG consistent (with 64-bit KVM hosts)
+      * and to improve SGI efficiency.
+@@ -2538,6 +2549,21 @@ static void virt_set_memmap(VirtMachineState *vms, int pa_bits)
+         vms->memmap[i] = base_memmap[i];
+     }
+ 
++    if (ravyn_pi5_core(vms)) {
++        /* Move virtual-only devices out of low DDR. Core interfaces use the
++         * physical addresses in Raspberry Pi's bcm2712.dtsi. */
++        for (i = 0; i < ARRAY_SIZE(base_memmap); i++) {
++            if (i != VIRT_MEM) vms->memmap[i].base += 0x1000000000ULL;
++        }
++        vms->memmap[VIRT_MEM].base = 0;
++        vms->memmap[VIRT_CPUPERIPHS] = (MemMapEntry){0x107fff9000ULL, 0x7000};
++        vms->memmap[VIRT_GIC_DIST] = (MemMapEntry){0x107fff9000ULL, 0x1000};
++        vms->memmap[VIRT_GIC_CPU] = (MemMapEntry){0x107fffa000ULL, 0x2000};
++        vms->memmap[VIRT_GIC_HYP] = (MemMapEntry){0x107fffc000ULL, 0x2000};
++        vms->memmap[VIRT_GIC_VCPU] = (MemMapEntry){0x107fffe000ULL, 0x2000};
++        vms->memmap[VIRT_UART0] = (MemMapEntry){0x107d001000ULL, 0x1000};
++    }
++
+     if (ms->ram_slots > ACPI_MAX_RAM_SLOTS) {
+         error_report("unsupported number of memory slots: %"PRIu64,
+                      ms->ram_slots);
+@@ -3039,6 +3065,9 @@ static void machvirt_init(MachineState *machine)
+         }
+ 
+         cpuobj = object_new(possible_cpus->cpus[n].type);
++        if (ravyn_pi5_core(vms))
++            object_property_set_int(cpuobj, "cntfrq", 54000000, &error_fatal);
++
+         object_property_set_int(cpuobj, "mp-affinity",
+                                 possible_cpus->cpus[n].arch_id, NULL);
+ 
+@@ -4435,9 +4464,41 @@ static const TypeInfo virt_machine_info = {
+     },
+ };
+ 
++static const char *ravyn_pi5_default_cpu(const MachineState *ms)
++{
++    return ARM_CPU_TYPE_NAME("cortex-a76");
++}
++static void ravyn_pi5_instance_init(Object *obj)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++    vms->gic_version = VIRT_GIC_VERSION_2;
++    vms->virt = true;
++    vms->highmem_ecam = false;
++    vms->highmem_mmio = false;
++    vms->highmem_redists = false;
++    vms->msi_controller = VIRT_MSI_CTRL_NONE;
++}
++static void ravyn_pi5_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    mc->desc = "Ravyn Pi5 core development (A76/GICv2/UART10; no RP1/GPU)";
++    mc->get_default_cpu_type = ravyn_pi5_default_cpu;
++    mc->default_ram_size = 8 * GiB;
++    mc->max_cpus = 4;
++    mc->default_cpus = 4;
++}
++static const TypeInfo ravyn_pi5_info = {
++    .name = TYPE_RAVYN_PI5_CORE,
++    .parent = TYPE_VIRT_MACHINE,
++    .class_init = ravyn_pi5_class_init,
++    .instance_init = ravyn_pi5_instance_init,
++    .interfaces = arm_aarch64_machine_interfaces,
++};
++
+ static void machvirt_machine_init(void)
+ {
+     type_register_static(&virt_machine_info);
++    type_register_static(&ravyn_pi5_info);
+ }
+ type_init(machvirt_machine_init);
+ 

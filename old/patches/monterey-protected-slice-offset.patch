@@ -1,0 +1,50 @@
+--- a/Kernel/xnu/bsd/kern/mach_loader.c
++++ b/Kernel/xnu/bsd/kern/mach_loader.c
+@@ -1494,28 +1494,38 @@
+ 	vm_map_size_t   map_size)
+ {
+ 	kern_return_t   kr;
++	uint64_t        slice_off;
+ 
+ 	/*
+ 	 * The first APPLE_UNPROTECTED_HEADER_SIZE bytes (from offset 0 of
+ 	 * this part of a Universal binary) are not protected...
+ 	 * The rest needs to be "transformed".
+ 	 */
+-	if (file_off <= APPLE_UNPROTECTED_HEADER_SIZE &&
+-	    file_off + file_size <= APPLE_UNPROTECTED_HEADER_SIZE) {
++	slice_off = file_off - macho_offset;
++	if (slice_off <= APPLE_UNPROTECTED_HEADER_SIZE &&
++	    slice_off + file_size <= APPLE_UNPROTECTED_HEADER_SIZE) {
+ 		/* it's all unprotected, nothing to do... */
+ 		kr = KERN_SUCCESS;
+ 	} else {
+-		if (file_off <= APPLE_UNPROTECTED_HEADER_SIZE) {
++		if (slice_off <= APPLE_UNPROTECTED_HEADER_SIZE) {
+ 			/*
+ 			 * We start mapping in the unprotected area.
+ 			 * Skip the unprotected part...
+ 			 */
+-			vm_map_offset_t delta;
+-
+-			delta = APPLE_UNPROTECTED_HEADER_SIZE;
+-			delta -= file_off;
+-			map_addr += delta;
+-			map_size -= delta;
++			uint64_t delta_file;
++			vm_map_offset_t delta_map;
++
++			delta_file = (uint64_t)APPLE_UNPROTECTED_HEADER_SIZE;
++			delta_file -= slice_off;
++			if (os_convert_overflow(delta_file, &delta_map)) {
++				return LOAD_BADMACHO;
++			}
++			if (os_add_overflow(map_addr, delta_map, &map_addr)) {
++				return LOAD_BADMACHO;
++			}
++			if (os_sub_overflow(map_size, delta_map, &map_size)) {
++				return LOAD_BADMACHO;
++			}
+ 		}
+ 		/* ... transform the rest of the mapping. */
+ 		struct pager_crypt_info crypt_info;

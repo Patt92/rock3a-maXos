@@ -1,0 +1,35 @@
+typedef unsigned long CFTypeID; typedef long CFIndex;
+typedef const void *CFTypeRef; typedef const void *CFStringRef; typedef const void *CFArrayRef; typedef const void *CFDictionaryRef;
+typedef unsigned char Boolean; typedef struct { long location; long length; } CFRange;
+typedef void (*CFDictionaryApplierFunction)(const void *,const void *,void *);
+typedef struct { const void *replacement; const void *replacee; } interpose_t;
+typedef struct { const void *ptr; char node[96]; } item_t;
+extern long write(int,const void *,unsigned long); extern int snprintf(char *,unsigned long,const char *,...); extern char *getenv(const char *);
+extern CFTypeRef CFDictionaryGetValue(CFDictionaryRef,const void *); extern Boolean CFDictionaryGetValueIfPresent(CFDictionaryRef,const void *,const void **); extern void CFDictionaryApplyFunction(CFDictionaryRef,CFDictionaryApplierFunction,void *);
+extern CFIndex CFArrayGetCount(CFArrayRef); extern CFTypeRef CFArrayGetValueAtIndex(CFArrayRef,CFIndex); extern void CFArrayGetValues(CFArrayRef,CFRange,const void **);
+static CFTypeRef (*real_get)(CFDictionaryRef,const void *); static Boolean (*real_present)(CFDictionaryRef,const void *,const void **); static void (*real_apply)(CFDictionaryRef,CFDictionaryApplierFunction,void *);
+static CFIndex (*real_count)(CFArrayRef); static CFTypeRef (*real_array_value)(CFArrayRef,CFIndex); static void (*real_array_values)(CFArrayRef,CFRange,const void **);
+static CFTypeID (*real_typeid)(CFTypeRef); static CFTypeID (*real_stringtype)(void); static CFTypeID (*real_arraytype)(void); static Boolean (*real_stringget)(CFStringRef,char *,CFIndex,unsigned int);
+#define MAX_MAP 256
+static item_t nodes[MAX_MAP], sessions[MAX_MAP], items[MAX_MAP]; static unsigned nn,ns,ni; static __thread int in_probe;
+#define UTF8_ENCODING 0x08000100U
+static unsigned long long parseptr(const char *s){unsigned long long v=0;if(!s)return 0;if(s[0]=='0'&&(s[1]=='x'||s[1]=='X'))s+=2;for(;*s;s++){unsigned d;if(*s>='0'&&*s<='9')d=*s-'0';else if(*s>='a'&&*s<='f')d=*s-'a'+10;else if(*s>='A'&&*s<='F')d=*s-'A'+10;else break;v=(v<<4)|d;}return v;}
+static int eq(const char *a,const char *b){while(*a&&*a==*b){++a;++b;}return *a==*b;}
+static int key_name(const void *key,char *out,unsigned long cap){out[0]=0;if(!key||!real_typeid||!real_stringtype||!real_stringget)return 0;if(real_typeid(key)!=real_stringtype())return 0;return real_stringget((CFStringRef)key,out,(CFIndex)cap,UTF8_ENCODING);}
+static void put(item_t *a,unsigned *n,const void *p,const char *name){if(!p||!name||!name[0])return;for(unsigned i=0;i<*n;i++)if(a[i].ptr==p){snprintf(a[i].node,sizeof(a[i].node),"%s",name);return;}if(*n<MAX_MAP){a[*n].ptr=p;snprintf(a[*n].node,sizeof(a[*n].node),"%s",name);(*n)++;}}
+static const char *get(item_t *a,unsigned n,const void *p){for(unsigned i=0;i<n;i++)if(a[i].ptr==p)return a[i].node;return "?";}
+static void log_lookup(const char *api,const void *dict,const void *key,const void *value){char k[80],vtext[96]="",line[384];if(!key_name(key,k,sizeof(k)))return;if(!eq(k,"modules")&&!eq(k,"session")&&!eq(k,"module")&&!eq(k,"node name"))return;CFTypeID vt=value&&real_typeid?real_typeid(value):0;if(value&&real_stringtype&&vt==real_stringtype()&&real_stringget)(void)real_stringget((CFStringRef)value,vtext,sizeof(vtext),UTF8_ENCODING);
+ if(eq(k,"node name")&&vtext[0])put(nodes,&nn,dict,vtext);
+ const char *node=eq(k,"modules")?get(nodes,nn,dict):(eq(k,"session")?get(sessions,ns,dict):(eq(k,"module")?get(items,ni,dict):get(nodes,nn,dict)));
+ if(eq(k,"modules")&&value)put(sessions,&ns,value,node);
+ if(eq(k,"session")&&value&&real_arraytype&&vt==real_arraytype())put(items,&ni,value,node);
+ int n=snprintf(line,sizeof(line),"ODPROBE7 %s key=%s node=%s dict=%p value=%p type=%lu text=%s\n",api,k,node,dict,value,vt,vtext);if(n>0)(void)write(2,line,(unsigned long)n);}
+static CFTypeRef probe_get(CFDictionaryRef d,const void *k){if(!real_get)return 0;if(in_probe)return real_get(d,k);in_probe=1;CFTypeRef v=real_get(d,k);in_probe=0;in_probe=1;log_lookup("GetValue",d,k,v);in_probe=0;return v;}
+static Boolean probe_present(CFDictionaryRef d,const void *k,const void **out){if(!real_present)return 0;if(in_probe)return real_present(d,k,out);in_probe=1;const void *v=0;Boolean f=real_present(d,k,&v);in_probe=0;if(out)*out=f?v:0;in_probe=1;log_lookup("GetValueIfPresent",d,k,f?v:0);in_probe=0;return f;}
+static void probe_apply_cb(const void *k,const void *v,void *ctx){typedef struct {CFDictionaryApplierFunction fn;void *ctx;} actx;actx *a=(actx *)ctx;if(a&&a->fn)a->fn(k,v,a->ctx);}
+static void probe_apply(CFDictionaryRef d,CFDictionaryApplierFunction cb,void *ctx){if(!real_apply)return;struct {CFDictionaryApplierFunction fn;void *ctx;} a={cb,ctx};real_apply(d,probe_apply_cb,&a);}
+static CFIndex probe_count(CFArrayRef a){return real_count?real_count(a):-1;}
+static CFTypeRef probe_array(CFArrayRef a,CFIndex i){return real_array_value?real_array_value(a,i):0;}
+static void probe_array_values(CFArrayRef a,CFRange r,const void **v){if(!real_array_values)return;real_array_values(a,r,v);if(!v)return;const char *node=get(items,ni,a);if(eq(node,"?"))return;long n=r.length;if(n>64)n=64;for(long i=0;i<n;i++){char b[256];const void *x=v[i];put(items,&ni,x,node);int m=snprintf(b,sizeof(b),"ODPROBE7 SessionArray node=%s range=%ld:%ld item=%ld value=%p type=%lu\n",node,r.location,r.length,i,x,x&&real_typeid?real_typeid(x):0);if(m>0)(void)write(2,b,(unsigned long)m);}}
+__attribute__((constructor)) static void init_probe(void){real_get=(CFTypeRef (*)(CFDictionaryRef,const void *))parseptr(getenv("ODP_CF_GET"));real_present=(Boolean (*)(CFDictionaryRef,const void *,const void **))parseptr(getenv("ODP_CF_PRESENT"));real_apply=(void (*)(CFDictionaryRef,CFDictionaryApplierFunction,void *))parseptr(getenv("ODP_CF_APPLY"));real_typeid=(CFTypeID (*)(CFTypeRef))parseptr(getenv("ODP_CF_TYPEID"));real_stringtype=(CFTypeID (*)(void))parseptr(getenv("ODP_CF_STRINGTYPE"));real_arraytype=(CFTypeID (*)(void))parseptr(getenv("ODP_CF_ARRAYTYPE"));real_stringget=(Boolean (*)(CFStringRef,char *,CFIndex,unsigned int))parseptr(getenv("ODP_CF_STRINGGET"));real_count=(CFIndex (*)(CFArrayRef))parseptr(getenv("ODP_CF_ARRAYCOUNT"));real_array_value=(CFTypeRef (*)(CFArrayRef,CFIndex))parseptr(getenv("ODP_CF_ARRAYVALUE"));real_array_values=(void (*)(CFArrayRef,CFRange,const void **))parseptr(getenv("ODP_CF_ARRAYVALUES"));char b[128];int n=snprintf(b,sizeof(b),"ODPROBE7_READY get=%p typeid=%p arrays=%p\n",real_get,real_typeid,real_array_values);if(n>0)(void)write(2,b,(unsigned long)n);}
+__attribute__((used,section("__DATA,__interpose"))) static const interpose_t interposers[]={{(const void *)probe_get,(const void *)CFDictionaryGetValue},{(const void *)probe_present,(const void *)CFDictionaryGetValueIfPresent},{(const void *)probe_apply,(const void *)CFDictionaryApplyFunction},{(const void *)probe_count,(const void *)CFArrayGetCount},{(const void *)probe_array,(const void *)CFArrayGetValueAtIndex},{(const void *)probe_array_values,(const void *)CFArrayGetValues}};

@@ -1,0 +1,241 @@
+--- a/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -13,6 +13,20 @@
+ extern uint64_t proc_uniqueid(proc_t);
+ extern int proc_pidversion(proc_t);
+ extern int mac_schedule_telemetry(void);
++
++typedef int (*lab_syscall_filter_fn)(proc_t,int);
++typedef int (*lab_kobject_filter_fn)(proc_t,int,int);
++struct lab_syscall_filter_callbacks {
++ int version;
++ lab_syscall_filter_fn const unix_filter_cbfunc;
++ lab_syscall_filter_fn const mach_filter_cbfunc;
++ lab_kobject_filter_fn const kobj_filter_cbfunc;
++};
++extern int proc_set_syscall_filter_callbacks(struct lab_syscall_filter_callbacks *);
++extern int proc_set_syscall_filter_index(int,int,int);
++extern size_t proc_get_syscall_filter_mask_size(int);
++extern int proc_set_syscall_filter_mask(proc_t,int,unsigned char *,size_t);
++
+ }
+ class RavynMacPolicyProbe : public IOService {
+     OSDeclareDefaultStructors(RavynMacPolicyProbe)
+@@ -246,6 +260,78 @@
+  IOLog("RAVYN-MACV80_TELEMETRY error=%d length=%llu valid=%d frames=%u\n",error,(unsigned long long)length,valid,frames);
+ }
+ 
++
++static_assert(sizeof(lab_syscall_filter_callbacks)==32,"pinned callback descriptor size");
++static_assert(__builtin_offsetof(lab_syscall_filter_callbacks,mach_filter_cbfunc)==16,"pinned MACH callback offset");
++static_assert(__builtin_offsetof(lab_syscall_filter_callbacks,kobj_filter_cbfunc)==24,"pinned KOBJ callback offset");
++static unsigned char mach_filter_mask[16],kobj_filter_mask[512];
++static volatile SInt32 filter_gate,filter_mach_evals,filter_kobj_evals;
++static int filter_setup_checks,filter_setup_failures;
++static size_t filter_mach_count,filter_kobj_count;
++static void setup_check(bool ok){filter_setup_checks++;filter_setup_failures+=!ok;}
++static int evaluate_mach(proc_t p,int number){
++ if(!target(p))return KERN_SUCCESS;
++ OSIncrementAtomic(&filter_mach_evals);int result=OSAddAtomic(0,&filter_gate)?KERN_NO_ACCESS:KERN_SUCCESS;
++ IOLog("RAVYN-FILTER_MACH number=%d result=%d\n",number,result);return result;
++}
++static int evaluate_kobj(proc_t p,int message,int index){
++ if(!target(p))return KERN_SUCCESS;
++ OSIncrementAtomic(&filter_kobj_evals);int result=OSAddAtomic(0,&filter_gate)?KERN_NO_ACCESS:KERN_SUCCESS;
++ IOLog("RAVYN-FILTER_KOBJ message=%d index=%d result=%d\n",message,index,result);return result;
++}
++static void filter_setup(void){
++ filter_mach_count=proc_get_syscall_filter_mask_size(1);
++ filter_kobj_count=proc_get_syscall_filter_mask_size(2);
++ setup_check(filter_mach_count==128);setup_check(filter_kobj_count>0&&filter_kobj_count<=sizeof(kobj_filter_mask)*8);
++ setup_check(proc_get_syscall_filter_mask_size(-1)==0);
++ setup_check(proc_set_syscall_filter_callbacks(NULL)==EINVAL);
++ lab_syscall_filter_callbacks badversion={99,NULL,evaluate_mach,evaluate_kobj};
++ setup_check(proc_set_syscall_filter_callbacks(&badversion)==EINVAL);
++ lab_syscall_filter_callbacks unsupported={1,evaluate_mach,NULL,NULL};
++ setup_check(proc_set_syscall_filter_callbacks(&unsupported)==ENOTSUP);
++ lab_syscall_filter_callbacks empty={1,NULL,NULL,NULL};
++ setup_check(proc_set_syscall_filter_callbacks(&empty)==0);
++ lab_syscall_filter_callbacks first={1,NULL,NULL,evaluate_kobj};
++ setup_check(proc_set_syscall_filter_callbacks(&first)==0);
++ lab_syscall_filter_callbacks partial={1,NULL,evaluate_mach,evaluate_kobj};
++ setup_check(proc_set_syscall_filter_callbacks(&partial)==EPERM);
++ lab_syscall_filter_callbacks second={1,NULL,evaluate_mach,NULL};
++ setup_check(proc_set_syscall_filter_callbacks(&second)==0);
++ setup_check(proc_set_syscall_filter_callbacks(&second)==EPERM);
++ setup_check(proc_set_syscall_filter_index(0,200,7)==EINVAL);
++ setup_check(proc_set_syscall_filter_index(2,200,-1)==EINVAL);
++ setup_check(proc_set_syscall_filter_index(2,200,(int)filter_kobj_count)==EINVAL);
++ setup_check(proc_set_syscall_filter_index(2,0x7fffffff,7)==ENOENT);
++ setup_check(proc_set_syscall_filter_index(2,200,7)==0);
++ memset(mach_filter_mask,0xff,sizeof(mach_filter_mask));
++ mach_filter_mask[33>>3]&=~(1U<<(33&7));mach_filter_mask[29>>3]&=~(1U<<(29&7));
++ memset(kobj_filter_mask,0xff,sizeof(kobj_filter_mask));kobj_filter_mask[7>>3]&=~(1U<<(7&7));
++ IOLog("RAVYN-FILTER_SETUP checks=%d failures=%d mach_count=%llu kobj_count=%llu\n",filter_setup_checks,filter_setup_failures,(unsigned long long)filter_mach_count,(unsigned long long)filter_kobj_count);
++}
++static int filter_command(proc_t p,int callnum,user_addr_t arg){
++ if(callnum==730||callnum==739){
++  SInt32 results[8]={filter_setup_checks,filter_setup_failures,(SInt32)filter_mach_count,(SInt32)filter_kobj_count,OSAddAtomic(0,&filter_mach_evals),OSAddAtomic(0,&filter_kobj_evals),OSAddAtomic(0,&filter_gate),0};
++  return copyout(results,arg,sizeof(results));
++ }
++ if(callnum==731)return proc_set_syscall_filter_mask(p,1,mach_filter_mask,filter_mach_count);
++ if(callnum==732)return proc_set_syscall_filter_mask(p,1,NULL,0);
++ if(callnum==733)return proc_set_syscall_filter_mask(p,2,kobj_filter_mask,filter_kobj_count);
++ if(callnum==734)return proc_set_syscall_filter_mask(p,2,NULL,0);
++ if(callnum==735){OSAddAtomic(1-OSAddAtomic(0,&filter_gate),&filter_gate);return 0;}
++ if(callnum==736){OSAddAtomic(-OSAddAtomic(0,&filter_gate),&filter_gate);return 0;}
++ if(callnum==737){kobj_filter_mask[0]|=0x80;return 0;}
++ if(callnum==738){kobj_filter_mask[0]&=0x7f;return 0;}
++ if(callnum==740){
++  setup_check(proc_set_syscall_filter_mask(p,1,mach_filter_mask,filter_mach_count-1)==EINVAL);
++  setup_check(proc_set_syscall_filter_mask(p,2,kobj_filter_mask,filter_kobj_count+1)==EINVAL);
++  setup_check(proc_set_syscall_filter_mask(p,99,mach_filter_mask,filter_mach_count)==EINVAL);
++  setup_check(proc_set_syscall_filter_mask(NULL,1,mach_filter_mask,filter_mach_count)==EINVAL);
++  return filter_setup_failures?EINVAL:0;
++ }
++ if(callnum==741){mach_filter_mask[29>>3]|=1U<<(29&7);return 0;}
++ return ENOTSUP;
++}
++
+ static volatile SInt32 syscall_effects;
+ static int modern_mac_syscall(struct proc *p,const char *policy,int callnum) {
+     if(!target(p))return 0;
+@@ -255,6 +341,7 @@
+ }
+ static int legacy_policy_syscall(struct proc *p,int callnum,user_addr_t arg) {
+     if(!target(p))return EPERM;
++    if(callnum>=730&&callnum<=741)return filter_command(p,callnum,arg);
+     if(callnum==720){telemetry_expected_unique=proc_uniqueid(p);telemetry_expected_pid=proc_pid(p);return mac_schedule_telemetry();}
+     if(callnum==721){SInt32 results[4]={OSAddAtomic(0,&telemetry_callbacks),OSAddAtomic(0,&telemetry_valid),OSAddAtomic(0,&telemetry_errors),OSAddAtomic(0,&telemetry_frames)};return copyout(results,arg,sizeof(results));}
+ 
+@@ -303,6 +390,7 @@
+         if(legacy_loaded){mac_policy_unregister(legacy_handle);legacy_loaded=false;}
+         IOLog("RAVYN-MACV80_SETUP_FAILED\n");return false;
+     }
++    filter_setup();
+     registerService();return true;
+ }
+ void RavynMacPolicyProbe::stop(IOService *provider) {
+--- a/tools/mac-v80-probe.c
++++ b/tools/mac-v80-probe.c
+@@ -4,6 +4,7 @@
+ #include <sys/quota.h>
+ #include <sys/fcntl.h>
+ #include <sys/stat.h>
++#include <sys/wait.h>
+ #include <mach/mach.h>
+ #include <dlfcn.h>
+ /* Exact user IOKitLib prototypes from pinned Kernel/IOKitUser/IOKitLib.h.
+@@ -50,7 +51,17 @@
+  __asm__ volatile("" : : "r"(keep) : "memory");return rc;
+ }
+ 
+-int main(void){
++
++static uint32_t raw_mach_trap(unsigned number,uintptr_t arg){
++ register uint64_t result __asm__("rax")=UINT64_C(0x1000000)|number;
++ __asm__ volatile("syscall":"+a"(result):"D"(arg):"rcx","r11","memory","cc");
++ return (uint32_t)result;
++}
++static int filter_cmd(int number,void *arg){errno=0;return (int)syscall(SYS___mac_syscall,"ravyn_v80_lab_legacy",number,arg);}
++
++int main(int argc,char **argv){
++ if(argc>1&&strcmp(argv[1],"--filter-exec-child")==0){return raw_mach_trap(33,0)==KERN_NO_ACCESS?0:91;}
++
+  setvbuf(stdout,0,_IONBF,0);signal(SIGUSR1,received);signal(SIGUSR2,received);signal(SIGWINCH,received);
+  int failures=0,checks=0,rc,error,pass;
+  errno=0;rc=kill(getpid(),SIGUSR1);error=errno;usleep(100000);
+@@ -182,5 +193,74 @@
+  opcheck("telemetry_over128_frames",rc==0&&tel[0]>before&&tel[1]==tel[0]&&tel[2]==0&&tel[3]>128,rc,errno,&checks,&failures);
+  printf("MACV80_OBSERVE telemetry callbacks=%d valid=%d errors=%d maxframes=%d\n",tel[0],tel[1],tel[2],tel[3]);
+ 
++
++ int filter_stats[8]={0};
++ rc=filter_cmd(730,filter_stats);
++ opcheck("filter_registration_transaction",rc==0&&filter_stats[0]>=16&&filter_stats[1]==0&&filter_stats[2]==128&&filter_stats[3]>0,rc,errno,&checks,&failures);
++ printf("MACV80_OBSERVE filter_setup checks=%d failures=%d mach_count=%d kobj_count=%d\n",filter_stats[0],filter_stats[1],filter_stats[2],filter_stats[3]);
++ rc=filter_cmd(740,0);
++ opcheck("filter_invalid_masks_rejected",rc==0,rc,errno,&checks,&failures);
++ semaphore_t sem=MACH_PORT_NULL;kr=semaphore_create(mach_task_self(),&sem,SYNC_POLICY_FIFO,0);
++ opcheck("filter_semaphore_fixture",kr==KERN_SUCCESS,kr,0,&checks,&failures);
++ rc=filter_cmd(731,0);opcheck("filter_mach_install",rc==0,rc,errno,&checks,&failures);
++ (void)filter_cmd(735,0);
++ uint32_t traprc=raw_mach_trap(33,sem);
++ opcheck("filter_mach_status_deny",traprc==KERN_NO_ACCESS,traprc,0,&checks,&failures);
++ mach_timespec_t zero={0,0};kr=semaphore_timedwait(sem,zero);
++ opcheck("filter_denied_signal_no_effect",kr==KERN_OPERATION_TIMED_OUT,kr,0,&checks,&failures);
++ traprc=raw_mach_trap(29,0);
++ opcheck("filter_port_trap_deny_null",traprc==MACH_PORT_NULL,traprc,0,&checks,&failures);
++ if(MACH_PORT_VALID(traprc))mach_port_deallocate(mach_task_self(),traprc);
++ (void)filter_cmd(736,0);
++ traprc=raw_mach_trap(33,sem);
++ opcheck("filter_mach_status_allow",traprc==KERN_SUCCESS,traprc,0,&checks,&failures);
++ kr=semaphore_timedwait(sem,zero);
++ opcheck("filter_allowed_signal_real_effect",kr==KERN_SUCCESS,kr,0,&checks,&failures);
++ traprc=raw_mach_trap(29,0);
++ opcheck("filter_port_trap_allow",MACH_PORT_VALID(traprc),traprc,0,&checks,&failures);
++ if(MACH_PORT_VALID(traprc))mach_port_deallocate(mach_task_self(),traprc);
++ (void)filter_cmd(735,0);(void)filter_cmd(741,0);
++ (void)filter_cmd(739,filter_stats);int mach_evals_before=filter_stats[4];
++ traprc=raw_mach_trap(29,0);
++ (void)filter_cmd(739,filter_stats);
++ opcheck("filter_mach_fast_allow_bit",MACH_PORT_VALID(traprc)&&filter_stats[4]==mach_evals_before,traprc,0,&checks,&failures);
++ if(MACH_PORT_VALID(traprc))mach_port_deallocate(mach_task_self(),traprc);
++ pid_t child=fork();int child_status=-1;
++ if(child==0)_exit(raw_mach_trap(33,0)==KERN_NO_ACCESS?0:92);
++ pid_t waited=child>0?waitpid(child,&child_status,0):-1;
++ opcheck("filter_fork_inherits_mask",waited==child&&child>0&&WIFEXITED(child_status)&&WEXITSTATUS(child_status)==0,child_status,0,&checks,&failures);
++ child=fork();child_status=-1;
++ if(child==0){execl(argv[0],argv[0],"--filter-exec-child",(char *)0);_exit(127);}
++ waited=child>0?waitpid(child,&child_status,0):-1;
++ opcheck("filter_exec_inherits_mask",waited==child&&child>0&&WIFEXITED(child_status)&&WEXITSTATUS(child_status)==0,child_status,0,&checks,&failures);
++ rc=filter_cmd(732,0);opcheck("filter_mach_clear",rc==0,rc,errno,&checks,&failures);
++ if(MACH_PORT_VALID(sem))semaphore_destroy(mach_task_self(),sem);
++ mach_port_t host=mach_host_self();
++ rc=filter_cmd(733,0);opcheck("filter_kobj_install",rc==0,rc,errno,&checks,&failures);
++ host_basic_info_data_t basic,untouched;memset(&basic,0xa5,sizeof(basic));memcpy(&untouched,&basic,sizeof(basic));
++ mach_msg_type_number_t info_count=HOST_BASIC_INFO_COUNT;
++ kr=host_info(host,HOST_BASIC_INFO,(host_info_t)&basic,&info_count);
++ opcheck("filter_kobj_deny_preserves_output",kr==KERN_NO_ACCESS&&memcmp(&basic,&untouched,sizeof(basic))==0,kr,0,&checks,&failures);
++ (void)filter_cmd(736,0);memset(&basic,0,sizeof(basic));info_count=HOST_BASIC_INFO_COUNT;
++ kr=host_info(host,HOST_BASIC_INFO,(host_info_t)&basic,&info_count);
++ opcheck("filter_kobj_allow_real_reply",kr==KERN_SUCCESS&&basic.max_cpus>=1,kr,0,&checks,&failures);
++ (void)filter_cmd(735,0);(void)filter_cmd(737,0);
++ (void)filter_cmd(739,filter_stats);int kobj_evals_before=filter_stats[5];
++ info_count=HOST_BASIC_INFO_COUNT;kr=host_info(host,HOST_BASIC_INFO,(host_info_t)&basic,&info_count);
++ (void)filter_cmd(739,filter_stats);
++ opcheck("filter_kobj_fast_allow_bit",kr==KERN_SUCCESS&&filter_stats[5]==kobj_evals_before,kr,0,&checks,&failures);
++ (void)filter_cmd(738,0);
++ kernel_version_t version;memset(version,0xa5,sizeof(version));
++ kr=host_kernel_version(host,version);
++ opcheck("filter_unmapped_kobj_fails_closed",kr==KERN_NO_ACCESS,kr,0,&checks,&failures);
++ rc=filter_cmd(734,0);opcheck("filter_kobj_clear",rc==0,rc,errno,&checks,&failures);
++ info_count=HOST_BASIC_INFO_COUNT;kr=host_info(host,HOST_BASIC_INFO,(host_info_t)&basic,&info_count);
++ opcheck("filter_clear_restores_default",kr==KERN_SUCCESS,kr,0,&checks,&failures);
++ (void)filter_cmd(739,filter_stats);
++ opcheck("filter_callbacks_observed",filter_stats[4]>=5&&filter_stats[5]>=2&&filter_stats[1]==0,filter_stats[4],filter_stats[5],&checks,&failures);
++ printf("MACV80_OBSERVE filter_final setup=%d failures=%d mach_evals=%d kobj_evals=%d\n",filter_stats[0],filter_stats[1],filter_stats[4],filter_stats[5]);
++ if(MACH_PORT_VALID(host))mach_port_deallocate(mach_task_self(),host);
++ (void)filter_cmd(732,0);(void)filter_cmd(734,0);(void)filter_cmd(736,0);
++
+  printf("MACV80_RESULT checks=%d failures=%d\n",checks,failures);return failures?1:0;
+ }
+--- a/tools/prelink-drivers.py
++++ b/tools/prelink-drivers.py
+@@ -17,6 +17,7 @@
+ parser.add_argument("--apple-acpi", action="store_true")
+ parser.add_argument("--apple-keystore", action="store_true")
+ parser.add_argument("--mac-v80-probe", action="store_true", help="Include explicit version80 policy ABI lab driver and implemented registration KPI")
++parser.add_argument("--monterey-mach-filter", action="store_true", help="Expose implemented Mach/KOBJ filter registration and index KPIs")
+ parser.add_argument("--monterey-proc-ident", action="store_true", help="Export implemented Monterey process-identity KPIs through legacy interfaces")
+ parser.add_argument("--kernel",type=Path,default=root/"images/demo-kernel-bare.macho")
+ parser.add_argument("--cache-name")
+@@ -58,6 +59,8 @@
+         destination.parent.mkdir(exist_ok=True)
+         names = []
+         if info["CFBundleIdentifier"] == "com.apple.kpi.private":
++            if options.monterey_mach_filter:
++                names += ["_proc_set_syscall_filter_callbacks", "_proc_set_syscall_filter_index"]
+             if options.apple_security or options.apple_corecrypto:
+                 names += ["_pmap_in_ppl", "_pmap_claim_reserved_ppl_page", "_pmap_free_reserved_ppl_page"]
+             if options.monterey_proc_ident:

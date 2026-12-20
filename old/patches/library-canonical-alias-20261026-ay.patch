@@ -1,0 +1,68 @@
+--- a/Kernel/xnu/bsd/kern/bsd_init.c
++++ b/Kernel/xnu/bsd/kern/bsd_init.c
+@@ -461,7 +461,8 @@
+ 
+ #if CONFIG_FIRMLINKS
+ static void
+-ravyn_register_private_path_alias(vfs_context_t ctx)
++ravyn_register_symlink_path_alias(vfs_context_t ctx, const char *source_path,
++    const char *target_path, const char *label)
+ {
+     vnode_t source = NULLVP;
+     vnode_t target = NULLVP;
+@@ -469,7 +470,7 @@
+     char after[MAXPATHLEN] = "";
+     int source_type = -1;
+     int target_type = -1;
+-    int source_error = vnode_lookup("/private", VNODE_LOOKUP_NOFOLLOW,
++    int source_error = vnode_lookup(source_path, VNODE_LOOKUP_NOFOLLOW,
+         &source, ctx);
+     int target_error = 0;
+     int before_error = 0;
+@@ -478,7 +479,7 @@
+     int pathlen;
+ 
+     if (source_error == 0) {
+-        target_error = vnode_lookup("/System/Volumes/Data/private", 0,
++        target_error = vnode_lookup(target_path, 0,
+             &target, ctx);
+     }
+     if (source_error == 0 && target_error == 0) {
+@@ -486,7 +487,8 @@
+         target_type = vnode_vtype(target);
+         pathlen = sizeof(before);
+         before_error = vn_getpath(target, before, &pathlen);
+-        if (source_type != VLNK || target_type != VDIR) {
++        if (source_type != VLNK || target_type != VDIR ||
++            vnode_mount(source) != vnode_mount(target)) {
+             set_error = EINVAL;
+         } else {
+             set_error = vnode_setasfirmlink(source, target);
+@@ -496,8 +498,8 @@
+             after_error = vn_getpath(target, after, &pathlen);
+         }
+     }
+-    printf("RAVYN-PRIVATE-ALIAS source_error=%d target_error=%d source_type=%d target_type=%d same_mount=%d before_error=%d before=%s set_error=%d after_error=%d after=%s\n",
+-        source_error, target_error, source_type, target_type,
++    printf("%s source_error=%d target_error=%d source_type=%d target_type=%d same_mount=%d before_error=%d before=%s set_error=%d after_error=%d after=%s\n",
++        label, source_error, target_error, source_type, target_type,
+         source != NULLVP && target != NULLVP &&
+         vnode_mount(source) == vnode_mount(target),
+         before_error, before, set_error, after_error, after);
+@@ -1067,7 +1069,15 @@
+ 	filedesc0.fd_cdir = rootvnode;
+ 
+ #if CONFIG_FIRMLINKS
+-    ravyn_register_private_path_alias((vfs_context_t)&context);
++    /* HFS staging uses symlinks for Data aliases. Register their real vnode
++     * relationship so reverse path queries retain the system namespace.
++     * In particular, Security identifies system keychains by /Library/Keychains.
++     * This is path identity only; it does not provide APFS volume semantics.
++     */
++    ravyn_register_symlink_path_alias((vfs_context_t)&context,
++        "/private", "/System/Volumes/Data/private", "RAVYN-PRIVATE-ALIAS");
++    ravyn_register_symlink_path_alias((vfs_context_t)&context,
++        "/Library", "/System/Volumes/Data/Library", "RAVYN-LIBRARY-ALIAS");
+ #endif
+ 
+ #if CONFIG_NETBOOT

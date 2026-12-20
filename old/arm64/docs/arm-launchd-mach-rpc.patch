@@ -1,0 +1,163 @@
+--- a/osfmk/mach/task.defs
++++ b/osfmk/mach/task.defs
+@@ -72,6 +72,12 @@
+ #include <mach/mach_types.defs>
+ #include <mach_debug/mach_debug_types.defs>
+ 
++#if !KERNEL && !LIBSYSCALL_INTERFACE
++#define PREFIX(NAME) _kernelrpc_ ## NAME
++#else
++#define PREFIX(NAME) NAME
++#endif
++
+ /*
+  *	Create a new task with an empty set of IPC rights,
+  *	and having an address space constructed from the
+@@ -523,8 +529,15 @@
+ 		uid		: suid_cred_uid_t;
+ 	out	delegation	: suid_cred_t);
+ 
+-/* Wire slots 3455 (mach_task_is_self), 3456 (dyld notify register). */
++/* Big Sur wire slot 3455: mach_task_is_self. */
++#if KERNEL || (!KERNEL && !LIBSYSCALL_INTERFACE)
++routine PREFIX(mach_task_is_self)(
++        task            : task_name_t;
++    out is_self         : boolean_t);
++#else
+ skip;
++#endif
++/* Preserve Big Sur wire slot 3456: dyld process-info notification. */
+ skip;
+ routine task_create_identity_token(task: task_t; out token: task_id_token_t);
+ routine task_identity_token_get_task_port(token: task_id_token_t;
+--- a/osfmk/mach/mach_vm.defs
++++ b/osfmk/mach/mach_vm.defs
+@@ -510,6 +510,31 @@
+ skip;
+ #endif
+ 
++/*
++ * Big Sur remap ABI: consume a source task send right on success, force
++ * VM_FLAGS_RETURN_DATA_ADDR, and accept current/max protection in/out.
++ */
++#if !defined(_MACH_VM_PUBLISH_AS_LOCAL_)
++routine PREFIX(KERNEL_SERVER_SUFFIX(mach_vm_remap_new)) (
++#else
++routine PREFIX(KERNEL_SERVER_SUFFIX(vm_remap_new)) (
++#endif
++        target_task     : vm_map_t;
++    inout target_address : mach_vm_address_t;
++        size            : mach_vm_size_t;
++        mask            : mach_vm_offset_t;
++        flags           : int;
++#ifdef KERNEL_SERVER
++        src_tport       : mach_port_t;
++#else
++        src_task        : vm_map_read_t;
++#endif
++        src_address     : mach_vm_address_t;
++        copy            : boolean_t;
++    inout cur_protection : vm_prot_t;
++    inout max_protection : vm_prot_t;
++        inheritance     : vm_inherit_t);
++
+ /****************************** Legacy section ***************************/
+ /*  The following definitions are exist to provide compatibility with    */
+ /*  the legacy APIs.  They are no different.  We just need to produce    */
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -1185,6 +1185,71 @@
+ }
+ 
+ /*
++ * Big Sur mach_vm_remap_new ABI. It consumes the source task send right
++ * only after a successful remap.
++ */
++kern_return_t
++mach_vm_remap_new_external(
++        vm_map_t                target_map,
++        mach_vm_offset_t        *address,
++        mach_vm_size_t          size,
++        mach_vm_offset_t        mask,
++        int                     flags,
++        mach_port_t             src_tport,
++        mach_vm_offset_t        memory_address,
++        boolean_t               copy,
++        vm_prot_t               *cur_protection,
++        vm_prot_t               *max_protection,
++        vm_inherit_t            inheritance)
++{
++        vm_tag_t tag;
++        vm_map_offset_t map_addr;
++        kern_return_t kr;
++        vm_map_t src_map;
++
++        flags |= VM_FLAGS_RETURN_DATA_ADDR;
++        VM_GET_FLAGS_ALIAS(flags, tag);
++
++        if (flags & ~VM_FLAGS_USER_REMAP) {
++                return KERN_INVALID_ARGUMENT;
++        }
++        if (target_map == VM_MAP_NULL) {
++                return KERN_INVALID_ARGUMENT;
++        }
++        if ((*cur_protection & ~VM_PROT_ALL) ||
++            (*max_protection & ~VM_PROT_ALL) ||
++            (*cur_protection & *max_protection) != *cur_protection) {
++                return KERN_INVALID_ARGUMENT;
++        }
++        if ((*max_protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
++            (VM_PROT_WRITE | VM_PROT_EXECUTE)) {
++                return KERN_PROTECTION_FAILURE;
++        }
++
++        if (copy || *max_protection == VM_PROT_READ ||
++            *max_protection == VM_PROT_NONE) {
++                src_map = convert_port_to_map_read(src_tport);
++        } else {
++                src_map = convert_port_to_map(src_tport);
++        }
++        if (src_map == VM_MAP_NULL) {
++                return KERN_INVALID_ARGUMENT;
++        }
++
++        map_addr = (vm_map_offset_t)*address;
++        kr = vm_map_remap(target_map, &map_addr, size, mask, flags,
++            VM_MAP_KERNEL_FLAGS_NONE, tag, src_map, memory_address, copy,
++            cur_protection, max_protection, inheritance);
++        *address = map_addr;
++        vm_map_deallocate(src_map);
++
++        if (kr == KERN_SUCCESS) {
++                ipc_port_release_send(src_tport);
++        }
++        return kr;
++}
++
++/*
+  * mach_vm_remap -
+  * Remap a range of memory from one task into another,
+  * to another address range within the same task, or
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -3069,3 +3069,20 @@
+ 
+ 	return KERN_SUCCESS;
+ }
++
++
++/*
++ * mach_task_is_self - Big Sur compatibility MIG endpoint.
++ * Compare the task port's resolved object with the caller's task.
++ */
++kern_return_t
++mach_task_is_self(
++        task_t task,
++        boolean_t *is_self)
++{
++        if (task == TASK_NULL || is_self == NULL) {
++                return KERN_INVALID_ARGUMENT;
++        }
++        *is_self = (task == current_task());
++        return KERN_SUCCESS;
++}

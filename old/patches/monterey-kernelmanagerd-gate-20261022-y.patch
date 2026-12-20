@@ -1,0 +1,139 @@
+diff --git a/Kernel/xnu/bsd/kern/kern_mib.c b/Kernel/xnu/bsd/kern/kern_mib.c
+index c09b4217b..513aab315 100644
+--- a/Kernel/xnu/bsd/kern/kern_mib.c
++++ b/Kernel/xnu/bsd/kern/kern_mib.c
+@@ -454,6 +454,28 @@ sysctl_use_recovery_securityd
+ 	}
+ }
+ 
++/*
++ * Monterey gates kernelmanagerd on this sysctl. Darwin 19 does not use
++ * fileset kernel collections, so require an explicit opt-in for testing.
++ */
++static int
++sysctl_use_kernelmanagerd
++(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	static int use_kernelmanagerd = 0;
++	static int initialized = 0;
++
++	if (!initialized) {
++		int boot_arg = 0;
++		if (PE_parse_boot_argn("kernelmanagerd", &boot_arg, sizeof(boot_arg))) {
++			use_kernelmanagerd = boot_arg != 0;
++		}
++		initialized = 1;
++	}
++
++	return SYSCTL_OUT(req, &use_kernelmanagerd, sizeof(use_kernelmanagerd));
++}
++
+ /*
+  * hw.* MIB variables.
+  */
+@@ -500,6 +522,7 @@ SYSCTL_INT(_hw, OID_AUTO, packages, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+ SYSCTL_PROC(_hw, OID_AUTO, osenvironment, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_osenvironment, "A", "");
+ SYSCTL_PROC(_hw, OID_AUTO, ephemeral_storage, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_ephemeral_storage, "I", "");
+ SYSCTL_PROC(_hw, OID_AUTO, use_recovery_securityd, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_use_recovery_securityd, "I", "");
++SYSCTL_PROC(_hw, OID_AUTO, use_kernelmanagerd, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_use_kernelmanagerd, "I", "");
+ 
+ /*
+  * Optional CPU features can register nodes below hw.optional.
+diff --git a/Kernel/xnu/libkern/c++/OSKext.cpp b/Kernel/xnu/libkern/c++/OSKext.cpp
+index efebbc8a4..a7468cf31 100644
+--- a/Kernel/xnu/libkern/c++/OSKext.cpp
++++ b/Kernel/xnu/libkern/c++/OSKext.cpp
+@@ -8161,6 +8161,9 @@ OSKext::handleRequest(
+ 
+ 	OSArray      * logInfoArray       = NULL;// must release
+ 
++	static unsigned int sRavynRequestTraceSequence = 0;
++	unsigned int ravynRequestTraceSequence = 0;
++
+ 	OSString     * predicate          = NULL;// do not release
+ 	OSString     * kextIdentifier     = NULL;// do not release
+ 	OSArray      * kextIdentifiers    = NULL;// do not release
+@@ -8227,6 +8230,71 @@ OSKext::handleRequest(
+ 	    "Received '%s' request from user space.",
+ 	    predicate->getCStringNoCopy());
+ 
++	/*
++	 * Bounded diagnostics for Monterey kernelmanagerd startup. The daemon is
++	 * selected only by the explicit kernelmanagerd=1 boot argument.
++	 */
++	if (predicate->isEqualTo("loadfilesetkc") ||
++	    predicate->isEqualTo("DaemonReady")) {
++		if (sRavynRequestTraceSequence < 16) {
++			ravynRequestTraceSequence = ++sRavynRequestTraceSequence;
++			OSDictionary * requestArgs = OSDynamicCast(OSDictionary,
++			    requestDict->getObject(kKextRequestArgumentsKey));
++			printf("RAVYN-KEXT-REQUEST seq=%u predicate=%s hostpriv=%u args=%s\n",
++			    ravynRequestTraceSequence, predicate->getCStringNoCopy(),
++			    (unsigned int)(hostPriv != HOST_PRIV_NULL),
++			    requestArgs ? "dictionary" : "missing-or-wrong-type");
++			if (requestArgs) {
++				OSCollectionIterator * argIterator =
++				    OSCollectionIterator::withCollection(requestArgs);
++				OSSymbol * argKey = NULL;
++				unsigned int argCount = 0;
++				while (argIterator && argCount < 16 &&
++				    (argKey = OSDynamicCast(OSSymbol, argIterator->getNextObject()))) {
++					const char * keyName = argKey->getCStringNoCopy();
++					OSObject * argValue = requestArgs->getObject(argKey);
++					OSString * stringValue = OSDynamicCast(OSString, argValue);
++					OSArray * arrayValue = OSDynamicCast(OSArray, argValue);
++					printf("RAVYN-KEXT-ARG seq=%u key=%s type=%s",
++					    ravynRequestTraceSequence, keyName,
++					    argValue ? argValue->getMetaClass()->getClassName() : "null");
++					if (arrayValue) {
++						printf(" count=%u", arrayValue->getCount());
++					} else if (stringValue &&
++					    (!strcmp(keyName, "PageableKCName") ||
++					     !strcmp(keyName, "AuxKCName"))) {
++						printf(" value=%s", stringValue->getCStringNoCopy());
++					}
++					printf("\n");
++					if (arrayValue && !strcmp(keyName, "Codeless Personalities")) {
++						unsigned int itemCount = arrayValue->getCount();
++						for (unsigned int i = 0; i < itemCount && i < 8; i++) {
++							OSDictionary * personality = OSDynamicCast(OSDictionary,
++							    arrayValue->getObject(i));
++							if (personality) {
++								OSString * bundleID = OSDynamicCast(OSString,
++								    personality->getObject("CFBundleIdentifier"));
++								OSString * bundlePath = OSDynamicCast(OSString,
++								    personality->getObject("_CodelessKextBundlePath"));
++								printf("RAVYN-KEXT-CODELESS seq=%u index=%u bundle=%s path=%s\n",
++								    ravynRequestTraceSequence, i,
++								    bundleID ? bundleID->getCStringNoCopy() : "(missing)",
++								    bundlePath ? bundlePath->getCStringNoCopy() : "(missing)");
++							} else {
++								OSObject * item = arrayValue->getObject(i);
++								printf("RAVYN-KEXT-CODELESS seq=%u index=%u type=%s\n",
++								    ravynRequestTraceSequence, i,
++								    item ? item->getMetaClass()->getClassName() : "null");
++							}
++						}
++					}
++					argCount++;
++				}
++				OSSafeReleaseNULL(argIterator);
++			}
++		}
++	}
++
+ 	result = kOSKextReturnNotPrivileged;
+ 	if (hostPriv == HOST_PRIV_NULL) {
+ 		/* must be root to use these kext requests */
+@@ -8469,6 +8537,11 @@ OSKext::handleRequest(
+ 
+ finish:
+ 
++	if (ravynRequestTraceSequence != 0) {
++		printf("RAVYN-KEXT-RESULT seq=%u result=%d\n",
++		    ravynRequestTraceSequence, result);
++	}
++
+ 	/* Gather up the collected log messages for user space. Any messages
+ 	 * messages past this call will not make it up as log messages but
+ 	 * will be in the system log. Note that we ignore the return of the

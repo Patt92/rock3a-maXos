@@ -1,0 +1,157 @@
+--- a/libkern/crypto/register_crypto.c
++++ b/libkern/crypto/register_crypto.c
+@@ -44,3 +44,120 @@
+ 
+ 	return 0;
+ }
++
++/* Exact, explicitly selected Monterey registration ABI. Its table removed
++ * seven legacy slots. Ordinary legacy registration above stays unchanged.
++ * Removed slots are unavailable through this interface; there are no in-tree
++ * consumers of those slots. Never reinterpret modern RNG/RSA callbacks as
++ * legacy RC4/CAST/padding callbacks. */
++struct ravyn_crypto_functions_v21 {
++	/* digests common functions */
++	ccdigest_init_fn_t ccdigest_init_fn;
++	ccdigest_update_fn_t ccdigest_update_fn;
++	ccdigest_final_fn_t ccdigest_final_fn;
++	ccdigest_fn_t ccdigest_fn;
++	/* digest implementations */
++	const struct ccdigest_info * ccmd5_di;
++	const struct ccdigest_info * ccsha1_di;
++	const struct ccdigest_info * ccsha256_di;
++	const struct ccdigest_info * ccsha384_di;
++	const struct ccdigest_info * ccsha512_di;
++
++	/* hmac common function */
++	cchmac_init_fn_t cchmac_init_fn;
++	cchmac_update_fn_t cchmac_update_fn;
++	cchmac_final_fn_t cchmac_final_fn;
++	cchmac_fn_t cchmac_fn;
++
++	/* ciphers modes implementations */
++	/* AES, ecb, cbc and xts */
++	const struct ccmode_ecb *ccaes_ecb_encrypt;
++	const struct ccmode_ecb *ccaes_ecb_decrypt;
++	const struct ccmode_cbc *ccaes_cbc_encrypt;
++	const struct ccmode_cbc *ccaes_cbc_decrypt;
++	const struct ccmode_ctr *ccaes_ctr_crypt;
++	const struct ccmode_xts *ccaes_xts_encrypt;
++	const struct ccmode_xts *ccaes_xts_decrypt;
++	const struct ccmode_gcm *ccaes_gcm_encrypt;
++	const struct ccmode_gcm *ccaes_gcm_decrypt;
++
++	ccgcm_init_with_iv_fn_t ccgcm_init_with_iv_fn;
++	ccgcm_inc_iv_fn_t ccgcm_inc_iv_fn;
++
++	ccchacha20poly1305_fns_t ccchacha20poly1305_fns;
++
++	/* DES, ecb and cbc */
++	const struct ccmode_ecb *ccdes_ecb_encrypt;
++	const struct ccmode_ecb *ccdes_ecb_decrypt;
++	const struct ccmode_cbc *ccdes_cbc_encrypt;
++	const struct ccmode_cbc *ccdes_cbc_decrypt;
++	/* Triple DES, ecb and cbc */
++	const struct ccmode_ecb *cctdes_ecb_encrypt;
++	const struct ccmode_ecb *cctdes_ecb_decrypt;
++	const struct ccmode_cbc *cctdes_cbc_encrypt;
++	const struct ccmode_cbc *cctdes_cbc_decrypt;
++	/* DES key helper functions */
++	ccdes_key_is_weak_fn_t ccdes_key_is_weak_fn;
++	ccdes_key_set_odd_parity_fn_t ccdes_key_set_odd_parity_fn;
++	/* CTS3 padding+encrypt functions */
++	ccpad_cts3_crypt_fn_t ccpad_cts3_encrypt_fn;
++	ccpad_cts3_crypt_fn_t ccpad_cts3_decrypt_fn;
++
++	/* rng */
++	ccrng_fn_t ccrng_fn;
++
++	/* rsa */
++	ccrsa_make_pub_fn_t        ccrsa_make_pub_fn;
++	ccrsa_verify_pkcs1v15_fn_t ccrsa_verify_pkcs1v15_fn;
++};
++static struct crypto_functions ravyn_crypto_v21_legacy_view;
++
++int
++register_crypto_functions_v21(const struct ravyn_crypto_functions_v21 *funcs)
++{
++    if (!funcs || g_crypto_funcs) return -1;
++    struct crypto_functions translated = {0};
++    translated.ccdigest_init_fn = funcs->ccdigest_init_fn;
++    translated.ccdigest_update_fn = funcs->ccdigest_update_fn;
++    translated.ccdigest_final_fn = funcs->ccdigest_final_fn;
++    translated.ccdigest_fn = funcs->ccdigest_fn;
++    translated.ccmd5_di = funcs->ccmd5_di;
++    translated.ccsha1_di = funcs->ccsha1_di;
++    translated.ccsha256_di = funcs->ccsha256_di;
++    translated.ccsha384_di = funcs->ccsha384_di;
++    translated.ccsha512_di = funcs->ccsha512_di;
++    translated.cchmac_init_fn = funcs->cchmac_init_fn;
++    translated.cchmac_update_fn = funcs->cchmac_update_fn;
++    translated.cchmac_final_fn = funcs->cchmac_final_fn;
++    translated.cchmac_fn = funcs->cchmac_fn;
++    translated.ccaes_ecb_encrypt = funcs->ccaes_ecb_encrypt;
++    translated.ccaes_ecb_decrypt = funcs->ccaes_ecb_decrypt;
++    translated.ccaes_cbc_encrypt = funcs->ccaes_cbc_encrypt;
++    translated.ccaes_cbc_decrypt = funcs->ccaes_cbc_decrypt;
++    translated.ccaes_ctr_crypt = funcs->ccaes_ctr_crypt;
++    translated.ccaes_xts_encrypt = funcs->ccaes_xts_encrypt;
++    translated.ccaes_xts_decrypt = funcs->ccaes_xts_decrypt;
++    translated.ccaes_gcm_encrypt = funcs->ccaes_gcm_encrypt;
++    translated.ccaes_gcm_decrypt = funcs->ccaes_gcm_decrypt;
++    translated.ccgcm_init_with_iv_fn = funcs->ccgcm_init_with_iv_fn;
++    translated.ccgcm_inc_iv_fn = funcs->ccgcm_inc_iv_fn;
++    translated.ccchacha20poly1305_fns = funcs->ccchacha20poly1305_fns;
++    translated.ccdes_ecb_encrypt = funcs->ccdes_ecb_encrypt;
++    translated.ccdes_ecb_decrypt = funcs->ccdes_ecb_decrypt;
++    translated.ccdes_cbc_encrypt = funcs->ccdes_cbc_encrypt;
++    translated.ccdes_cbc_decrypt = funcs->ccdes_cbc_decrypt;
++    translated.cctdes_ecb_encrypt = funcs->cctdes_ecb_encrypt;
++    translated.cctdes_ecb_decrypt = funcs->cctdes_ecb_decrypt;
++    translated.cctdes_cbc_encrypt = funcs->cctdes_cbc_encrypt;
++    translated.cctdes_cbc_decrypt = funcs->cctdes_cbc_decrypt;
++    translated.ccdes_key_is_weak_fn = funcs->ccdes_key_is_weak_fn;
++    translated.ccdes_key_set_odd_parity_fn = funcs->ccdes_key_set_odd_parity_fn;
++    translated.ccpad_cts3_encrypt_fn = funcs->ccpad_cts3_encrypt_fn;
++    translated.ccpad_cts3_decrypt_fn = funcs->ccpad_cts3_decrypt_fn;
++    translated.ccrng_fn = funcs->ccrng_fn;
++    translated.ccrsa_make_pub_fn = funcs->ccrsa_make_pub_fn;
++    translated.ccrsa_verify_pkcs1v15_fn = funcs->ccrsa_verify_pkcs1v15_fn;
++    ravyn_crypto_v21_legacy_view = translated;
++    g_crypto_funcs = &ravyn_crypto_v21_legacy_view;
++    return 0;
++}
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -858,3 +858,5 @@
+ 
+ _SecureDTGetProperty
+ _SecureDTLookupEntry
++
++_register_crypto_functions_v21
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -90,7 +90,6 @@
+ libkern/crypto/corecrypto_md5.c			optional crypto
+ libkern/crypto/corecrypto_des.c			optional crypto
+ libkern/crypto/corecrypto_aes.c			optional crypto
+-libkern/crypto/monterey_crypto_entries.c		optional crypto
+ libkern/crypto/corecrypto_aesxts.c		optional crypto
+ libkern/crypto/corecrypto_rand.c		optional crypto
+ libkern/crypto/corecrypto_rsa.c		    optional crypto
+--- a/config/Libkern.exports
++++ b/config/Libkern.exports
+@@ -808,13 +808,3 @@
+ 
+ __ZN11OSMetaClassC2EPKcPKS_jPP4zoneS1_19zone_create_flags_t
+ __ZN5OSSet9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE
+-
+-_cccbc_init
+-_cccbc_set_iv
+-_cccbc_update
+-_ccgcm_aad
+-_ccgcm_finalize
+-_ccgcm_init
+-_ccgcm_set_iv
+-_ccgcm_update
+-_ccoid_equal

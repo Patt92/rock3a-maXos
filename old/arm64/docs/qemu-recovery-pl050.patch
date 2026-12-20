@@ -1,0 +1,53 @@
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -175,6 +175,21 @@
+ /* Pi 5 core development model. Non-Pi virtual peripherals remain labelled
+  * as such. No RP1, VideoCore, EEPROM or BCM2712 storage implementation. */
+ #define TYPE_RAVYN_PI5_CORE MACHINE_TYPE_NAME("ravyn-pi5-core")
++
++typedef struct RavynPi5MachineState {
++    VirtMachineState parent;
++    bool recovery_pointer;
++} RavynPi5MachineState;
++
++static bool ravyn_get_recovery_pointer(Object *obj, Error **errp)
++{
++    return ((RavynPi5MachineState *)obj)->recovery_pointer;
++}
++
++static void ravyn_set_recovery_pointer(Object *obj, bool value, Error **errp)
++{
++    ((RavynPi5MachineState *)obj)->recovery_pointer = value;
++}
+ static bool ravyn_pi5_core(const VirtMachineState *vms)
+ {
+     return !strcmp(object_get_typename(OBJECT(vms)), TYPE_RAVYN_PI5_CORE);
+@@ -3220,6 +3235,10 @@
+         }
+     }
+     create_uart(vms, VIRT_UART0, sysmem, serial_hd(0), false);
++    if (ravyn_pi5_core(vms) && ((RavynPi5MachineState *)vms)->recovery_pointer) {
++        /* Virtual lab peripheral in an unused slot of the relocated I/O map. */
++        sysbus_create_simple("pl050_mouse", 0x10090d0000ULL, NULL);
++    }
+     if (vms->secure) {
+         create_uart(vms, VIRT_UART1, secure_sysmem, serial_hd(1), true);
+     }
+@@ -4481,6 +4500,9 @@
+ static void ravyn_pi5_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
++    object_class_property_add_bool(oc, "x-ravyn-pointer",
++                                   ravyn_get_recovery_pointer,
++                                   ravyn_set_recovery_pointer);
+     mc->desc = "Ravyn Pi5 core development (A76/GICv2/UART10; no RP1/GPU)";
+     mc->get_default_cpu_type = ravyn_pi5_default_cpu;
+     mc->default_ram_size = 8 * GiB;
+@@ -4490,6 +4512,7 @@
+ static const TypeInfo ravyn_pi5_info = {
+     .name = TYPE_RAVYN_PI5_CORE,
+     .parent = TYPE_VIRT_MACHINE,
++    .instance_size = sizeof(RavynPi5MachineState),
+     .class_init = ravyn_pi5_class_init,
+     .instance_init = ravyn_pi5_instance_init,
+     .interfaces = arm_aarch64_machine_interfaces,

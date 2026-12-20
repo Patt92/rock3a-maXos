@@ -1,0 +1,3 @@
+from pathlib import Path
+r=Path("/mnt/build/ravynOS");p=r/"src/ravynos/Kernel/xnu/iokit/Kernel/IOLib.cpp";s=p.read_text();a="struct kalloc_type_view {\n";assert s.count(a)==1;s=s.replace(a,"extern vm_size_t kalloc_max_prerounded;\n\n"+a);p.write_text(s)
+p=r/"tools/prepare-monterey-iokit-allocator.py";s=p.read_text();assert s.count(a)==1;s=s.replace(a,"extern vm_size_t kalloc_max_prerounded;\n\n"+a);p.write_text(s)

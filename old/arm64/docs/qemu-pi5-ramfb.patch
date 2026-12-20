@@ -1,0 +1,96 @@
+diff --git a/hw/display/ramfb-standalone.c b/hw/display/ramfb-standalone.c
+index 8e8ba37..c630fca 100644
+--- a/hw/display/ramfb-standalone.c
++++ b/hw/display/ramfb-standalone.c
+@@ -18,6 +18,10 @@ struct RAMFBStandaloneState {
+     RAMFBState *state;
+     bool migrate;
+     bool use_legacy_x86_rom;
++    uint64_t ravyn_base;
++    uint32_t ravyn_width;
++    uint32_t ravyn_height;
++    uint32_t ravyn_stride;
+ };
+ 
+ static bool display_update_wrapper(void *dev)
+@@ -43,6 +47,15 @@ static void ramfb_realizefn(DeviceState *dev, Error **errp)
+ 
+     ramfb->con = qemu_graphic_console_create(dev, 0, &wrapper_ops, dev);
+     ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);
++    if (!ramfb->state || *errp) {
++        return;
++    }
++    if (ramfb->ravyn_base &&
++        !ramfb_setup_static(ramfb->state, ramfb->ravyn_base,
++                            ramfb->ravyn_width, ramfb->ravyn_height,
++                            ramfb->ravyn_stride, errp)) {
++        return;
++    }
+ }
+ 
+ static bool migrate_needed(void *opaque)
+@@ -67,6 +80,10 @@ static const Property ramfb_properties[] = {
+     DEFINE_PROP_BOOL("x-migrate", RAMFBStandaloneState, migrate,  true),
+     DEFINE_PROP_BOOL("use-legacy-x86-rom", RAMFBStandaloneState,
+                      use_legacy_x86_rom, false),
++    DEFINE_PROP_UINT64("x-ravyn-base", RAMFBStandaloneState, ravyn_base, 0),
++    DEFINE_PROP_UINT32("x-ravyn-width", RAMFBStandaloneState, ravyn_width, 0),
++    DEFINE_PROP_UINT32("x-ravyn-height", RAMFBStandaloneState, ravyn_height, 0),
++    DEFINE_PROP_UINT32("x-ravyn-stride", RAMFBStandaloneState, ravyn_stride, 0),
+ };
+ 
+ static void ramfb_class_initfn(ObjectClass *klass, const void *data)
+diff --git a/hw/display/ramfb.c b/hw/display/ramfb.c
+index f477bdc..842bc18 100644
+--- a/hw/display/ramfb.c
++++ b/hw/display/ramfb.c
+@@ -120,6 +120,36 @@ void ramfb_display_update(QemuConsole *con, RAMFBState *s)
+     qemu_console_update_full(con);
+ }
+ 
++bool ramfb_setup_static(RAMFBState *s, uint64_t addr, uint32_t width,
++                       uint32_t height, uint32_t stride, Error **errp)
++{
++    if (!s || !addr || !width || !height || width > UINT32_MAX / 4) {
++        error_setg(errp, "invalid ravyn ramfb geometry");
++        return false;
++    }
++    if (!stride) {
++        stride = width * 4;
++    }
++    if (stride < width * 4) {
++        error_setg(errp, "ravyn ramfb stride is smaller than a 32-bit scanline");
++        return false;
++    }
++
++    /* DRM_FORMAT_XRGB8888, set before the direct Darwin kernel handoff. */
++    s->cfg.addr = cpu_to_be64(addr);
++    s->cfg.fourcc = cpu_to_be32(0x34325258);
++    s->cfg.flags = 0;
++    s->cfg.width = cpu_to_be32(width);
++    s->cfg.height = cpu_to_be32(height);
++    s->cfg.stride = cpu_to_be32(stride);
++    ramfb_fw_cfg_write(s, 0, sizeof(s->cfg));
++    if (!s->ds) {
++        error_setg(errp, "could not map ravyn ramfb guest memory at 0x%" PRIx64, addr);
++        return false;
++    }
++    return true;
++}
++
+ static int ramfb_post_load(void *opaque, int version_id)
+ {
+     ramfb_fw_cfg_write(opaque, 0, 0);
+diff --git a/include/hw/display/ramfb.h b/include/hw/display/ramfb.h
+index 172aa6d..ddd2dd8 100644
+--- a/include/hw/display/ramfb.h
++++ b/include/hw/display/ramfb.h
+@@ -7,6 +7,8 @@
+ typedef struct RAMFBState RAMFBState;
+ void ramfb_display_update(QemuConsole *con, RAMFBState *s);
+ RAMFBState *ramfb_setup(bool romfile, Error **errp);
++bool ramfb_setup_static(RAMFBState *s, uint64_t addr, uint32_t width,
++                       uint32_t height, uint32_t stride, Error **errp);
+ 
+ extern const VMStateDescription ramfb_vmstate;
+ 

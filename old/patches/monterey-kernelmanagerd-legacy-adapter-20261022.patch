@@ -1,0 +1,353 @@
+--- a/Kernel/xnu/libkern/c++/OSKext.cpp
++++ b/Kernel/xnu/libkern/c++/OSKext.cpp
+@@ -49,6 +49,7 @@
+ #include <sys/sysctl.h>
+ #include <uuid/uuid.h>
+ #include <sys/random.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <sys/pgo.h>
+ 
+@@ -66,6 +67,7 @@
+ #include <IOKit/IOCatalogue.h>
+ #include <IOKit/IORegistryEntry.h>
+ #include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
+ 
+ #include <IOKit/IOStatisticsPrivate.h>
+ #include <IOKit/IOBSD.h>
+@@ -3981,8 +3983,13 @@
+ 	IORecursiveLockLock(sKextLock);
+ 
+ 	if (newVersion > sExcludeListVersion) {
++		OSDictionary * newExcludeList = OSDictionary::withDictionary(myTempDict, 0);
++		if (!newExcludeList) {
++			IORecursiveLockUnlock(sKextLock);
++			return false;
++		}
+ 		OSSafeReleaseNULL(sExcludeListByID);
+-		sExcludeListByID = OSDictionary::withDictionary(myTempDict, 0);
++		sExcludeListByID = newExcludeList;
+ 		sExcludeListVersion = newVersion;
+ 		updated = true;
+ 	}
+@@ -8130,6 +8137,235 @@
+ #if PRAGMA_MARK
+ #pragma mark User-Space Requests
+ #endif
++
++/* copyClientEntitlement returns a retained object, not necessarily a Boolean. */
++static bool
++_OSKextHasTrueEntitlement(const char * entitlement)
++{
++	OSObject * value = IOUserClient::copyClientEntitlement(current_task(), entitlement);
++	bool entitled = value == kOSBooleanTrue;
++	OSSafeReleaseNULL(value);
++	return entitled;
++}
++
++/*
++ * This constructor deliberately accepts only legacy, automatically matched,
++ * genuinely codeless KEXTs. It neither creates a prelinked executable nor
++ * registers DEXTs while the DriverKit shared-region path is unavailable.
++ * All callers hold sKextLock. New methods are nonvirtual: no object/vtable ABI
++ * changes are needed for this opt-in compatibility path.
++ */
++OSKext *
++OSKext::withLegacyCodelessInfo(OSDictionary * anInfoDict)
++{
++	OSKext * newKext = new OSKext;
++	if (newKext && !newKext->initWithLegacyCodelessInfo(anInfoDict)) {
++		newKext->release();
++		return NULL;
++	}
++	return newKext;
++}
++
++bool
++OSKext::initWithLegacyCodelessInfo(OSDictionary * anInfoDict)
++{
++	OSString * bundlePath = NULL;
++	OSString * packageType = NULL;
++	OSDictionary * personalities = NULL;
++	OSCollectionIterator * iterator = NULL;
++	OSString * personalityName = NULL;
++	bool valid = false;
++
++	if (!anInfoDict || !super::init()) {
++		return false;
++	}
++	bundlePath = OSDynamicCast(OSString, anInfoDict->getObject("_CodelessKextBundlePath"));
++	if (!bundlePath || bundlePath->getLength() < 6 ||
++	    bundlePath->getCStringNoCopy()[0] != '/' ||
++	    strcmp(bundlePath->getCStringNoCopy() + bundlePath->getLength() - 5, ".kext")) {
++		return false;
++	}
++	/* Own the collections rather than retaining the IPC request's dictionaries. */
++	OSDictionary * copiedInfo = OSDynamicCast(OSDictionary, anInfoDict->copyCollection());
++	if (!copiedInfo) {
++		return false;
++	}
++	valid = setInfoDictionaryAndPath(copiedInfo, bundlePath);
++	copiedInfo->release();
++	if (!valid) {
++		return false;
++	}
++	if (!getIdentifierCString() || !getIdentifierCString()[0]) {
++		return false;
++	}
++	packageType = OSDynamicCast(OSString, getPropertyForHostArch(kCFBundlePackageTypeKey));
++	if (!packageType || !packageType->isEqualTo("KEXT") || isDriverKit() ||
++	    declaresExecutable() || isKernelComponent() ||
++	    getPropertyForHostArch("CFBundleUEXTExecutable") ||
++	    getPropertyForHostArch("OSBundleRequireExplicitLoad") == kOSBooleanTrue) {
++		return false;
++	}
++	OSObject * rawPersonalities = getPropertyForHostArch(kIOKitPersonalitiesKey);
++	personalities = OSDynamicCast(OSDictionary, rawPersonalities);
++	if (rawPersonalities && !personalities) {
++		return false;
++	}
++	if (personalities) {
++		iterator = OSCollectionIterator::withCollection(personalities);
++		if (!iterator) {
++			return false;
++		}
++		while ((personalityName = OSDynamicCast(OSString, iterator->getNextObject()))) {
++			OSDictionary * personality = OSDynamicCast(OSDictionary,
++			    personalities->getObject(personalityName));
++			if (!personality || personality->getObject("IOUserClass") ||
++			    personality->getObject("IOUserServerName")) {
++				iterator->release();
++				return false;
++			}
++		}
++		iterator->release();
++	}
++	if (!strcmp(getIdentifierCString(), "com.apple.driver.KextExcludeList")) {
++		if (!OSDynamicCast(OSDictionary, infoDict->getObject("OSKextExcludeList")) ||
++		    (version > sExcludeListVersion && !updateExcludeList(infoDict))) {
++			return false;
++		}
++	}
++	infoDict->removeObject("_CodelessKextBundlePath");
++	return registerIdentifier();
++}
++
++/*
++ * Called under sKextLock. An attempted handoff is sticky for this boot, including
++ * fatal failures after registration starts: retrying different records could
++ * replace a partially registered set. Such failures keep readiness pending and
++ * require a fresh boot after fixing the allocation/publication failure.
++ */
++OSReturn
++OSKext::handleLegacyDaemonStartup(OSDictionary * requestDict)
++{
++	/* Monterey error values from xnu-8020.140.41 OSKextLib.h. */
++	const OSReturn systemKCFailure = libkern_kext_err(0x1d);
++	const OSReturn auxKCFailure = libkern_kext_err(0x1e);
++	static bool attempted = false;
++	static OSReturn attemptedResult = kOSKextReturnUnsupported;
++	OSDictionary * args = OSDynamicCast(OSDictionary,
++	    requestDict->getObject(kKextRequestArgumentsKey));
++	OSArray * records = args ? OSDynamicCast(OSArray,
++	    args->getObject("Codeless Personalities")) : NULL;
++	OSObject * pageable = args ? args->getObject("PageableKCName") : NULL;
++	OSObject * auxiliary = args ? args->getObject("AuxKCName") : NULL;
++	OSObject * dkArg = args ? args->getObject("Enable DriverKit Shared Region") : NULL;
++	OSNumber * enableDriverKit = OSDynamicCast(OSNumber, dkArg);
++	unsigned int accepted = 0, deferred = 0;
++
++	if (!args || !records || records->getCount() > 256 ||
++	    (pageable && !OSDynamicCast(OSString, pageable)) ||
++	    (auxiliary && !OSDynamicCast(OSString, auxiliary)) ||
++	    (dkArg && (!enableDriverKit || enableDriverKit->unsigned64BitValue() > 1))) {
++		return kOSKextReturnInvalidArgument;
++	}
++	if (!sLoadEnabled) {
++		return kOSKextReturnDisabled;
++	}
++	if (attempted) {
++		return attemptedResult;
++	}
++	/* Validate the array before allowing any registration or startup completion. */
++	for (unsigned int i = 0; i < records->getCount(); i++) {
++		if (!OSDynamicCast(OSDictionary, records->getObject(i))) {
++			return kOSKextReturnInvalidArgument;
++		}
++	}
++	attempted = true;
++	attemptedResult = kOSReturnSuccess;
++	if (pageable) {
++		attemptedResult = systemKCFailure;
++		printf("RAVYN-KEXT-LEGACY unsupported SystemKC=%s\n",
++		    ((OSString *)pageable)->getCStringNoCopy());
++	}
++	if (auxiliary) {
++		attemptedResult = attemptedResult == kOSReturnSuccess ? auxKCFailure :
++		    attemptedResult | auxKCFailure;
++		printf("RAVYN-KEXT-LEGACY unsupported AuxKC=%s\n",
++		    ((OSString *)auxiliary)->getCStringNoCopy());
++	}
++	if (enableDriverKit && enableDriverKit->unsigned64BitValue() == 1) {
++		printf("RAVYN-KEXT-LEGACY DriverKit shared region unsupported; remains disabled\n");
++		if (attemptedResult == kOSReturnSuccess) {
++			attemptedResult = kOSKextReturnUnsupported;
++		}
++	}
++	for (unsigned int i = 0; i < records->getCount(); i++) {
++		OSDictionary * record = OSDynamicCast(OSDictionary, records->getObject(i));
++		OSString * bundle = OSDynamicCast(OSString, record->getObject(kCFBundleIdentifierKey));
++		OSString * package = OSDynamicCast(OSString, record->getObject(kCFBundlePackageTypeKey));
++		OSString * recordPath = OSDynamicCast(OSString, record->getObject("_CodelessKextBundlePath"));
++		/* Refuse DEXTs before even constructing an OSKext. */
++		if ((package && package->isEqualTo("DEXT")) ||
++		    record->getObject("CFBundleUEXTExecutable") ||
++		    (recordPath && recordPath->getLength() >= 5 &&
++		    !strcmp(recordPath->getCStringNoCopy() + recordPath->getLength() - 5, ".dext"))) {
++			printf("RAVYN-KEXT-LEGACY deferred DEXT bundle=%s\n",
++			    bundle ? bundle->getCStringNoCopy() : "(missing)");
++			deferred++;
++			continue;
++		}
++		OSKext * kext = withLegacyCodelessInfo(record);
++		if (!kext) {
++			printf("RAVYN-KEXT-LEGACY deferred unsupported legacy record bundle=%s\n",
++			    bundle ? bundle->getCStringNoCopy() : "(missing)");
++			deferred++;
++			continue;
++		}
++		printf("RAVYN-KEXT-LEGACY registered codeless bundle=%s\n", kext->getIdentifierCString());
++		accepted++;
++		kext->release();
++	}
++	if (deferred && attemptedResult == kOSReturnSuccess) {
++		attemptedResult = kOSKextReturnUnsupported;
++	}
++	OSArray * personalities = copyAllKextPersonalities(true);
++	if (!personalities) {
++		printf("RAVYN-KEXT-LEGACY personality allocation failed; startup pending, reboot required\n");
++		attemptedResult = kOSKextReturnNoMemory;
++		return attemptedResult;
++	}
++	/* Also exclude any DriverKit records already supplied by the booter. */
++	for (unsigned int i = 0; i < personalities->getCount();) {
++		OSDictionary * personality = OSDynamicCast(OSDictionary, personalities->getObject(i));
++		OSString * publisher = personality ? OSDynamicCast(OSString,
++		    personality->getObject(kIOPersonalityPublisherKey)) : NULL;
++		if (!publisher && personality) {
++			publisher = OSDynamicCast(OSString, personality->getObject(kCFBundleIdentifierKey));
++		}
++		OSKext * owner = publisher ? OSDynamicCast(OSKext, sKextsByID->getObject(publisher)) : NULL;
++		if (!personality || personality->getObject("IOUserClass") ||
++		    personality->getObject("IOUserServerName") ||
++		    (owner && (owner->isDriverKit() ||
++		    owner->getPropertyForHostArch("OSBundleRequireExplicitLoad") == kOSBooleanTrue))) {
++			personalities->removeObject(i);
++		} else {
++			i++;
++		}
++	}
++	bool published = gIOCatalogue->addDrivers(personalities, true);
++	unsigned int count = personalities->getCount();
++	personalities->release();
++	if (!published) {
++		printf("RAVYN-KEXT-LEGACY catalogue publication failed; startup pending, reboot required\n");
++		attemptedResult = kOSKextReturnInternalError;
++		return attemptedResult;
++	}
++	setKextdActive();
++	setDeferredLoadSucceeded(true);
++	IOService::kextdLaunched();
++	printf("RAVYN-KEXT-LEGACY startup completed legacy-only accepted=%u deferred=%u personalities=%u result=%d\n",
++	    accepted, deferred, count, attemptedResult);
++	return attemptedResult;
++}
++
+ /*********************************************************************
+ * XXX - this function is a big ugly mess
+ *********************************************************************/
+@@ -8343,7 +8579,22 @@
+ 
+ 	result = kOSKextReturnInvalidArgument;
+ 
+-	if (predicate->isEqualTo(kKextRequestPredicateStart)) {
++	if (predicate->isEqualTo("DaemonReady") || predicate->isEqualTo("loadfilesetkc")) {
++		int legacyStartup = 0;
++		if (!PE_parse_boot_argn("kernelmanagerd_legacy", &legacyStartup, sizeof(legacyStartup)) ||
++		    legacyStartup != 1) {
++			result = kOSKextReturnUnsupported;
++		} else if (hostPriv == HOST_PRIV_NULL ||
++		    !_OSKextHasTrueEntitlement("com.apple.private.security.kext-collection-management") ||
++		    _OSKextHasTrueEntitlement("com.apple.private.security.only-bootkc-management")) {
++			result = kOSKextReturnNotPrivileged;
++		} else if (predicate->isEqualTo("DaemonReady")) {
++			/* This is a query, including the valid no-arguments request. */
++			result = sKextdActive ? kOSReturnSuccess : kIOReturnNotReady;
++		} else {
++			result = handleLegacyDaemonStartup(requestDict);
++		}
++	} else if (predicate->isEqualTo(kKextRequestPredicateStart)) {
+ 		if (!kextIdentifier) {
+ 			OSKextLog(/* kext */ NULL,
+ 			    kOSKextLogErrorLevel |
+--- a/Kernel/xnu/libkern/libkern/c++/OSKext.h
++++ b/Kernel/xnu/libkern/libkern/c++/OSKext.h
+@@ -420,6 +420,10 @@
+ 		uint32_t      * responseLengthOut,
+ 		char         ** logInfoOut,
+ 		uint32_t      * logInfoLengthOut);
++	/* Opt-in Monterey startup compatibility; no fileset or DEXT loading. */
++	static OSReturn handleLegacyDaemonStartup(OSDictionary * requestDict);
++	static OSKextPtr withLegacyCodelessInfo(OSDictionary * anInfoDict);
++	bool initWithLegacyCodelessInfo(OSDictionary * anInfoDict);
+ 	static OSReturn serializeLogInfo(
+ 		OSArray   * logInfoArray,
+ 		char     ** logInfoOut,
+--- a/Kernel/xnu/iokit/Kernel/IOService.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOService.cpp
+@@ -29,6 +29,7 @@
+ #include <IOKit/system.h>
+ #include <IOKit/IOService.h>
+ #include <libkern/OSDebug.h>
++#include <libkern/OSAtomic.h>
+ #include <libkern/c++/OSContainers.h>
+ #include <libkern/c++/OSKext.h>
+ #include <libkern/c++/OSUnserialize.h>
+@@ -1098,6 +1099,11 @@
+ IOService::kextdLaunched(void)
+ {
+ #if !NO_KEXTD
++	/* All daemon protocols share one completion, including concurrent retries. */
++	static volatile UInt32 startupCompleted = 0;
++	if (!OSCompareAndSwap(0, 1, &startupCompleted)) {
++		return;
++	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
+ 	getServiceRoot()->adjustBusy(-1);
+--- a/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
+@@ -5743,10 +5743,6 @@
+ 	return err;
+ }
+ 
+-#if !NO_KEXTD
+-bool gIOKextdClearedBusy = false;
+-#endif
+-
+ /* Routine io_catalog_send_data */
+ kern_return_t
+ is_io_catalog_send_data(
+@@ -5880,10 +5876,7 @@
+ 
+ 	case kIOCatalogKextdFinishedLaunching: {
+ #if !NO_KEXTD
+-		if (!gIOKextdClearedBusy) {
+-			IOService::kextdLaunched();
+-			gIOKextdClearedBusy = true;
+-		}
++		IOService::kextdLaunched();
+ #endif
+ 		kr = kIOReturnSuccess;
+ 	}

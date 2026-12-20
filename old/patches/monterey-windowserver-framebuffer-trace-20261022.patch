@@ -1,0 +1,233 @@
+--- a/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
+@@ -50,6 +50,7 @@
+ #include <sys/codesign.h>
+ 
+ #include <mach/sdt.h>
++#include <pexpert/pexpert.h>
+ #include <os/hash.h>
+ 
+ #if CONFIG_MACF
+@@ -73,6 +74,16 @@
+ #define ARG32(x)    ((void *)(uintptr_t)SCALAR32(x))
+ #define REF64(x)    ((io_user_reference_t)((UInt64)(x)))
+ #define REF32(x)    ((int)(x))
++
++static bool
++RavynFramebufferTraceEnabled(IOService * service)
++{
++	uint32_t enabled = 0;
++	return service
++	    && service->metaCast("IOFramebuffer")
++	    && PE_parse_boot_argn("ravyn_fbtrace", &enabled, sizeof(enabled))
++	    && enabled;
++}
+ 
+ enum{
+ 	kIOUCAsync0Flags          = 3ULL,
+@@ -4177,7 +4188,18 @@
+ 
+ 	CHECK( IOService, _service, service );
+ 
++	const bool traceFramebuffer = RavynFramebufferTraceEnabled(service);
++	if (traceFramebuffer) {
++		IOLog("RavynFBTrace: open begin pid=%d class=%s registry=%qx type=%u task=%p properties=%u endian=%u\n",
++		    proc_selfpid(), service->getMetaClass()->getClassName(),
++		    service->getRegistryEntryID(), connect_type, owningTask,
++		    propertiesCnt, ndr.int_rep);
++	}
++
+ 	if (!owningTask) {
++		if (traceFramebuffer) {
++			IOLog("RavynFBTrace: open reject null-task\n");
++		}
+ 		return kIOReturnBadArgument;
+ 	}
+ 	assert(owningTask == current_task());
+@@ -4187,12 +4209,18 @@
+ 
+ #if CONFIG_MACF
+ 	if (mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++		if (traceFramebuffer) {
++			IOLog("RavynFBTrace: open denied at service MAC\n");
++		}
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+ 
+ 	do{
+ 		if (properties) {
++			if (traceFramebuffer) {
++				IOLog("RavynFBTrace: open rejected properties\n");
++			}
+ 			return kIOReturnUnsupported;
+ 		}
+ #if 0
+@@ -4241,6 +4269,10 @@
+ 
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
++		if (traceFramebuffer) {
++			IOLog("RavynFBTrace: newUserClient result=0x%08x client=%p class=%s\n",
++			    res, client, client ? client->getMetaClass()->getClassName() : "<null>");
++		}
+ 
+ 		if (propertiesDict) {
+ 			propertiesDict->release();
+@@ -4259,21 +4291,36 @@
+ 			    && (kOSBooleanTrue != client->getProperty(kIOUserClientCrossEndianCompatibleKey)));
+ 			if (disallowAccess) {
+ 				res = kIOReturnUnsupported;
++				if (traceFramebuffer) {
++					IOLog("RavynFBTrace: open rejected cross-endian client\n");
++				}
+ 			}
+ #if CONFIG_MACF
+ 			else if (0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
+ 				res = kIOReturnNotPermitted;
++				if (traceFramebuffer) {
++					IOLog("RavynFBTrace: open denied at client MAC\n");
++				}
+ 			}
+ #endif
+ 
+ 			if (kIOReturnSuccess == res) {
+ 				res = client->resolveFilterForTask(owningTask, connect_type);
++				if (traceFramebuffer) {
++					IOLog("RavynFBTrace: resolveFilterForTask result=0x%08x\n", res);
++				}
+ 			}
+ 			if (kIOReturnSuccess == res) {
+ 				res = client->registerOwner(owningTask);
++				if (traceFramebuffer) {
++					IOLog("RavynFBTrace: registerOwner result=0x%08x\n", res);
++				}
+ 			}
+ 
+ 			if (kIOReturnSuccess != res) {
++				if (traceFramebuffer) {
++					IOLog("RavynFBTrace: open cleanup result=0x%08x client=%p\n", res, client);
++				}
+ 				IOStatisticsClientCall();
+ 				client->clientClose();
+ 				client->release();
+@@ -4292,6 +4339,10 @@
+ 	*connection = client;
+ 	*result = res;
+ 
++	if (traceFramebuffer) {
++		IOLog("RavynFBTrace: open done mach=0x%08x result=0x%08x connection=%p\n",
++		    err, res, client);
++	}
+ 	return err;
+ }
+ 
+@@ -4400,6 +4451,13 @@
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++	const bool traceFramebuffer = RavynFramebufferTraceEnabled(client->getService());
++	if (traceFramebuffer) {
++		IOLog("RavynFBTrace: map begin pid=%d type=%u task=%p address=0x%llx size=0x%llx flags=0x%x\n",
++		    proc_selfpid(), memory_type, into_task,
++		    (unsigned long long)*address,
++		    size ? (unsigned long long)*size : 0ULL, flags);
++	}
+ 	IOStatisticsClientCall();
+ 	map = client->mapClientMemory64( memory_type, into_task, flags, *address );
+ 
+@@ -4434,6 +4492,12 @@
+ 		err = kIOReturnBadArgument;
+ 	}
+ 
++	if (traceFramebuffer) {
++		IOLog("RavynFBTrace: map done pid=%d type=%u result=0x%08x map=%p address=0x%llx size=0x%llx\n",
++		    proc_selfpid(), memory_type, err, map,
++		    (unsigned long long)*address,
++		    size ? (unsigned long long)*size : 0ULL);
++	}
+ 	return err;
+ }
+ 
+--- a/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IOFramebufferUserClient.cpp
++++ b/Kernel/Extensions/IOGraphics/IOGraphicsFamily/IOFramebufferUserClient.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include <IOKit/pwr_mgt/RootDomain.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOMessage.h>
+ #include <libkern/c++/OSContainers.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -40,6 +41,15 @@
+ #define COUNT_OF(x) \
+     ((sizeof(x)/sizeof(0[x])) / ((size_t)(!(sizeof(x) % sizeof(0[x])))))
+ #define IOUCACTION(f) static_cast<IOExternalMethodAction>(f)
++
++static bool
++RavynFramebufferTraceEnabled(IOFramebuffer * framebuffer)
++{
++	uint32_t enabled = 0;
++	return framebuffer
++	    && PE_parse_boot_argn("ravyn_fbtrace", &enabled, sizeof(enabled))
++	    && enabled;
++}
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+@@ -241,6 +251,11 @@
+ {
+     IOFBUC_START(clientMemoryForType,type,0,0);
+     DEBG(fName, "\n");
++
++    const bool traceFramebuffer = RavynFramebufferTraceEnabled(fOwner);
++    if (traceFramebuffer) {
++        IOLog("RavynFBTrace: memory begin client=%p type=%u owner=%p\n", this, type, fOwner);
++    }
+ 
+     static bool          havePublishedResource;
+     IOMemoryDescriptor * mem = NULL;
+@@ -279,6 +294,10 @@
+         err = (mem) ? kIOReturnSuccess : kIOReturnBadArgument;
+     }
+ 
++    if (traceFramebuffer) {
++        IOLog("RavynFBTrace: memory done type=%u result=0x%08x descriptor=%p length=%llu\n",
++            type, err, mem, mem ? mem->getLength() : 0);
++    }
+     IOFBUC_END(clientMemoryForType,err,0,0);
+     return (err);
+ }
+@@ -309,6 +328,12 @@
+ {
+     IOFBUC_START(externalMethod,selector,0,0);
+     IOReturn    ret = kIOReturnSuccess;
++
++    const bool traceFramebuffer = RavynFramebufferTraceEnabled(fOwner);
++    if (traceFramebuffer) {
++        IOLog("RavynFBTrace: external begin client=%p selector=%u owner=%p args=%p\n",
++            this, selector, fOwner, args);
++    }
+ 
+     static const IOExternalMethodDispatch methodTemplate[] =
+     {
+@@ -358,6 +383,9 @@
+ 
+     if (selector >= COUNT_OF(methodTemplate))
+     {
++        if (traceFramebuffer) {
++            IOLog("RavynFBTrace: external reject selector=%u\n", selector);
++        }
+         IOFBUC_END(externalMethod,kIOReturnBadArgument,0,0);
+         return (kIOReturnBadArgument);
+     }
+@@ -367,6 +395,9 @@
+                     const_cast<IOExternalMethodDispatch *>(&methodTemplate[selector]), 
+                     fOwner, fOther);
+ 
++    if (traceFramebuffer) {
++        IOLog("RavynFBTrace: external done selector=%u result=0x%08x\n", selector, ret);
++    }
+     IOFBUC_END(externalMethod,ret,0,0);
+     return (ret);
+ }

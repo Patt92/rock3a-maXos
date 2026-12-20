@@ -1,0 +1,19 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/sleh-before-user-abort-trace.c	2026-10-28 16:57:38.139450173 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/sleh.c	2026-10-28 17:01:22.741644004 -0500
+@@ -1209,6 +1209,16 @@
+ 		exc |= EXC_PTRAUTH_BIT;
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    int trace_user_fault = 0;
++    if (PE_parse_boot_argn("ravyn_user_fault", &trace_user_fault, sizeof(trace_user_fault)) && trace_user_fault) {
++        kprintf("RAVYN ARM USER ABORT: pid=%d pc=0x%llx lr=0x%llx far=0x%llx esr=0x%x code=%lld\n",
++            proc_selfpid(), (uint64_t)get_saved_state_pc(state),
++            (uint64_t)get_saved_state_lr(state), (uint64_t)fault_addr, esr, codes[0]);
++        for (unsigned int reg=0; reg<10; reg++)
++            kprintf("RAVYN ARM USER REG: x%u=0x%llx\n", reg, (uint64_t)get_saved_state_reg(state,reg));
++    }
++#endif
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }

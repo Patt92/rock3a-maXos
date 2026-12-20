@@ -1,0 +1,142 @@
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -11,6 +11,8 @@
+ #include <string.h>
+ #define MPC_RUNTIME_FLAG_RAVYN_OPS_V80 0x40000000
+ struct proc_ident;
++/* Exact unsigned-int representation of reference mach_task_flavor_t. */
++typedef unsigned int mac_policy_task_flavor_v80_t;
+ typedef int mpo_file_check_set_v80_t(
+ 	kauth_cred_t cred,
+ 	struct fileglob *fg,
+@@ -120,6 +122,18 @@
+ 	unsigned int user_client_type
+ 	);
+ 
++typedef int mpo_proc_check_expose_task_with_flavor_t(
++	kauth_cred_t cred,
++	struct proc_ident *pident,
++	mac_policy_task_flavor_v80_t flavor
++	);
++
++typedef int mpo_proc_check_get_task_with_flavor_t(
++	kauth_cred_t cred,
++	struct proc_ident *pident,
++	mac_policy_task_flavor_v80_t flavor
++	);
++
+ struct mac_policy_ops_v80 {
+ 	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
+ 	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
+@@ -218,8 +232,8 @@
+ 	mpo_mount_label_externalize_t *mpo_mount_label_externalize; /* 94: mpo_mount_label_externalize */
+ 	mpo_mount_label_init_t *mpo_mount_label_init; /* 95: mpo_mount_label_init */
+ 	mpo_mount_label_internalize_t *mpo_mount_label_internalize; /* 96: mpo_mount_label_internalize */
+-	uintptr_t unsupported_slot_97; /* 97: mpo_proc_check_expose_task_with_flavor */
+-	uintptr_t unsupported_slot_98; /* 98: mpo_proc_check_get_task_with_flavor */
++	mpo_proc_check_expose_task_with_flavor_t *mpo_proc_check_expose_task_with_flavor; /* 97: mpo_proc_check_expose_task_with_flavor */
++	mpo_proc_check_get_task_with_flavor_t *mpo_proc_check_get_task_with_flavor; /* 98: mpo_proc_check_get_task_with_flavor */
+ 	uintptr_t unsupported_slot_99; /* 99: mpo_proc_check_task_id_token_get_task */
+ 	uintptr_t unsupported_slot_100; /* 100: mpo_pipe_check_ioctl */
+ 	mpo_pipe_check_kqfilter_t *mpo_pipe_check_kqfilter; /* 101: mpo_pipe_check_kqfilter */
+@@ -561,8 +575,8 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_externalize) == 94 * sizeof(void *), "v80 slot 94");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_init) == 95 * sizeof(void *), "v80 slot 95");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_internalize) == 96 * sizeof(void *), "v80 slot 96");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_97) == 97 * sizeof(void *), "v80 slot 97");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_98) == 98 * sizeof(void *), "v80 slot 98");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_expose_task_with_flavor) == 97 * sizeof(void *), "v80 slot 97");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_task_with_flavor) == 98 * sizeof(void *), "v80 slot 98");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_99) == 99 * sizeof(void *), "v80 slot 99");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_100) == 100 * sizeof(void *), "v80 slot 100");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_kqfilter) == 101 * sizeof(void *), "v80 slot 101");
+@@ -841,8 +855,6 @@
+ 	if (modern->unsupported_slot_79 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_80 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_81 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_97 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_98 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_99 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_100 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_102 != 0) return ENOTSUP;
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -377,6 +377,9 @@
+ 	int error;
+ 
+ 	MAC_CHECK(proc_check_get_task_name, cred, p);
++	if (error) return error;
++	struct proc_ident identity = proc_ident(p);
++	MAC_CHECK_V80(proc_check_get_task_with_flavor, (cred, &identity, TASK_FLAVOR_NAME));
+ 
+ 	return error;
+ }
+@@ -384,9 +387,25 @@
+ int
+ mac_proc_check_get_task(struct ucred *cred, struct proc *p)
+ {
++	return mac_proc_check_get_task_v80(cred, p, TASK_FLAVOR_CONTROL);
++}
++
++int
++mac_proc_check_get_task_v80(struct ucred *cred, struct proc *p, unsigned int flavor)
++{
+ 	int error;
+ 
+-	MAC_CHECK(proc_check_get_task, cred, p);
++	if (flavor > TASK_FLAVOR_NAME) return EINVAL;
++	/* Preserve existing conservative legacy CONTROL authorization for READ.
++	 * Legacy registered drivers retain their original proc-pointer contract. */
++	if (flavor == TASK_FLAVOR_NAME) {
++		MAC_CHECK(proc_check_get_task_name, cred, p);
++	} else {
++		MAC_CHECK(proc_check_get_task, cred, p);
++	}
++	if (error) return error;
++	struct proc_ident identity = proc_ident(p);
++	MAC_CHECK_V80(proc_check_get_task_with_flavor, (cred, &identity, flavor));
+ 
+ 	return error;
+ }
+@@ -397,6 +416,9 @@
+ 	int error;
+ 
+ 	MAC_CHECK(proc_check_expose_task, cred, p);
++	if (error) return error;
++	struct proc_ident identity = proc_ident(p);
++	MAC_CHECK_V80(proc_check_expose_task_with_flavor, (cred, &identity, TASK_FLAVOR_CONTROL));
+ 
+ 	return error;
+ }
+--- a/security/mac_mach.c
++++ b/security/mac_mach.c
+@@ -85,7 +85,7 @@
+ 	}
+ 
+ 	struct ucred *cred = kauth_cred_get();
+-	MAC_CHECK(proc_check_expose_task, cred, p);
++	error = mac_proc_check_expose_task(cred, p);
+ 	proc_rele(p);
+ 	return error;
+ }
+--- a/security/mac_framework.h
++++ b/security/mac_framework.h
+@@ -371,6 +371,7 @@
+ int     mac_proc_check_suspend_resume(proc_t proc, int sr);
+ int     mac_proc_check_get_task_name(kauth_cred_t cred, struct proc *p);
+ int     mac_proc_check_get_task(kauth_cred_t cred, struct proc *p);
++int     mac_proc_check_get_task_v80(kauth_cred_t cred, struct proc *p, unsigned int flavor);
+ int     mac_proc_check_expose_task(kauth_cred_t cred, struct proc *p);
+ int     mac_proc_check_inherit_ipc_ports(struct proc *p, struct vnode *cur_vp, off_t cur_offset, struct vnode *img_vp, off_t img_offset, struct vnode *scriptvp);
+ int     mac_proc_check_getaudit(proc_t proc);
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -986,7 +986,7 @@
+     if (target->task == TASK_NULL) { goto out; }
+ #if CONFIG_MACF
+     /* Conservative: a READ-only grant denied by the old CONTROL hook stays denied. */
+-    if (mac_proc_check_get_task(kauth_cred_get(), target)) {
++    if (mac_proc_check_get_task_v80(kauth_cred_get(), target, TASK_FLAVOR_READ)) {
+         error = EPERM; goto out;
+     }
+ #endif

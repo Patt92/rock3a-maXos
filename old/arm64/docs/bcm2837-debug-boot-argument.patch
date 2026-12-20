@@ -1,0 +1,20 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/debug.c	2026-10-18 04:03:40.910542299 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/kern/debug.c	2026-10-28 11:11:09.744696325 -0500
+@@ -294,6 +294,8 @@
+ 	 */
+ 	debug_boot_arg = 0;
+ 
++/* BCM2837 VM honors the debug boot argument instead of forcing a KDP wait. */
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	/************** FIXME FIXME FIXME **********
+          * Remove this block once done debugging!!
+          *******************************************/
+@@ -304,6 +306,8 @@
+ 	debugger_is_panic = TRUE;
+ 	/******************************************/
+ 
++#endif
++
+ #if ((CONFIG_EMBEDDED && MACH_KDP) || defined(__x86_64__))
+ 	if (PE_parse_boot_argn("debug", &debug_boot_arg, sizeof(debug_boot_arg))) {
+ #if DEVELOPMENT || DEBUG

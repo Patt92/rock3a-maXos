@@ -1,0 +1,10 @@
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -862,3 +862,7 @@
+ 543 AUE_NULL ALL { int nosys(void); }
+ 544 AUE_NULL ALL { int nosys(void); }
+ 545 AUE_PROCINFO ALL { int proc_info_extended_id(int32_t callnum, int32_t pid, uint32_t flavor, uint32_t flags, uint64_t ext_id, uint64_t arg, user_addr_t buffer, int32_t buffersize) NO_SYSCALL_STUB; }
++
++; Monterey tracker_action is a recognized optional facility absent from this kernel.
++; Return ENOSYS without nosys/SIGSYS; do not report a successful tracker update.
++546 AUE_NULL ALL { int enosys(void); }

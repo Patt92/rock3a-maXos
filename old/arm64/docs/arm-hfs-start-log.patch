@@ -1,0 +1,12 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/hfs_iokit-before-start-log.cpp	2026-10-18 04:03:40.780167020 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/Extensions/hfs/core/hfs_iokit.cpp	2026-10-28 15:47:57.785383365 -0500
+@@ -136,6 +136,9 @@
+ 		}
+ 	}
+ 
++#ifdef RAVYN_HFS_BUILTIN
++	kprintf("RAVYN ARM HFS: real filesystem registered and zones initialized\n");
++#endif
+ 	return true;
+ }
+ 

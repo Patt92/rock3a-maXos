@@ -1,0 +1,3003 @@
+diff --git a/Kernel/xnu/bsd/vm/shared_region_prot.h b/Kernel/xnu/bsd/vm/shared_region_prot.h
+new file mode 100644
+index 000000000..7f56f557f
+--- /dev/null
++++ b/Kernel/xnu/bsd/vm/shared_region_prot.h
+@@ -0,0 +1,62 @@
++/*
++ * Copyright (c) 2026 ravynOS Project. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES, INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Created for the ravynOS macOS bring-up project on 2026-11-15
++ * in support of clause 2.2(b) of the Apple Public Source License, Version 2.0.
++ */
++
++#ifndef _BSD_VM_SHARED_REGION_PROT_H_
++#define _BSD_VM_SHARED_REGION_PROT_H_
++
++#ifndef _SHARED_REGION_PROT_HOST_TEST
++#include <mach/vm_prot.h>
++#include <mach/shared_region.h>
++#include <sys/errno.h>
++#endif
++
++static inline int
++shared_region_validate_mapping_protections(
++	vm_prot_t init_prot,
++	vm_prot_t max_prot,
++	vm_prot_t policy_maxprot)
++{
++	const vm_prot_t extra_protections =
++	    VM_PROT_COW | VM_PROT_ZF | VM_PROT_SLIDE | VM_PROT_NOAUTH;
++	vm_prot_t limit = (policy_maxprot & VM_PROT_ALL);
++
++	if ((max_prot & ~(VM_PROT_ALL | extra_protections)) != 0 ||
++	    (init_prot & ~(VM_PROT_ALL | extra_protections)) != 0) {
++		return EINVAL;
++	}
++	if (((max_prot & VM_PROT_ALL) & ~limit) != 0 ||
++	    ((init_prot & VM_PROT_ALL) & ~limit) != 0) {
++		return EPERM;
++	}
++	return 0;
++}
++
++#endif /* _BSD_VM_SHARED_REGION_PROT_H_ */
+diff --git a/Kernel/xnu/bsd/vm/vm_unix.c b/Kernel/xnu/bsd/vm/vm_unix.c
+index b9626cc5e..e15c2ea66 100644
+--- a/Kernel/xnu/bsd/vm/vm_unix.c
++++ b/Kernel/xnu/bsd/vm/vm_unix.c
+@@ -25,6 +25,11 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/*
++ * NOTICE: This file was modified for the ravynOS macOS bring-up project
++ * (2026-10-18 to 2026-11-15). Included in support of clause 2.2(b) of the
++ * Apple Public Source License, Version 2.0.
++ */
+ /*
+  * Mach Operating System
+  * Copyright (c) 1987 Carnegie-Mellon University
+@@ -42,6 +47,9 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/debug.h>
++
++/* Retain focused syscall 536 diagnostics in the panic buffer as well. */
++extern int paniclog_append_noflush(const char *, ...);
+ #include <kern/extmod_statistics.h>
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+@@ -53,6 +61,7 @@
+ #include <mach/vm_map.h>
+ #include <mach/vm_param.h>
+ #include <mach/vm_prot.h>
++#include "shared_region_prot.h"
+ 
+ #include <sys/file_internal.h>
+ #include <sys/param.h>
+@@ -68,6 +77,7 @@
+ #include <sys/trace.h>
+ #include <sys/kernel.h>
+ #include <sys/ubc_internal.h>
++#include <sys/random.h>
+ #include <sys/user.h>
+ #include <sys/syslog.h>
+ #include <sys/stat.h>
+@@ -328,6 +338,9 @@ int shared_region_unnest_log_count_threshold = 5;
+  * Shared cache path enforcement.
+  */
+ 
++/* Darwin 19's legacy dyld path remains enforced by the legacy syscall. */
++static char scdir_path_monterey[] = "/System/Library/dyld/";
++
+ #ifndef CONFIG_EMBEDDED
+ static int scdir_enforce = 1;
+ static char scdir_path[] = "/var/db/dyld/";
+@@ -676,7 +689,8 @@ pid_for_task(
+ 	AUDIT_MACH_SYSCALL_ENTER(AUE_PIDFORTASK);
+ 	AUDIT_ARG(mach_port1, t);
+ 
+-	t1 = port_name_to_task_inspect(t);
++	/* PID identity requires NAME capability, not INSPECT. */
++	t1 = port_name_to_task_name(t);
+ 
+ 	if (t1 == TASK_NULL) {
+ 		err = KERN_FAILURE;
+@@ -951,6 +965,67 @@ tfpout:
+ 	return error;
+ }
+ 
++/*
++ * Monterey syscall 539. The READ capability is genuine; the initial supported
++ * methods are task_info and audited VM reads/queries. Other methods reject it.
++ * Preserve the Catalina binary MAC policy ABI: use the existing stronger
++ * get-task hook conservatively, rather than modifying registered policy layout.
++ */
++int
++task_read_for_pid(struct proc *caller __unused,
++    struct task_read_for_pid_args *args, int *ret)
++{
++    task_t anchor = TASK_NULL;
++    task_read_t task = TASK_READ_NULL;
++    proc_t target = PROC_NULL;
++    ipc_port_t access = IPC_PORT_NULL;
++    mach_port_name_t name = MACH_PORT_NULL;
++    boolean_t self = FALSE;
++    int error = 0;
++
++    if (args->pid == 0) { error = EPERM; goto out; }
++    anchor = port_name_to_task(args->target_tport);
++    if (anchor == TASK_NULL) { error = EINVAL; goto out; }
++    target = proc_find(args->pid);
++    if (target == PROC_NULL) { error = ESRCH; goto out; }
++    self = target == current_proc();
++    if (!task_for_pid_posix_check(target)) { error = EPERM; goto out; }
++    if (target->task == TASK_NULL) { goto out; }
++#if CONFIG_MACF
++    /* Conservative: a READ-only grant denied by the old CONTROL hook stays denied. */
++    if (mac_proc_check_get_task_v80(kauth_cred_get(), target, TASK_FLAVOR_READ)) {
++        error = EPERM; goto out;
++    }
++#endif
++    task = target->task;
++    task_reference(task);
++    proc_rele(target);
++    target = PROC_NULL;
++    if (!kauth_cred_issuser(kauth_cred_get()) && !self &&
++        task_get_task_access_port(task, &access) == 0 && access != IPC_PORT_NULL) {
++        if (access == IPC_PORT_DEAD) { error = EACCES; goto out; }
++        error = check_task_access_with_flavor(access, proc_selfpid(),
++            kauth_getgid(), args->pid, TASK_FLAVOR_READ);
++        if (error != MACH_MSG_SUCCESS) {
++            error = error == MACH_RCV_INTERRUPTED ? EINTR : EPERM;
++            goto out;
++        }
++    }
++    if (is_corpsetask(task)) { error = EACCES; goto out; }
++    name = ipc_port_copyout_send(convert_task_read_to_port(task),
++        get_task_ipcspace(current_task()));
++    task = TASK_READ_NULL; /* conversion consumed the reference */
++out:
++    if (target != PROC_NULL) { proc_rele(target); }
++    if (access != IPC_PORT_NULL && access != IPC_PORT_DEAD) { ipc_port_release_send(access); }
++    if (task != TASK_READ_NULL) { task_deallocate(task); }
++    if (anchor != TASK_NULL) { task_deallocate(anchor); }
++    /* Match the reference syscall's output/error convention, including copyout. */
++    (void)copyout((char *)&name, args->t, sizeof(name));
++    *ret = error;
++    return error;
++}
++
+ /*
+  *	Routine:	task_name_for_pid
+  *	Purpose:
+@@ -2167,6 +2242,379 @@ done:
+ 	return kr;
+ }
+ 
++#define SR2_MAX_FILES       256
++#define SR2_MAX_MAPPINGS    (SR2_MAX_FILES * 8)
++#define SR2_SLIDE_MASK      (~PAGE_MASK)
++
++struct shared_region_map_file_state {
++	struct fileproc *fp;
++	struct vnode *vp;
++};
++
++int
++shared_region_map_and_slide_2_np(
++	struct proc *p,
++	struct shared_region_map_and_slide_2_np_args *uap,
++	__unused int *retvalp)
++{
++	struct shared_file_np *shared_files = NULL;
++	struct shared_file_mapping_slide_np *mappings = NULL;
++	struct vm_shared_region_file_mappings *vm_files = NULL;
++	struct shared_region_map_file_state *file_state = NULL;
++	struct vm_shared_region *shared_region = NULL;
++	struct vnode *scdir_vp = NULL;
++	struct vnode *root_vp = NULL;
++	struct vnode_attr va;
++	uint32_t files_count = uap->files_count;
++	uint32_t mappings_count = uap->mappings_count;
++	uint32_t mappings_next = 0;
++	uint32_t random_value = 0;
++	uint32_t slide_amount = 0;
++	unsigned int i, j;
++	int error = 0;
++	kern_return_t kr = KERN_SUCCESS;
++	boolean_t mappings_installed = FALSE;
++	boolean_t inputs_copied = FALSE;
++	boolean_t is_chrooted = FALSE;
++	void *root_dir = NULL;
++	const char *trace_stage = "entry";
++	unsigned int trace_file = 0;
++	int trace_fd = -1;
++
++	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u enter\n",
++	    p->p_pid, files_count, mappings_count));
++	if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
++		paniclog_append_noflush("shared_region: syscall536 pid=%d files=%u mappings=%u enter\n",
++		    p->p_pid, files_count, mappings_count);
++	}
++
++	if (files_count == 0 || mappings_count == 0) {
++		return 0;
++	}
++	if (files_count > SR2_MAX_FILES || mappings_count > SR2_MAX_MAPPINGS) {
++		return E2BIG;
++	}
++
++	trace_stage = "allocation";
++	shared_files = (struct shared_file_np *)kalloc(files_count * sizeof(*shared_files));
++	mappings = (struct shared_file_mapping_slide_np *)kalloc(mappings_count * sizeof(*mappings));
++	vm_files = (struct vm_shared_region_file_mappings *)kalloc(files_count * sizeof(*vm_files));
++	file_state = (struct shared_region_map_file_state *)kalloc(files_count * sizeof(*file_state));
++	if (vm_files != NULL) {
++		bzero(vm_files, files_count * sizeof(*vm_files));
++	}
++	if (file_state != NULL) {
++		bzero(file_state, files_count * sizeof(*file_state));
++	}
++	if (shared_files == NULL || mappings == NULL || vm_files == NULL || file_state == NULL) {
++		error = ENOMEM;
++		goto done;
++	}
++
++	trace_stage = "copyin";
++	if (copyin((user_addr_t)uap->files, shared_files,
++	    files_count * sizeof(*shared_files)) != 0 ||
++	    copyin((user_addr_t)uap->mappings, mappings,
++	    mappings_count * sizeof(*mappings)) != 0) {
++		error = EFAULT;
++		goto done;
++	}
++
++	inputs_copied = TRUE;
++
++	trace_stage = "mapping partition";
++	/* Every file contributes a contiguous range; require an exact partition. */
++	for (i = 0; i < files_count; i++) {
++		if (shared_files[i].sf_mappings_count > mappings_count - mappings_next) {
++			error = EINVAL;
++			goto done;
++		}
++		vm_files[i].mappings_count = shared_files[i].sf_mappings_count;
++		vm_files[i].mappings = &mappings[mappings_next];
++		mappings_next += shared_files[i].sf_mappings_count;
++	}
++	if (mappings_next != mappings_count) {
++		error = EINVAL;
++		goto done;
++	}
++
++	trace_stage = "slide fixup";
++	/* dyld supplies the maximum slide in the first file record. */
++	if (shared_files[0].sf_slide != 0) {
++		read_random(&random_value, sizeof(random_value));
++		slide_amount = (random_value % shared_files[0].sf_slide) & SR2_SLIDE_MASK;
++	}
++#if DEVELOPMENT || DEBUG
++	extern bool bootarg_disable_aslr;
++	if (bootarg_disable_aslr) {
++		slide_amount = 0;
++	}
++#endif /* DEVELOPMENT || DEBUG */
++
++	for (i = 0; i < files_count; i++) {
++		shared_files[i].sf_slide = slide_amount;
++		vm_files[i].slide = slide_amount;
++		for (j = 0; j < vm_files[i].mappings_count; j++) {
++			struct shared_file_mapping_slide_np *mapping = &vm_files[i].mappings[j];
++			mach_vm_address_t slid_address;
++			user_addr_t slid_info_address;
++			if (os_add_overflow(mapping->sms_address, slide_amount, &slid_address)) {
++				error = EINVAL;
++				goto done;
++			}
++			mapping->sms_address = slid_address;
++			if (mapping->sms_slide_size != 0) {
++				if (os_add_overflow(mapping->sms_slide_start, slide_amount, &slid_info_address)) {
++					error = EINVAL;
++					goto done;
++				}
++				mapping->sms_slide_start = slid_info_address;
++			}
++		}
++	}
++
++	trace_stage = "process root";
++	/* Hold the process root vnode stable while enforcing root-volume policy. */
++	proc_fdlock(p);
++	root_dir = (void *)p->p_fd->fd_rdir;
++	root_vp = p->p_fd->fd_rdir;
++	if (root_vp == NULL) {
++		root_vp = rootvnode;
++	}
++	if (root_vp != NULL) {
++		vnode_get(root_vp);
++	}
++	is_chrooted = (p->p_fd->fd_rdir != NULL);
++	proc_fdunlock(p);
++	if (root_vp == NULL) {
++		error = EINVAL;
++		goto done;
++	}
++	if (is_chrooted) {
++		error = EPERM;
++		goto done;
++	}
++
++	if (scdir_enforce) {
++		/* Monterey dyld 960 uses XNU 8020's /System/Library/dyld/ path. */
++		trace_stage = "Monterey cache directory lookup";
++		error = vnode_lookup(scdir_path_monterey, 0, &scdir_vp, vfs_context_current());
++		if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
++			paniclog_append_noflush("shared_region: syscall536 cache_dir=%s enforced=%d lookup_errno=%d\n",
++			    scdir_path_monterey, scdir_enforce, error);
++		}
++		if (error != 0) {
++			goto done;
++		}
++	}
++
++	trace_stage = "shared region lookup";
++	shared_region = vm_shared_region_trim_and_get(current_task());
++	if (shared_region == NULL) {
++		error = EINVAL;
++		goto done;
++	}
++
++	for (i = 0; i < files_count; i++) {
++		struct fileproc *fp = NULL;
++		struct vnode *vp;
++		off_t file_size;
++		vm_prot_t maxprot = VM_PROT_ALL;
++		if (vm_files[i].mappings_count == 0) {
++			continue;
++		}
++
++		trace_file = i;
++		trace_fd = shared_files[i].sf_fd;
++		trace_stage = "file descriptor lookup";
++		error = fp_lookup(p, shared_files[i].sf_fd, &fp, 0);
++		if (error != 0) {
++			goto done;
++		}
++		file_state[i].fp = fp;
++		trace_stage = "file type/permissions";
++		if (FILEGLOB_DTYPE(fp->f_fglob) != DTYPE_VNODE || !(fp->f_fglob->fg_flag & FREAD)) {
++			error = EPERM;
++			goto done;
++		}
++		trace_stage = "vnode_getwithref";
++		error = vnode_getwithref((vnode_t)fp->f_fglob->fg_data);
++		if (error != 0) {
++			goto done;
++		}
++		vp = (struct vnode *)fp->f_fglob->fg_data;
++		file_state[i].vp = vp;
++		if (vp->v_type != VREG) {
++			error = EINVAL;
++			goto done;
++		}
++#if CONFIG_MACF
++		trace_stage = "mac_file_check_mmap";
++		error = mac_file_check_mmap(vfs_context_ucred(vfs_context_current()),
++		    fp->f_fglob, VM_PROT_ALL, MAP_FILE, 0, &maxprot);
++		if (error != 0) {
++			goto done;
++		}
++#endif /* CONFIG_MACF */
++
++		trace_stage = "vnode_getattr";
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_flags);
++		error = vnode_getattr(vp, &va, vfs_context_current());
++		if (error != 0) {
++			goto done;
++		}
++		if (va.va_uid != 0) {
++			error = EPERM;
++			goto done;
++		}
++#if CONFIG_CSR
++		if (csr_check(CSR_ALLOW_UNRESTRICTED_FS) != 0 && !(va.va_flags & SF_RESTRICTED)) {
++			error = EPERM;
++			goto done;
++		}
++#else
++		if (vp->v_mount != root_vp->v_mount) {
++			error = EPERM;
++			goto done;
++		}
++#endif /* CONFIG_CSR */
++		trace_stage = "cache directory parent";
++		if (scdir_enforce && vnode_parent(vp) != scdir_vp) {
++			error = EPERM;
++			goto done;
++		}
++		trace_stage = "vnode_size";
++		error = vnode_size(vp, &file_size, vfs_context_current());
++		if (error != 0 || file_size < 0) {
++			if (error == 0) {
++				error = EINVAL;
++			}
++			goto done;
++		}
++		vm_files[i].file_size = (memory_object_size_t)file_size;
++		trace_stage = "ubc_getobject";
++		vm_files[i].file_control = ubc_getobject(vp, UBC_HOLDOBJECT);
++		if (vm_files[i].file_control == MEMORY_OBJECT_CONTROL_NULL) {
++			error = EINVAL;
++			goto done;
++		}
++
++		for (j = 0; j < vm_files[i].mappings_count; j++) {
++			struct shared_file_mapping_slide_np *mapping = &vm_files[i].mappings[j];
++			mach_vm_offset_t file_end;
++			trace_stage = "mapping validation";
++			if (mapping->sms_size == 0) {
++				error = EINVAL;
++				goto done;
++			}
++			error = shared_region_validate_mapping_protections(
++			    mapping->sms_init_prot, mapping->sms_max_prot, maxprot);
++			if (error != 0) {
++				goto done;
++			}
++			if (!(mapping->sms_init_prot & VM_PROT_ZF)) {
++				if (os_add_overflow(mapping->sms_file_offset, mapping->sms_size, &file_end) ||
++				    file_end > vm_files[i].file_size) {
++					error = EINVAL;
++					goto done;
++				}
++				if (cs_system_enforcement() &&
++				    !ubc_cs_is_range_codesigned(vp, mapping->sms_file_offset, mapping->sms_size)) {
++					error = EINVAL;
++					goto done;
++				}
++			}
++		}
++	}
++
++	trace_stage = "map batch";
++	trace_file = 0;
++	trace_fd = -1;
++	kr = vm_shared_region_map_file_batch(shared_region, files_count, vm_files,
++	    root_dir);
++	if (kr == KERN_SUCCESS) {
++		mappings_installed = TRUE;
++	} else {
++		switch (kr) {
++		case KERN_INVALID_ADDRESS:
++			error = EFAULT;
++			break;
++		case KERN_PROTECTION_FAILURE:
++			error = EPERM;
++			break;
++		case KERN_NO_SPACE:
++		case KERN_RESOURCE_SHORTAGE:
++			error = ENOMEM;
++			break;
++		default:
++			error = EINVAL;
++			break;
++		}
++	}
++	if (mappings_installed && (p->p_flag & P_NOSHLIB)) {
++		OSBitAndAtomic(~((uint32_t)P_NOSHLIB), &p->p_flag);
++	}
++
++done:
++	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d stage=%s file=%u fd=%d\n",
++	    p->p_pid, files_count, mappings_count,
++	    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
++	    slide_amount, is_chrooted, error, kr, mappings_installed,
++	    trace_stage, trace_file, trace_fd));
++	if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
++		paniclog_append_noflush("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d stage=%s file=%u fd=%d\n",
++		    p->p_pid, files_count, mappings_count,
++		    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
++		    slide_amount, is_chrooted, error, kr, mappings_installed,
++		    trace_stage, trace_file, trace_fd);
++	}
++	if (file_state != NULL) {
++		for (i = 0; i < files_count; i++) {
++			if (file_state[i].vp != NULL) {
++				if (mappings_installed) {
++					vnode_lock_spin(file_state[i].vp);
++					file_state[i].vp->v_flag |= VSHARED_DYLD;
++					vnode_unlock(file_state[i].vp);
++					if (!(vnode_vfsvisflags(file_state[i].vp) & MNT_NOATIME)) {
++						VATTR_INIT(&va);
++						nanotime(&va.va_access_time);
++						VATTR_SET_ACTIVE(&va, va_access_time);
++						vnode_setattr(file_state[i].vp, &va, vfs_context_current());
++					}
++				}
++				(void)vnode_put(file_state[i].vp);
++			}
++			if (file_state[i].fp != NULL) {
++				fp_drop(p, shared_files[i].sf_fd, file_state[i].fp, 0);
++			}
++		}
++	}
++	if (scdir_vp != NULL) {
++		(void)vnode_put(scdir_vp);
++	}
++	if (root_vp != NULL) {
++		(void)vnode_put(root_vp);
++	}
++	if (shared_region != NULL) {
++		vm_shared_region_deallocate(shared_region);
++	}
++	if (file_state != NULL) {
++		kfree(file_state, files_count * sizeof(*file_state));
++	}
++	if (vm_files != NULL) {
++		kfree(vm_files, files_count * sizeof(*vm_files));
++	}
++	if (mappings != NULL) {
++		kfree(mappings, mappings_count * sizeof(*mappings));
++	}
++	if (shared_files != NULL) {
++		kfree(shared_files, files_count * sizeof(*shared_files));
++	}
++	return error;
++}
++
+ /* sysctl overflow room */
+ 
+ SYSCTL_INT(_vm, OID_AUTO, pagesize, CTLFLAG_RD | CTLFLAG_LOCKED,
+diff --git a/Kernel/xnu/osfmk/kern/task_ident.c b/Kernel/xnu/osfmk/kern/task_ident.c
+new file mode 100644
+index 000000000..792d08a89
+--- /dev/null
++++ b/Kernel/xnu/osfmk/kern/task_ident.c
+@@ -0,0 +1,228 @@
++/*
++ * Copyright (c) 2020 Apple Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted and modified from Apple XNU (xnu-8020.140.41) for
++ * ravynOS Darwin 19.6 compatibility (2026-10-24 to 2026-11-15).
++ * Included in support of clause 2.2(b) of the Apple Public Source
++ * License, Version 2.0.
++ */
++
++
++#include <os/refcnt.h>
++#include <kern/task_ident.h>
++#include <kern/task.h>
++#include <kern/ipc_tt.h>
++#include <kern/ipc_kobject.h>
++#include <kern/kalloc.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_space.h>
++#include <mach/notify.h>
++#include <mach/task.h>
++
++/* Keep the exact BSD proc_ident layout without importing BSD internals into
++ * osfmk. proc_find_ident validates PID, uniqueid and exec identity version. */
++struct proc_ident { uint64_t p_uniqueid; int p_pid; int p_idversion; };
++struct proc;
++struct ucred;
++extern struct proc *proc_find(int);
++extern struct proc *proc_find_ident(const struct proc_ident *);
++extern struct proc_ident proc_ident(struct proc *);
++extern int proc_rele(struct proc *);
++extern task_t proc_task(struct proc *);
++extern kern_return_t task_conversion_eval(task_t, task_t);
++#if CONFIG_MACF
++extern int mac_proc_check_task_id_token_get_task(struct proc *, unsigned int);
++#endif
++
++struct task_id_token {
++    struct proc_ident ident;
++    ipc_port_t port;
++    os_refcnt_t refs;
++};
++
++void
++task_id_token_release(task_id_token_t token)
++{
++    if (!token || os_ref_release(&token->refs) != 0) return;
++    ipc_port_t port = token->port;
++    if (IP_VALID(port)) {
++        /* Serialize the last release with converter try-retains. A converter
++         * must neither resurrect the object nor dereference a freed token. */
++        ip_lock(port);
++        assert(ip_get_kobject(port) == (ipc_kobject_t)token);
++        ipc_kobject_set_atomically(port, IKO_NULL, IKOT_NONE);
++        ip_unlock(port);
++        ipc_port_dealloc_kernel(port);
++    }
++    bzero(token, sizeof(*token));
++    kfree(token, sizeof(*token));
++}
++
++task_id_token_t
++convert_port_to_task_id_token(ipc_port_t port)
++{
++    task_id_token_t token = TASK_ID_TOKEN_NULL;
++    if (!IP_VALID(port)) return token;
++    ip_lock(port);
++    if (ip_active(port) && ip_kotype(port) == IKOT_TASK_ID_TOKEN) {
++        task_id_token_t candidate = (task_id_token_t)ip_get_kobject(port);
++        if (candidate && os_ref_retain_try(&candidate->refs)) token = candidate;
++    }
++    ip_unlock(port);
++    return token;
++}
++
++ipc_port_t
++convert_task_id_token_to_port(task_id_token_t token)
++{
++    if (!token) return IP_NULL;
++    boolean_t donated = ipc_kobject_make_send_lazy_alloc_port(&token->port,
++        (ipc_kobject_t)token, IKOT_TASK_ID_TOKEN);
++    ipc_port_t port = token->port;
++    if (!donated) task_id_token_release(token);
++    return port;
++}
++
++void
++task_id_token_notify(mach_msg_header_t *message)
++{
++    /* Called only after ipc_kobject_notify verifies the kernel audit/security
++     * trailer. A stale no-senders notification still owns its donated ref. */
++    ipc_port_t port = message->msgh_remote_port;
++    ip_lock(port);
++    task_id_token_t token = (task_id_token_t)ip_get_kobject(port);
++    assert(ip_active(port) && ip_kotype(port) == IKOT_TASK_ID_TOKEN && token);
++    ip_unlock(port);
++    task_id_token_release(token);
++}
++
++kern_return_t
++task_create_identity_token(task_t task, task_id_token_t *out)
++{
++    if (!out) return KERN_INVALID_ARGUMENT;
++    *out = TASK_ID_TOKEN_NULL;
++    if (task == TASK_NULL || task == kernel_task) return KERN_INVALID_ARGUMENT;
++    /* Darwin 19 has no lookup-by-corpse-uniqueid lifetime protocol. */
++    if (is_corpsetask(task)) return KERN_NOT_SUPPORTED;
++    if (!task->active) return KERN_INVALID_ARGUMENT;
++    struct proc *p = proc_find(task_pid(task));
++    if (!p) return KERN_NOT_FOUND;
++    struct proc_ident identity = proc_ident(p);
++    if (proc_task(p) != task) {
++        proc_rele(p);
++        return KERN_NOT_FOUND;
++    }
++    proc_rele(p);
++    task_id_token_t token = kalloc(sizeof(*token));
++    if (!token) return KERN_RESOURCE_SHORTAGE;
++    bzero(token, sizeof(*token));
++    token->ident = identity;
++    os_ref_init_count(&token->refs, NULL, 1);
++    *out = token;
++    return KERN_SUCCESS;
++}
++
++static kern_return_t
++task_identity_token_resolve(task_id_token_t token, task_t *out)
++{
++    *out = TASK_NULL;
++    if (!token) return KERN_INVALID_ARGUMENT;
++    struct proc *p = proc_find_ident(&token->ident);
++    if (!p) return KERN_NOT_FOUND;
++    task_t task = proc_task(p);
++    if (task == TASK_NULL || task == kernel_task || !task->active) {
++        proc_rele(p);
++        return KERN_NOT_FOUND;
++    }
++    task_reference(task);
++    proc_rele(p);
++    *out = task;
++    return KERN_SUCCESS;
++}
++
++kern_return_t
++task_id_token_port_name_to_task(mach_port_name_t name, task_t *out)
++{
++    if (!out) return KERN_INVALID_ARGUMENT;
++    *out = TASK_NULL;
++    if (!MACH_PORT_VALID(name)) return KERN_INVALID_ARGUMENT;
++    ipc_port_t port;
++    kern_return_t kr = ipc_port_translate_send(current_space(), name, &port);
++    if (kr != KERN_SUCCESS) return KERN_INVALID_ARGUMENT;
++    task_id_token_t token = TASK_ID_TOKEN_NULL;
++    if (ip_kotype(port) == IKOT_TASK_ID_TOKEN) {
++        task_id_token_t candidate = (task_id_token_t)ip_get_kobject(port);
++        if (candidate && os_ref_retain_try(&candidate->refs)) token = candidate;
++    }
++    ip_unlock(port);
++    kr = task_identity_token_resolve(token, out);
++    task_id_token_release(token);
++    return kr;
++}
++
++kern_return_t
++task_identity_token_get_task_port(task_id_token_t token, task_flavor_t flavor,
++    mach_port_t *out)
++{
++    if (!out) return KERN_INVALID_ARGUMENT;
++    *out = IP_NULL;
++    if (flavor > TASK_FLAVOR_NAME) return KERN_INVALID_ARGUMENT;
++    /* Do not substitute a control port for an unsupported inspect flavor. */
++    if (flavor == TASK_FLAVOR_INSPECT) return KERN_NOT_SUPPORTED;
++    task_t task;
++    kern_return_t kr = task_identity_token_resolve(token, &task);
++    if (kr != KERN_SUCCESS) return kr;
++    if (flavor != TASK_FLAVOR_NAME && task_conversion_eval(current_task(), task)) {
++        task_deallocate(task);
++        return KERN_INVALID_ARGUMENT;
++    }
++#if CONFIG_MACF
++    if (task != current_task()) {
++        struct proc *p = proc_find_ident(&token->ident);
++        if (!p || proc_task(p) != task) {
++            if (p) proc_rele(p);
++            task_deallocate(task);
++            return KERN_NOT_FOUND;
++        }
++        int denied = mac_proc_check_task_id_token_get_task(p, flavor);
++        proc_rele(p);
++        if (denied) {
++            task_deallocate(task);
++            return KERN_DENIED;
++        }
++    }
++#endif
++    /* Each real converter consumes the referenced task. */
++    switch (flavor) {
++    case TASK_FLAVOR_CONTROL: *out = convert_task_to_port(task); break;
++    case TASK_FLAVOR_READ: *out = convert_task_read_to_port(task); break;
++    case TASK_FLAVOR_NAME: *out = convert_task_name_to_port(task); break;
++    default: task_deallocate(task); return KERN_INVALID_ARGUMENT;
++    }
++    return IP_VALID(*out) ? KERN_SUCCESS : KERN_FAILURE;
++}
+diff --git a/Kernel/xnu/osfmk/kern/task_ident.h b/Kernel/xnu/osfmk/kern/task_ident.h
+new file mode 100644
+index 000000000..19773c992
+--- /dev/null
++++ b/Kernel/xnu/osfmk/kern/task_ident.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (c) 2020 Apple Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted and modified from Apple XNU (xnu-8020.140.41) for
++ * ravynOS Darwin 19.6 compatibility (2026-10-24 to 2026-11-15).
++ * Included in support of clause 2.2(b) of the Apple Public Source
++ * License, Version 2.0.
++ */
++
++
++#ifndef _KERN_TASK_IDENT_H
++#define _KERN_TASK_IDENT_H
++#include <kern/kern_types.h>
++#include <mach/mach_types.h>
++#include <mach/task_info.h>
++__BEGIN_DECLS
++typedef struct task_id_token *task_id_token_t;
++#define TASK_ID_TOKEN_NULL ((task_id_token_t)0)
++kern_return_t task_id_token_port_name_to_task(mach_port_name_t, task_t *);
++void task_id_token_release(task_id_token_t);
++ipc_port_t convert_task_id_token_to_port(task_id_token_t);
++task_id_token_t convert_port_to_task_id_token(ipc_port_t);
++void task_id_token_notify(mach_msg_header_t *);
++kern_return_t task_create_identity_token(task_t, task_id_token_t *);
++kern_return_t task_identity_token_get_task_port(task_id_token_t, task_flavor_t, mach_port_t *);
++__END_DECLS
++#endif
+diff --git a/Kernel/xnu/osfmk/vm/vm_shared_region.c b/Kernel/xnu/osfmk/vm/vm_shared_region.c
+index 341ce4754..94bfeca09 100644
+--- a/Kernel/xnu/osfmk/vm/vm_shared_region.c
++++ b/Kernel/xnu/osfmk/vm/vm_shared_region.c
+@@ -20,6 +20,11 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/*
++ * NOTICE: This file was modified for the ravynOS macOS bring-up project
++ * (2026-10-18 to 2026-11-15). Included in support of clause 2.2(b) of the
++ * Apple Public Source License, Version 2.0.
++ */
+ 
+ /*
+  * Shared region (... and comm page)
+@@ -103,6 +108,7 @@
+ #include <kern/thread_call.h>
+ 
+ #include <mach/mach_vm.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <vm/vm_map.h>
+ #include <vm/vm_shared_region.h>
+@@ -196,6 +202,14 @@ static void post_sys_powersource_internal(int i, int internal);
+ void
+ vm_shared_region_init(void)
+ {
++	int boot_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
++	/* Capture early dyld failures before a userspace sysctl is available. */
++	if (PE_parse_boot_argn("shared_region_trace", &boot_trace_level,
++	    sizeof(boot_trace_level)) &&
++	    boot_trace_level >= SHARED_REGION_TRACE_ERROR_LVL &&
++	    boot_trace_level <= SHARED_REGION_TRACE_INFO_LVL) {
++		shared_region_trace_level = boot_trace_level;
++	}
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: -> init\n"));
+ 
+@@ -345,17 +359,21 @@ vm_shared_region_get_slide(
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: -> vm_shared_region_get_slide(%p)\n",
+ 		(void *)VM_KERNEL_ADDRPERM(shared_region)));
++	uint32_t slide = shared_region->sr_slide;
++
+ 	assert(shared_region->sr_ref_count > 1);
++	if (slide == 0) {
++		slide = shared_region->sr_slide_info.slide;
++	}
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: vm_shared_region_get_slide(%p) <- %u\n",
+-		(void *)VM_KERNEL_ADDRPERM(shared_region),
+-		shared_region->sr_slide_info.slide));
++		(void *)VM_KERNEL_ADDRPERM(shared_region), slide));
+ 
+ 	/* 0 if we haven't slid */
+ 	assert(shared_region->sr_slide_info.slide_object != NULL ||
+ 	    shared_region->sr_slide_info.slide == 0);
+ 
+-	return shared_region->sr_slide_info.slide;
++	return slide;
+ }
+ 
+ vm_shared_region_slide_info_t
+@@ -844,18 +862,20 @@ vm_shared_region_create(
+ 
+ 	/* grab a reference for the caller */
+ 	shared_region->sr_ref_count = 1;
++	shared_region->sr_slide = 0;
+ 
+ 	/* And set up slide info */
+ 	si = &shared_region->sr_slide_info;
+ 	si->start = 0;
+ 	si->end = 0;
+ 	si->slide = 0;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	si->si_ptrauth = FALSE; /* no pointer authentication by default */
+ #endif /* HAS_APPLE_PAC */
+ 	si->slide_object = NULL;
+ 	si->slide_info_size = 0;
+ 	si->slide_info_entry = NULL;
++	si->si_dynamic = FALSE;
+ 
+ 	/* Initialize UUID and other metadata */
+ 	memset(&shared_region->sr_uuid, '\0', sizeof(shared_region->sr_uuid));
+@@ -1102,6 +1122,7 @@ vm_shared_region_undo_mappings(
+ 			sr_base_address),
+ 			mappings[j].sfm_size);
+ 		assert(kr2 == KERN_SUCCESS);
++		mappings[j].sfm_size = 0;
+ 	}
+ 
+ 	if (reset_shared_region_state) {
+@@ -1128,8 +1149,15 @@ vm_shared_region_undo_mappings(
+  * It will return KERN_SUCCESS if the mappings were successfully established
+  * or if they were already established identically by another process.
+  */
+-kern_return_t
+-vm_shared_region_map_file(
++struct vm_shared_region_map_batch_state {
++	mach_vm_offset_t        first_mapping;
++	mach_vm_offset_t        min_address;
++	mach_vm_offset_t        max_address;
++	vm_map_offset_t         lowest_unnestable_addr;
++};
++
++static kern_return_t
++vm_shared_region_map_file_internal(
+ 	vm_shared_region_t              shared_region,
+ 	unsigned int                    mappings_count,
+ 	struct shared_file_mapping_np   *mappings,
+@@ -1138,7 +1166,8 @@ vm_shared_region_map_file(
+ 	void                            *root_dir,
+ 	uint32_t                        slide,
+ 	user_addr_t                     slide_start,
+-	user_addr_t                     slide_size)
++	user_addr_t                     slide_size,
++	struct vm_shared_region_map_batch_state *batch_state)
+ {
+ 	kern_return_t           kr;
+ 	vm_object_t             file_object;
+@@ -1174,37 +1203,29 @@ vm_shared_region_map_file(
+ 
+ 	kr = KERN_SUCCESS;
+ 
+-	vm_shared_region_lock();
+-	assert(shared_region->sr_ref_count > 1);
++	if (batch_state == NULL) {
++		vm_shared_region_lock();
++		assert(shared_region->sr_ref_count > 1);
+ 
+-	if (shared_region->sr_root_dir != root_dir) {
+-		/*
+-		 * This shared region doesn't match the current root
+-		 * directory of this process.  Deny the mapping to
+-		 * avoid tainting the shared region with something that
+-		 * doesn't quite belong into it.
+-		 */
+-		vm_shared_region_unlock();
+-		kr = KERN_PROTECTION_FAILURE;
+-		goto done;
+-	}
++		if (shared_region->sr_root_dir != root_dir) {
++			/* Do not taint a region with mappings from another root. */
++			vm_shared_region_unlock();
++			kr = KERN_PROTECTION_FAILURE;
++			goto done;
++		}
+ 
+-	/*
+-	 * Make sure we handle only one mapping at a time in a given
+-	 * shared region, to avoid race conditions.  This should not
+-	 * happen frequently...
+-	 */
+-	while (shared_region->sr_mapping_in_progress) {
+-		/* wait for our turn... */
+-		vm_shared_region_sleep(&shared_region->sr_mapping_in_progress,
+-		    THREAD_UNINT);
++		while (shared_region->sr_mapping_in_progress) {
++			vm_shared_region_sleep(&shared_region->sr_mapping_in_progress,
++			    THREAD_UNINT);
++		}
++		assert(!shared_region->sr_mapping_in_progress);
++		assert(shared_region->sr_ref_count > 1);
++		shared_region->sr_mapping_in_progress = TRUE;
++		vm_shared_region_unlock();
++	} else {
++		assert(shared_region->sr_mapping_in_progress);
++		assert(shared_region->sr_root_dir == root_dir);
+ 	}
+-	assert(!shared_region->sr_mapping_in_progress);
+-	assert(shared_region->sr_ref_count > 1);
+-	/* let others know we're working in this shared region */
+-	shared_region->sr_mapping_in_progress = TRUE;
+-
+-	vm_shared_region_unlock();
+ 
+ 	/* no need to lock because this data is never modified... */
+ 	sr_handle = shared_region->sr_mem_entry;
+@@ -1458,7 +1479,7 @@ vm_shared_region_map_file(
+ 		}
+ 	}
+ 
+-	if (kr == KERN_SUCCESS) {
++	if (kr == KERN_SUCCESS && batch_state == NULL) {
+ 		/* adjust the map's "lowest_unnestable_start" */
+ 		lowest_unnestable_addr &= ~(pmap_nesting_size_min - 1);
+ 		if (lowest_unnestable_addr !=
+@@ -1470,10 +1491,35 @@ vm_shared_region_map_file(
+ 		}
+ 	}
+ 
++	if (batch_state != NULL) {
++		if (kr == KERN_SUCCESS) {
++			if (batch_state->first_mapping == (mach_vm_offset_t)-1 &&
++			    first_mapping != (mach_vm_offset_t)-1) {
++				batch_state->first_mapping = first_mapping;
++			}
++			if (sfm_min_address < batch_state->min_address) {
++				batch_state->min_address = sfm_min_address;
++			}
++			if (sfm_max_address > batch_state->max_address) {
++				batch_state->max_address = sfm_max_address;
++			}
++			if (lowest_unnestable_addr != 0 &&
++			    (batch_state->lowest_unnestable_addr == 0 ||
++			    lowest_unnestable_addr < batch_state->lowest_unnestable_addr)) {
++				batch_state->lowest_unnestable_addr = lowest_unnestable_addr;
++			}
++		}
++		goto done;
++	}
++
+ 	vm_shared_region_lock();
+ 	assert(shared_region->sr_ref_count > 1);
+ 	assert(shared_region->sr_mapping_in_progress);
+ 
++	if (kr == KERN_SUCCESS && slide != 0 && shared_region->sr_slide == 0) {
++		shared_region->sr_slide = slide;
++	}
++
+ 	/* set "sr_first_mapping"; dyld uses it to validate the shared cache */
+ 	if (kr == KERN_SUCCESS &&
+ 	    shared_region->sr_first_mapping == (mach_vm_offset_t) -1) {
+@@ -1570,6 +1616,347 @@ done:
+ 	return kr;
+ }
+ 
++kern_return_t
++vm_shared_region_map_file(
++	vm_shared_region_t              shared_region,
++	unsigned int                    mappings_count,
++	struct shared_file_mapping_np   *mappings,
++	memory_object_control_t         file_control,
++	memory_object_size_t            file_size,
++	void                            *root_dir,
++	uint32_t                        slide,
++	user_addr_t                     slide_start,
++	user_addr_t                     slide_size)
++{
++	return vm_shared_region_map_file_internal(shared_region, mappings_count,
++	    mappings, file_control, file_size, root_dir, slide, slide_start,
++	    slide_size, NULL);
++}
++
++kern_return_t
++vm_shared_region_map_file_batch(
++	vm_shared_region_t shared_region,
++	unsigned int files_count,
++	struct vm_shared_region_file_mappings *files,
++	void *root_dir)
++{
++	struct vm_shared_region_map_batch_state state;
++	struct shared_file_mapping_np *flat_mappings = NULL;
++	unsigned int total_mappings = 0;
++	uint32_t requested_slide = 0;
++	unsigned int slide_mappings_count = 0;
++	unsigned int slide_mappings_installed = 0;
++	unsigned int mappings_to_undo = 0;
++	unsigned int mapping_index = 0;
++	unsigned int file_index;
++	unsigned int map_index;
++	vm_map_t sr_map = NULL;
++	mach_vm_offset_t sr_base_address = 0;
++	ipc_port_t sr_handle;
++	vm_named_entry_t sr_mem_entry;
++	kern_return_t kr = KERN_SUCCESS;
++	boolean_t mapping_in_progress_owned = FALSE;
++	boolean_t slide_in_progress_owned = FALSE;
++	struct _dyld_cache_header sr_cache_header;
++	boolean_t have_cache_header = FALSE;
++	struct dyld_uuid_info_64 *batch_images = NULL;
++	uint32_t batch_images_count = 0;
++
++	if (shared_region == NULL || files == NULL || files_count == 0 || files_count > 256) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (file_index = 0; file_index < files_count; file_index++) {
++		if (files[file_index].mappings_count > 2048 - total_mappings ||
++		    (files[file_index].mappings_count != 0 &&
++		    (files[file_index].mappings == NULL ||
++		    files[file_index].file_control == MEMORY_OBJECT_CONTROL_NULL))) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		if (files[file_index].slide != 0) {
++			if (requested_slide != 0 && requested_slide != files[file_index].slide) {
++				return KERN_INVALID_ARGUMENT;
++			}
++			requested_slide = files[file_index].slide;
++		}
++		total_mappings += files[file_index].mappings_count;
++	}
++	if (total_mappings == 0) {
++		return KERN_SUCCESS;
++	}
++
++	flat_mappings = (struct shared_file_mapping_np *)kalloc(
++	    total_mappings * sizeof(*flat_mappings));
++	if (flat_mappings == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	bzero(flat_mappings, total_mappings * sizeof(*flat_mappings));
++	for (file_index = 0; file_index < files_count; file_index++) {
++		for (map_index = 0; map_index < files[file_index].mappings_count; map_index++) {
++			struct shared_file_mapping_slide_np *source = &files[file_index].mappings[map_index];
++			struct shared_file_mapping_np *destination = &flat_mappings[mapping_index++];
++			if (source->sms_size == 0 || source->sms_address == 0) {
++				kr = KERN_INVALID_ARGUMENT;
++				goto done;
++			}
++			if (source->sms_max_prot & VM_PROT_SLIDE) {
++				if (source->sms_slide_size == 0) {
++					kr = KERN_INVALID_ARGUMENT;
++					goto done;
++				}
++				slide_mappings_count++;
++			} else if (source->sms_slide_size != 0) {
++				kr = KERN_INVALID_ARGUMENT;
++				goto done;
++			}
++			destination->sfm_address = source->sms_address;
++			destination->sfm_size = source->sms_size;
++			destination->sfm_file_offset = source->sms_file_offset;
++			destination->sfm_max_prot = source->sms_max_prot;
++			destination->sfm_init_prot = source->sms_init_prot |
++			    (source->sms_max_prot & VM_PROT_SLIDE);
++		}
++	}
++
++	state.first_mapping = (mach_vm_offset_t)-1;
++	state.min_address = (mach_vm_offset_t)-1;
++	state.max_address = 0;
++	state.lowest_unnestable_addr = 0;
++
++	vm_shared_region_lock();
++	assert(shared_region->sr_ref_count > 1);
++	if (shared_region->sr_root_dir != root_dir) {
++		vm_shared_region_unlock();
++		kr = KERN_PROTECTION_FAILURE;
++		goto done;
++	}
++	while (shared_region->sr_mapping_in_progress) {
++		vm_shared_region_sleep(&shared_region->sr_mapping_in_progress, THREAD_UNINT);
++	}
++	assert(!shared_region->sr_mapping_in_progress);
++	if (shared_region->sr_first_mapping != (mach_vm_offset_t)-1 ||
++	    (requested_slide != 0 && shared_region->sr_slide != 0 &&
++	    shared_region->sr_slide != requested_slide) ||
++	    (requested_slide != 0 && shared_region->sr_slide_info.slide != 0 &&
++	    shared_region->sr_slide_info.slide != requested_slide)) {
++		vm_shared_region_unlock();
++		kr = KERN_INVALID_ARGUMENT;
++		goto done;
++	}
++	shared_region->sr_mapping_in_progress = TRUE;
++	mapping_in_progress_owned = TRUE;
++	vm_shared_region_unlock();
++
++	sr_handle = shared_region->sr_mem_entry;
++	sr_mem_entry = (vm_named_entry_t)ip_get_kobject(sr_handle);
++	sr_map = sr_mem_entry->backing.map;
++	sr_base_address = shared_region->sr_base_address;
++	for (mapping_index = 0; mapping_index < total_mappings; mapping_index++) {
++		if (flat_mappings[mapping_index].sfm_address < sr_base_address) {
++			kr = KERN_INVALID_ARGUMENT;
++			goto done;
++		}
++	}
++
++	/* Map every file-backed region first; relocation pagers come in pass two. */
++	mapping_index = 0;
++	for (file_index = 0; file_index < files_count; file_index++) {
++		struct vm_shared_region_file_mappings *file = &files[file_index];
++		if (file->mappings_count == 0) {
++			continue;
++		}
++		kr = vm_shared_region_map_file_internal(shared_region,
++		    file->mappings_count,
++		    &flat_mappings[mapping_index],
++		    file->file_control,
++		    file->file_size,
++		    root_dir,
++		    file->slide,
++		    0,
++		    0,
++		    &state);
++		if (kr != KERN_SUCCESS) {
++			goto done;
++		}
++		mapping_index += file->mappings_count;
++		mappings_to_undo = mapping_index;
++	}
++	mappings_to_undo = total_mappings;
++
++	if (slide_mappings_count != 0) {
++		vm_shared_region_lock();
++		while (shared_region->sr_slide_in_progress) {
++			vm_shared_region_sleep(&shared_region->sr_slide_in_progress, THREAD_UNINT);
++		}
++		shared_region->sr_slide_in_progress = TRUE;
++		slide_in_progress_owned = TRUE;
++		vm_shared_region_unlock();
++	}
++	mapping_index = 0;
++	for (file_index = 0; file_index < files_count; file_index++) {
++		struct vm_shared_region_file_mappings *file = &files[file_index];
++		for (map_index = 0; map_index < file->mappings_count; map_index++) {
++			struct shared_file_mapping_slide_np *mapping = &file->mappings[map_index];
++			mach_vm_offset_t slid_mapping;
++			if (!(mapping->sms_max_prot & VM_PROT_SLIDE)) {
++				mapping_index++;
++				continue;
++			}
++			if (flat_mappings[mapping_index].sfm_size == 0) {
++				mapping_index++;
++				continue;
++			}
++			if (mapping->sms_address < sr_base_address) {
++				kr = KERN_INVALID_ARGUMENT;
++				goto done;
++			}
++		slid_mapping = mapping->sms_address - sr_base_address;
++			kr = vm_shared_region_slide_mapping_dynamic(shared_region,
++			    mapping->sms_slide_start,
++			    mapping->sms_slide_size,
++			    mapping->sms_file_offset,
++			    mapping->sms_size,
++			    slid_mapping,
++			    file->slide,
++			    file->file_control);
++			if (kr != KERN_SUCCESS) {
++				goto done;
++			}
++			slide_mappings_installed++;
++			mapping_index++;
++		}
++	}
++
++	/*
++	 * Validate and copy in the shared cache header BEFORE acquiring
++	 * vm_shared_region_lock() or publishing sr_first_mapping / sr_slide.
++	 * If copyin() fails, roll back the installed mappings cleanly instead
++	 * of publishing partial state or panicking on DEVELOPMENT || DEBUG.
++	 */
++	if (!shared_region->sr_uuid_copied &&
++	    state.first_mapping != (mach_vm_offset_t)-1) {
++		int copyin_err = copyin(sr_base_address + state.first_mapping,
++		    (char *)&sr_cache_header, sizeof(sr_cache_header));
++		if (copyin_err != 0) {
++			SHARED_REGION_TRACE_ERROR(
++				("shared_region: batch shared cache header copyin failed: %d\n",
++				copyin_err));
++			kr = KERN_INVALID_ADDRESS;
++			goto done;
++		}
++		have_cache_header = TRUE;
++
++		if (task_pid(current_task()) == 1 &&
++		    sr_cache_header.locallyBuiltCache &&
++		    sr_cache_header.imagesTextCount > 0 &&
++		    sr_cache_header.imagesTextCount < UINT32_MAX) {
++			size_t image_array_length = 0;
++			size_t uuid_array_length = 0;
++			if (!os_mul_overflow(sr_cache_header.imagesTextCount,
++			    sizeof(struct _dyld_cache_image_text_info), &image_array_length) &&
++			    !os_mul_overflow(sr_cache_header.imagesTextCount,
++			    sizeof(struct dyld_uuid_info_64), &uuid_array_length)) {
++				struct _dyld_cache_image_text_info *image_layout =
++				    kalloc(image_array_length);
++				if (image_layout != NULL) {
++					if (copyin(sr_base_address + state.first_mapping +
++					    sr_cache_header.imagesTextOffset,
++					    (char *)image_layout, image_array_length) == 0) {
++						batch_images = kalloc(uuid_array_length);
++						if (batch_images != NULL) {
++							for (size_t index = 0; index < sr_cache_header.imagesTextCount; index++) {
++								memcpy(&batch_images[index].imageUUID,
++								    &image_layout[index].uuid,
++								    sizeof(batch_images[index].imageUUID));
++								batch_images[index].imageLoadAddress =
++								    image_layout[index].loadAddress;
++							}
++							batch_images_count = (uint32_t)sr_cache_header.imagesTextCount;
++						}
++					}
++					kfree(image_layout, image_array_length);
++				}
++			}
++		}
++	}
++
++	/* Publish first-mapping/UUID state only after header validation succeeded. */
++	vm_shared_region_lock();
++	assert(shared_region->sr_mapping_in_progress);
++	if (requested_slide != 0 && shared_region->sr_slide == 0) {
++		shared_region->sr_slide = requested_slide;
++	}
++	if (shared_region->sr_first_mapping == (mach_vm_offset_t)-1 &&
++	    state.first_mapping != (mach_vm_offset_t)-1) {
++		shared_region->sr_first_mapping = state.first_mapping;
++	}
++	if (have_cache_header && !shared_region->sr_uuid_copied) {
++		memcpy(&shared_region->sr_uuid, &sr_cache_header.uuid, sizeof(shared_region->sr_uuid));
++		shared_region->sr_uuid_copied = TRUE;
++		if (batch_images != NULL && shared_region->sr_images == NULL) {
++			shared_region->sr_images = batch_images;
++			shared_region->sr_images_count = batch_images_count;
++			batch_images = NULL;
++		}
++	}
++	if (task_pid(current_task()) == 1) {
++		init_task_shared_region = shared_region;
++	}
++	if (slide_in_progress_owned && slide_mappings_installed != 0) {
++		shared_region->sr_slid = TRUE;
++		shared_region->sr_ref_count++;
++#ifndef CONFIG_EMBEDDED
++		shared_region_completed_slide = TRUE;
++#endif
++	}
++	if (slide_in_progress_owned) {
++		shared_region->sr_slide_in_progress = FALSE;
++		thread_wakeup((event_t)&shared_region->sr_slide_in_progress);
++		slide_in_progress_owned = FALSE;
++	}
++	if (state.min_address != (mach_vm_offset_t)-1 && state.max_address > state.min_address) {
++		state.lowest_unnestable_addr &= ~(pmap_nesting_size_min - 1);
++		if (state.lowest_unnestable_addr != 0 &&
++		    state.lowest_unnestable_addr != sr_map->lowest_unnestable_start) {
++			vm_map_lock(sr_map);
++			sr_map->lowest_unnestable_start = state.lowest_unnestable_addr;
++			vm_map_unlock(sr_map);
++		}
++		pmap_trim(current_map()->pmap, sr_map->pmap, state.min_address,
++		    state.min_address, state.max_address - state.min_address);
++	}
++	shared_region->sr_mapping_in_progress = FALSE;
++	thread_wakeup((event_t)&shared_region->sr_mapping_in_progress);
++	vm_shared_region_unlock();
++	mapping_in_progress_owned = FALSE;
++
++done:
++	if (slide_in_progress_owned) {
++		vm_shared_region_lock();
++		shared_region->sr_slide_in_progress = FALSE;
++		thread_wakeup((event_t)&shared_region->sr_slide_in_progress);
++		vm_shared_region_unlock();
++	}
++	if (mapping_in_progress_owned) {
++		if (kr != KERN_SUCCESS && sr_map != NULL && flat_mappings != NULL &&
++		    mappings_to_undo != 0) {
++			vm_shared_region_undo_mappings(sr_map, sr_base_address,
++			    flat_mappings, mappings_to_undo);
++		}
++		vm_shared_region_lock();
++		assert(shared_region->sr_mapping_in_progress);
++		shared_region->sr_mapping_in_progress = FALSE;
++		thread_wakeup((event_t)&shared_region->sr_mapping_in_progress);
++		vm_shared_region_unlock();
++	}
++	if (batch_images != NULL) {
++		kfree(batch_images, batch_images_count * sizeof(*batch_images));
++	}
++	if (flat_mappings != NULL) {
++		kfree(flat_mappings, total_mappings * sizeof(*flat_mappings));
++	}
++	return kr;
++}
++
+ /*
+  * Retrieve a task's shared region and grab an extra reference to
+  * make sure it doesn't disappear while the caller is using it.
+@@ -1942,11 +2329,14 @@ vm_shared_region_slide_mapping(
+ 	si->start = start;
+ 	si->end = si->start + size;
+ 	si->slide = slide;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	if (sr->sr_cpu_type == CPU_TYPE_ARM64 &&
+ 	    sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E) {
+ 		/* arm64e has pointer authentication */
+ 		si->si_ptrauth = TRUE;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++        printf("RAVYN ARM CACHE: arm64e shared region enables authenticated rebases\n");
++#endif
+ 	}
+ #endif /* HAS_APPLE_PAC */
+ 
+@@ -2213,6 +2603,189 @@ fail:
+ 	return KERN_FAILURE;
+ }
+ 
++static kern_return_t
++vm_shared_region_slide_sanity_check_info(vm_shared_region_slide_info_t si)
++{
++	vm_shared_region_slide_info_entry_t s_info;
++	kern_return_t kr;
++
++	s_info = si->slide_info_entry;
++	if (s_info == NULL || si->slide_info_size < sizeof(s_info->version)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	kr = mach_vm_protect(kernel_map,
++	    (mach_vm_offset_t)(vm_offset_t)s_info,
++	    (mach_vm_size_t)si->slide_info_size,
++	    TRUE, VM_PROT_READ);
++	if (kr != KERN_SUCCESS) {
++		panic("vm_shared_region_slide_sanity_check_info: vm_protect() error 0x%x\n", kr);
++	}
++
++	if (s_info->version == 1) {
++		kr = vm_shared_region_slide_sanity_check_v1(&s_info->v1);
++	} else if (s_info->version == 2) {
++		kr = vm_shared_region_slide_sanity_check_v2(&s_info->v2, si->slide_info_size);
++	} else if (s_info->version == 3) {
++		kr = vm_shared_region_slide_sanity_check_v3(&s_info->v3, si->slide_info_size);
++	} else if (s_info->version == 4) {
++		kr = vm_shared_region_slide_sanity_check_v4(&s_info->v4, si->slide_info_size);
++	} else {
++		kr = KERN_FAILURE;
++	}
++	return kr;
++}
++
++/*
++ * Install one independently slid mapping.  Unlike the legacy path, this
++ * allocates a slide-info object whose lifetime is owned by the pager, so a
++ * split shared cache can keep multiple slide contexts alive at once.
++ */
++kern_return_t
++vm_shared_region_slide_mapping_dynamic(
++	vm_shared_region_t      sr,
++	user_addr_t             slide_info_address,
++	mach_vm_size_t          slide_info_size,
++	mach_vm_offset_t        file_offset,
++	mach_vm_size_t          file_size,
++	mach_vm_offset_t        slid_mapping,
++	uint32_t                slide,
++	memory_object_control_t file_control)
++{
++	kern_return_t kr = KERN_SUCCESS;
++	vm_shared_region_slide_info_t si = NULL;
++	vm_object_t object = VM_OBJECT_NULL;
++	vm_map_entry_t slid_entry = VM_MAP_ENTRY_NULL;
++	vm_map_entry_t tmp_entry = VM_MAP_ENTRY_NULL;
++	struct vm_map_entry tmp_entry_store;
++	memory_object_t sr_pager = MEMORY_OBJECT_NULL;
++	vm_map_t sr_map;
++	vm_map_offset_t map_addr;
++	vm_map_kernel_flags_t vmk_flags;
++	boolean_t pager_owns_si = FALSE;
++
++	if (file_control == MEMORY_OBJECT_CONTROL_NULL || slide_info_size == 0 ||
++	    slide_info_size > SANE_SLIDE_INFO_SIZE || slid_mapping == (mach_vm_offset_t)-1) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	si = (vm_shared_region_slide_info_t)kalloc(sizeof(*si));
++	if (si == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	bzero(si, sizeof(*si));
++	si->si_dynamic = TRUE;
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
++    si->si_ptrauth = sr->sr_cpu_type == CPU_TYPE_ARM64 &&
++        sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++    if (si->si_ptrauth)
++        printf("RAVYN ARM CACHE: dynamic arm64e mapping enables authenticated rebases slide=0x%x\n", slide);
++#endif
++#endif
++
++
++	kr = kmem_alloc(kernel_map,
++	    (vm_offset_t *)&si->slide_info_entry,
++	    (vm_size_t)slide_info_size, VM_KERN_MEMORY_OSFMK);
++	if (kr != KERN_SUCCESS) {
++		goto done;
++	}
++	si->slide_info_size = slide_info_size;
++	if (copyin(slide_info_address, si->slide_info_entry, (vm_size_t)slide_info_size) != 0) {
++		kr = KERN_INVALID_ADDRESS;
++		goto done;
++	}
++	kr = vm_shared_region_slide_sanity_check_info(si);
++	if (kr != KERN_SUCCESS) {
++		goto done;
++	}
++
++	object = memory_object_control_to_vm_object(file_control);
++	if (object == VM_OBJECT_NULL || object->internal) {
++		kr = KERN_INVALID_ADDRESS;
++		goto done;
++	}
++	vm_object_lock(object);
++	vm_object_reference_locked(object);
++	object->object_is_shared_cache = TRUE;
++	vm_object_unlock(object);
++	si->slide_object = object;
++	si->start = file_offset;
++	if (os_add_overflow(file_offset, file_size, &si->end)) {
++		kr = KERN_INVALID_ARGUMENT;
++		goto done;
++	}
++	si->slide = slide;
++	si->slid_address = slid_mapping + sr->sr_base_address;
++
++	sr_map = vm_shared_region_vm_map(sr);
++	vm_map_lock_read(sr_map);
++	if (!vm_map_lookup_entry(sr_map, slid_mapping, &slid_entry)) {
++		vm_map_unlock_read(sr_map);
++		kr = KERN_INVALID_ARGUMENT;
++		goto done;
++	}
++	tmp_entry_store = *slid_entry;
++	tmp_entry = &tmp_entry_store;
++	if (VME_OFFSET(tmp_entry) != file_offset ||
++	    tmp_entry->vme_end - tmp_entry->vme_start != file_size) {
++		vm_map_unlock_read(sr_map);
++		kr = KERN_INVALID_ARGUMENT;
++		tmp_entry = VM_MAP_ENTRY_NULL;
++		goto done;
++	}
++	vm_object_reference(VME_OBJECT(tmp_entry));
++	vm_map_unlock_read(sr_map);
++
++	sr_pager = shared_region_pager_setup(VME_OBJECT(tmp_entry),
++	    VME_OFFSET(tmp_entry), si);
++	if (sr_pager == MEMORY_OBJECT_NULL) {
++		kr = KERN_RESOURCE_SHORTAGE;
++		goto done;
++	}
++	pager_owns_si = TRUE;
++
++	vmk_flags = VM_MAP_KERNEL_FLAGS_NONE;
++	vmk_flags.vmkf_overwrite_immutable = TRUE;
++	map_addr = tmp_entry->vme_start;
++	kr = vm_map_enter_mem_object(sr_map,
++	    &map_addr,
++	    tmp_entry->vme_end - tmp_entry->vme_start,
++	    0,
++	    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++	    vmk_flags,
++	    VM_KERN_MEMORY_NONE,
++	    (ipc_port_t)(uintptr_t)sr_pager,
++	    0,
++	    TRUE,
++	    tmp_entry->protection,
++	    tmp_entry->max_protection,
++	    tmp_entry->inheritance);
++	if (kr == KERN_SUCCESS && map_addr != tmp_entry->vme_start) {
++		panic("vm_shared_region_slide_mapping_dynamic: unexpected map address\n");
++	}
++
++done:
++	if (sr_pager != MEMORY_OBJECT_NULL) {
++		memory_object_deallocate(sr_pager);
++	}
++	if (tmp_entry != VM_MAP_ENTRY_NULL) {
++		vm_object_deallocate(VME_OBJECT(tmp_entry));
++	}
++	if (!pager_owns_si && si != NULL) {
++		if (si->slide_object != VM_OBJECT_NULL) {
++			vm_object_deallocate(si->slide_object);
++		}
++		if (si->slide_info_entry != NULL) {
++			kmem_free(kernel_map, (vm_offset_t)si->slide_info_entry,
++			    (vm_size_t)si->slide_info_size);
++		}
++		kfree(si, sizeof(*si));
++	}
++	return kr;
++}
++
+ static kern_return_t
+ vm_shared_region_slide_page_v1(vm_shared_region_slide_info_t si, vm_offset_t vaddr, uint32_t pageIndex)
+ {
+@@ -2507,6 +3080,10 @@ vm_shared_region_slide_page_v3(vm_shared_region_slide_info_t si, vm_offset_t vad
+ 		uint16_t diversity_data = (uint16_t)(value >> 32);
+ 		bool hasAddressDiversity = (value & (1ULL << 48)) != 0;
+ 		ptrauth_key key = (ptrauth_key)((value >> 49) & 0x3);
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++        uint16_t diversity_data=(uint16_t)(value>>32);
++        bool hasAddressDiversity=(value & (1ULL<<48))!=0;
++        unsigned int key=(unsigned int)((value>>49)&3);
+ #endif /* HAS_APPLE_PAC */
+ 		bool isAuthenticated = (value & (1ULL << 63)) != 0;
+ 
+@@ -2533,6 +3110,18 @@ vm_shared_region_slide_page_v3(vm_shared_region_slide_info_t si, vm_offset_t vad
+ 				 */
+ 				value = (uintptr_t)pmap_sign_user_ptr((void *)value, key, discriminator);
+ 			}
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++            if (si->si_ptrauth) {
++                uint64_t discriminator=diversity_data;
++                if (hasAddressDiversity) {
++                    uintptr_t pageOffset=rebaseLocation-page_content;
++                    discriminator=(((uintptr_t)uservaddr+pageOffset)&0x0000ffffffffffffULL)
++                        | ((uint64_t)diversity_data<<48);
++                }
++                extern boolean_t ravyn_sign_shared_cache_ptr(uint64_t,unsigned,uint64_t,uint64_t*);
++                if (!ravyn_sign_shared_cache_ptr(value,key,discriminator,&value))
++                    return KERN_NOT_SUPPORTED;
++            }
+ #endif /* HAS_APPLE_PAC */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+diff --git a/Kernel/xnu/security/mac_policy_v80.h b/Kernel/xnu/security/mac_policy_v80.h
+new file mode 100644
+index 000000000..2346b4154
+--- /dev/null
++++ b/Kernel/xnu/security/mac_policy_v80.h
+@@ -0,0 +1,1178 @@
++/* Derived from Kernel/xnu/security/mac_policy.h (APSL-2.0, Copyright Apple Inc.
++ * and FreeBSD TrustedBSD MAC Framework) and pinned Apple XNU 8020.140.41
++ * mac_policy.h v80 ABI layout; generated by tools/prepare-mac-v80-backport.py
++ * (2026-10-21; attribution notice updated 2026-11-15 under APSL-2.0 clause 2.2(b)).
++ *
++ * Original generator notes: only typed, unchanged callback signatures and
++ * explicitly dispatched changed signatures are admitted. All other nonzero
++ * slots fail registration; no callback is silently omitted. This is not
++ * sufficient to load Monterey Sandbox, whose newer hooks remain unsupported.
++ */
++#ifndef _SECURITY_MAC_POLICY_V80_H_
++#define _SECURITY_MAC_POLICY_V80_H_
++#include <security/mac_policy.h>
++#include <sys/errno.h>
++#include <string.h>
++#define MPC_RUNTIME_FLAG_RAVYN_OPS_V80 0x40000000
++struct proc_ident;
++/* Exact unsigned-int representation of reference mach_task_flavor_t. */
++typedef unsigned int mac_policy_task_flavor_v80_t;
++typedef int mpo_file_check_set_v80_t(
++	kauth_cred_t cred,
++	struct fileglob *fg,
++	char *elements,
++	size_t len
++	);
++
++typedef int mpo_mount_check_fsctl_v80_t(
++	kauth_cred_t cred,
++	struct mount *mp,
++	struct label *label,
++	unsigned long cmd
++	);
++
++typedef int mpo_system_check_sysctlbyname_v80_t(
++	kauth_cred_t cred,
++	const char *namestring,
++	int *name,
++	size_t namelen,
++	user_addr_t old,        /* NULLOK */
++	size_t oldlen,
++	user_addr_t newvalue,   /* NULLOK */
++	size_t newlen
++	);
++
++typedef int mpo_proc_check_debug_v80_t(
++	kauth_cred_t cred,
++	struct proc_ident *pident
++	);
++
++typedef int mpo_socket_check_ioctl_v80_t(
++	kauth_cred_t cred,
++	socket_t so,
++	unsigned long cmd,
++	struct label *socklabel
++	);
++
++typedef int mpo_vnode_check_getattrlist_v80_t(
++	kauth_cred_t cred,
++	struct vnode *vp,
++	struct label *vlabel,
++	struct attrlist *alist,
++	uint64_t options
++	);
++
++typedef int mpo_vnode_check_ioctl_v80_t(
++	kauth_cred_t cred,
++	struct vnode *vp,
++	struct label *label,
++	unsigned long cmd
++	);
++
++typedef int mpo_vnode_check_searchfs_v80_t(
++	kauth_cred_t cred,
++	struct vnode *vp,
++	struct label *vlabel,
++	struct attrlist *returnattrs,
++	struct attrlist *searchattrs
++	);
++
++typedef int mpo_proc_check_syscall_mac_t(
++	struct proc *proc,
++	const char *policy,
++	int callnum
++	);
++
++typedef int mpo_vnode_check_copyfile_t(
++	kauth_cred_t cred,
++	struct vnode *dvp,
++	struct label *dlabel,
++	struct vnode *tvp,      /* NULLOK */
++	struct label *tlabel,   /* NULLOK */
++	struct vnode *fvp,
++	struct label *flabel,
++	struct componentname *cnp,
++	mode_t mode,
++	int flags
++	);
++
++typedef int mpo_mount_check_quotactl_t(
++	kauth_cred_t cred,
++	struct mount *mp,
++	int cmd,
++	int id
++	);
++
++typedef int mpo_necp_check_open_t(
++	kauth_cred_t cred,
++	int flags
++	);
++
++typedef int mpo_necp_check_client_action_t(
++	kauth_cred_t cred,
++	struct fileglob *fg,
++	uint32_t action
++	);
++
++typedef int mpo_proc_check_memorystatus_control_t(
++	kauth_cred_t cred,
++	int32_t command,
++	pid_t pid
++	);
++
++typedef int mpo_iokit_check_open_service_t(
++	kauth_cred_t cred,
++	io_object_t service,
++	unsigned int user_client_type
++	);
++
++typedef int mpo_proc_check_expose_task_with_flavor_t(
++	kauth_cred_t cred,
++	struct proc_ident *pident,
++	mac_policy_task_flavor_v80_t flavor
++	);
++
++typedef int mpo_proc_check_task_id_token_get_task_t(
++    kauth_cred_t cred, struct proc_ident *identity,
++    mac_policy_task_flavor_v80_t flavor);
++
++typedef int mpo_proc_check_get_task_with_flavor_t(
++	kauth_cred_t cred,
++	struct proc_ident *pident,
++	mac_policy_task_flavor_v80_t flavor
++	);
++
++typedef void mpo_thread_telemetry_t(
++	struct thread *thread,
++	int err,
++	const void *data,
++	size_t length
++	);
++
++typedef int mpo_proc_check_get_movable_control_port_v80_t(
++	kauth_cred_t cred
++	);
++
++typedef int mpo_proc_check_dyld_process_info_notify_register_v80_t(
++	kauth_cred_t cred
++	);
++
++struct cs_blob;
++typedef int mpo_vnode_check_signature_v80_t(
++	struct vnode *vp,
++	struct label *label,
++	cpu_type_t cpu_type,
++	struct cs_blob *cs_blob,
++	unsigned int *cs_flags,
++	unsigned int *signer_type,
++	int flags,
++	unsigned int platform,
++	char **fatal_failure_desc, size_t *fatal_failure_desc_len
++	);
++
++struct mac_policy_ops_v80 {
++	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
++	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
++	uintptr_t unsupported_slot_2; /* 2: mpo_reserved01 */
++	uintptr_t unsupported_slot_3; /* 3: mpo_reserved02 */
++	uintptr_t unsupported_slot_4; /* 4: mpo_reserved03 */
++	uintptr_t unsupported_slot_5; /* 5: mpo_reserved04 */
++	mpo_cred_check_label_update_execve_t *mpo_cred_check_label_update_execve; /* 6: mpo_cred_check_label_update_execve */
++	mpo_cred_check_label_update_t *mpo_cred_check_label_update; /* 7: mpo_cred_check_label_update */
++	mpo_cred_check_visible_t *mpo_cred_check_visible; /* 8: mpo_cred_check_visible */
++	mpo_cred_label_associate_fork_t *mpo_cred_label_associate_fork; /* 9: mpo_cred_label_associate_fork */
++	mpo_cred_label_associate_kernel_t *mpo_cred_label_associate_kernel; /* 10: mpo_cred_label_associate_kernel */
++	mpo_cred_label_associate_t *mpo_cred_label_associate; /* 11: mpo_cred_label_associate */
++	mpo_cred_label_associate_user_t *mpo_cred_label_associate_user; /* 12: mpo_cred_label_associate_user */
++	mpo_cred_label_destroy_t *mpo_cred_label_destroy; /* 13: mpo_cred_label_destroy */
++	mpo_cred_label_externalize_audit_t *mpo_cred_label_externalize_audit; /* 14: mpo_cred_label_externalize_audit */
++	mpo_cred_label_externalize_t *mpo_cred_label_externalize; /* 15: mpo_cred_label_externalize */
++	mpo_cred_label_init_t *mpo_cred_label_init; /* 16: mpo_cred_label_init */
++	mpo_cred_label_internalize_t *mpo_cred_label_internalize; /* 17: mpo_cred_label_internalize */
++	mpo_cred_label_update_execve_t *mpo_cred_label_update_execve; /* 18: mpo_cred_label_update_execve */
++	mpo_cred_label_update_t *mpo_cred_label_update; /* 19: mpo_cred_label_update */
++	mpo_devfs_label_associate_device_t *mpo_devfs_label_associate_device; /* 20: mpo_devfs_label_associate_device */
++	mpo_devfs_label_associate_directory_t *mpo_devfs_label_associate_directory; /* 21: mpo_devfs_label_associate_directory */
++	mpo_devfs_label_copy_t *mpo_devfs_label_copy; /* 22: mpo_devfs_label_copy */
++	mpo_devfs_label_destroy_t *mpo_devfs_label_destroy; /* 23: mpo_devfs_label_destroy */
++	mpo_devfs_label_init_t *mpo_devfs_label_init; /* 24: mpo_devfs_label_init */
++	mpo_devfs_label_update_t *mpo_devfs_label_update; /* 25: mpo_devfs_label_update */
++	mpo_file_check_change_offset_t *mpo_file_check_change_offset; /* 26: mpo_file_check_change_offset */
++	mpo_file_check_create_t *mpo_file_check_create; /* 27: mpo_file_check_create */
++	mpo_file_check_dup_t *mpo_file_check_dup; /* 28: mpo_file_check_dup */
++	mpo_file_check_fcntl_t *mpo_file_check_fcntl; /* 29: mpo_file_check_fcntl */
++	mpo_file_check_get_offset_t *mpo_file_check_get_offset; /* 30: mpo_file_check_get_offset */
++	uintptr_t unsupported_slot_31; /* 31: mpo_file_check_get */
++	mpo_file_check_inherit_t *mpo_file_check_inherit; /* 32: mpo_file_check_inherit */
++	uintptr_t unsupported_slot_33; /* 33: mpo_file_check_ioctl */
++	mpo_file_check_lock_t *mpo_file_check_lock; /* 34: mpo_file_check_lock */
++	mpo_file_check_mmap_downgrade_t *mpo_file_check_mmap_downgrade; /* 35: mpo_file_check_mmap_downgrade */
++	mpo_file_check_mmap_t *mpo_file_check_mmap; /* 36: mpo_file_check_mmap */
++	mpo_file_check_receive_t *mpo_file_check_receive; /* 37: mpo_file_check_receive */
++	mpo_file_check_set_v80_t *mpo_file_check_set; /* 38: mpo_file_check_set */
++	mpo_file_label_init_t *mpo_file_label_init; /* 39: mpo_file_label_init */
++	mpo_file_label_destroy_t *mpo_file_label_destroy; /* 40: mpo_file_label_destroy */
++	mpo_file_label_associate_t *mpo_file_label_associate; /* 41: mpo_file_label_associate */
++	uintptr_t unsupported_slot_42; /* 42: mpo_file_notify_close */
++	uintptr_t unsupported_slot_43; /* 43: mpo_reserved06 */
++	uintptr_t unsupported_slot_44; /* 44: mpo_reserved07 */
++	uintptr_t unsupported_slot_45; /* 45: mpo_reserved08 */
++	uintptr_t unsupported_slot_46; /* 46: mpo_reserved09 */
++	uintptr_t unsupported_slot_47; /* 47: mpo_reserved10 */
++	uintptr_t unsupported_slot_48; /* 48: mpo_reserved11 */
++	uintptr_t unsupported_slot_49; /* 49: mpo_reserved12 */
++	uintptr_t unsupported_slot_50; /* 50: mpo_reserved13 */
++	uintptr_t unsupported_slot_51; /* 51: mpo_reserved14 */
++	uintptr_t unsupported_slot_52; /* 52: mpo_reserved15 */
++	uintptr_t unsupported_slot_53; /* 53: mpo_reserved16 */
++	uintptr_t unsupported_slot_54; /* 54: mpo_reserved17 */
++	uintptr_t unsupported_slot_55; /* 55: mpo_reserved18 */
++	uintptr_t unsupported_slot_56; /* 56: mpo_reserved19 */
++	uintptr_t unsupported_slot_57; /* 57: mpo_reserved20 */
++	uintptr_t unsupported_slot_58; /* 58: mpo_reserved21 */
++	uintptr_t unsupported_slot_59; /* 59: mpo_reserved22 */
++	uintptr_t unsupported_slot_60; /* 60: mpo_reserved23 */
++	uintptr_t unsupported_slot_61; /* 61: mpo_reserved24 */
++	mpo_necp_check_open_t *mpo_necp_check_open; /* 62: mpo_necp_check_open */
++	mpo_necp_check_client_action_t *mpo_necp_check_client_action; /* 63: mpo_necp_check_client_action */
++	mpo_file_check_library_validation_t *mpo_file_check_library_validation; /* 64: mpo_file_check_library_validation */
++	mpo_vnode_notify_setacl_t *mpo_vnode_notify_setacl; /* 65: mpo_vnode_notify_setacl */
++	mpo_vnode_notify_setattrlist_t *mpo_vnode_notify_setattrlist; /* 66: mpo_vnode_notify_setattrlist */
++	mpo_vnode_notify_setextattr_t *mpo_vnode_notify_setextattr; /* 67: mpo_vnode_notify_setextattr */
++	mpo_vnode_notify_setflags_t *mpo_vnode_notify_setflags; /* 68: mpo_vnode_notify_setflags */
++	mpo_vnode_notify_setmode_t *mpo_vnode_notify_setmode; /* 69: mpo_vnode_notify_setmode */
++	mpo_vnode_notify_setowner_t *mpo_vnode_notify_setowner; /* 70: mpo_vnode_notify_setowner */
++	mpo_vnode_notify_setutimes_t *mpo_vnode_notify_setutimes; /* 71: mpo_vnode_notify_setutimes */
++	mpo_vnode_notify_truncate_t *mpo_vnode_notify_truncate; /* 72: mpo_vnode_notify_truncate */
++	uintptr_t unsupported_slot_73; /* 73: mpo_vnode_check_getattrlistbulk */
++	uintptr_t unsupported_slot_74; /* 74: mpo_proc_check_get_task_special_port */
++	uintptr_t unsupported_slot_75; /* 75: mpo_proc_check_set_task_special_port */
++	uintptr_t unsupported_slot_76; /* 76: mpo_vnode_notify_swap */
++	uintptr_t unsupported_slot_77; /* 77: mpo_reserved31 */
++	uintptr_t unsupported_slot_78; /* 78: mpo_reserved32 */
++	uintptr_t unsupported_slot_79; /* 79: mpo_reserved33 */
++	uintptr_t unsupported_slot_80; /* 80: mpo_reserved34 */
++	uintptr_t unsupported_slot_81; /* 81: mpo_reserved35 */
++	mpo_vnode_check_copyfile_t *mpo_vnode_check_copyfile; /* 82: mpo_vnode_check_copyfile */
++	mpo_mount_check_quotactl_t *mpo_mount_check_quotactl; /* 83: mpo_mount_check_quotactl */
++	mpo_mount_check_fsctl_v80_t *mpo_mount_check_fsctl; /* 84: mpo_mount_check_fsctl */
++	mpo_mount_check_getattr_t *mpo_mount_check_getattr; /* 85: mpo_mount_check_getattr */
++	mpo_mount_check_label_update_t *mpo_mount_check_label_update; /* 86: mpo_mount_check_label_update */
++	mpo_mount_check_mount_t *mpo_mount_check_mount; /* 87: mpo_mount_check_mount */
++	mpo_mount_check_remount_t *mpo_mount_check_remount; /* 88: mpo_mount_check_remount */
++	mpo_mount_check_setattr_t *mpo_mount_check_setattr; /* 89: mpo_mount_check_setattr */
++	mpo_mount_check_stat_t *mpo_mount_check_stat; /* 90: mpo_mount_check_stat */
++	mpo_mount_check_umount_t *mpo_mount_check_umount; /* 91: mpo_mount_check_umount */
++	mpo_mount_label_associate_t *mpo_mount_label_associate; /* 92: mpo_mount_label_associate */
++	mpo_mount_label_destroy_t *mpo_mount_label_destroy; /* 93: mpo_mount_label_destroy */
++	mpo_mount_label_externalize_t *mpo_mount_label_externalize; /* 94: mpo_mount_label_externalize */
++	mpo_mount_label_init_t *mpo_mount_label_init; /* 95: mpo_mount_label_init */
++	mpo_mount_label_internalize_t *mpo_mount_label_internalize; /* 96: mpo_mount_label_internalize */
++	mpo_proc_check_expose_task_with_flavor_t *mpo_proc_check_expose_task_with_flavor; /* 97: mpo_proc_check_expose_task_with_flavor */
++	mpo_proc_check_get_task_with_flavor_t *mpo_proc_check_get_task_with_flavor; /* 98: mpo_proc_check_get_task_with_flavor */
++	mpo_proc_check_task_id_token_get_task_t *mpo_proc_check_task_id_token_get_task; /* 99 */
++	uintptr_t unsupported_slot_100; /* 100: mpo_pipe_check_ioctl */
++	mpo_pipe_check_kqfilter_t *mpo_pipe_check_kqfilter; /* 101: mpo_pipe_check_kqfilter */
++	uintptr_t unsupported_slot_102; /* 102: mpo_reserved41 */
++	mpo_pipe_check_read_t *mpo_pipe_check_read; /* 103: mpo_pipe_check_read */
++	mpo_pipe_check_select_t *mpo_pipe_check_select; /* 104: mpo_pipe_check_select */
++	mpo_pipe_check_stat_t *mpo_pipe_check_stat; /* 105: mpo_pipe_check_stat */
++	mpo_pipe_check_write_t *mpo_pipe_check_write; /* 106: mpo_pipe_check_write */
++	mpo_pipe_label_associate_t *mpo_pipe_label_associate; /* 107: mpo_pipe_label_associate */
++	uintptr_t unsupported_slot_108; /* 108: mpo_reserved42 */
++	mpo_pipe_label_destroy_t *mpo_pipe_label_destroy; /* 109: mpo_pipe_label_destroy */
++	uintptr_t unsupported_slot_110; /* 110: mpo_reserved43 */
++	mpo_pipe_label_init_t *mpo_pipe_label_init; /* 111: mpo_pipe_label_init */
++	uintptr_t unsupported_slot_112; /* 112: mpo_reserved44 */
++	mpo_proc_check_syscall_mac_t *mpo_proc_check_syscall_mac; /* 113: mpo_proc_check_syscall_mac */
++	mpo_policy_destroy_t *mpo_policy_destroy; /* 114: mpo_policy_destroy */
++	mpo_policy_init_t *mpo_policy_init; /* 115: mpo_policy_init */
++	mpo_policy_initbsd_t *mpo_policy_initbsd; /* 116: mpo_policy_initbsd */
++	mpo_policy_syscall_t *mpo_policy_syscall; /* 117: mpo_policy_syscall */
++	mpo_system_check_sysctlbyname_v80_t *mpo_system_check_sysctlbyname; /* 118: mpo_system_check_sysctlbyname */
++	mpo_proc_check_inherit_ipc_ports_t *mpo_proc_check_inherit_ipc_ports; /* 119: mpo_proc_check_inherit_ipc_ports */
++	mpo_vnode_check_rename_t *mpo_vnode_check_rename; /* 120: mpo_vnode_check_rename */
++	mpo_kext_check_query_t *mpo_kext_check_query; /* 121: mpo_kext_check_query */
++	mpo_proc_notify_exec_complete_t *mpo_proc_notify_exec_complete; /* 122: mpo_proc_notify_exec_complete */
++	uintptr_t unsupported_slot_123; /* 123: mpo_proc_notify_cs_invalidated */
++	mpo_proc_check_syscall_unix_t *mpo_proc_check_syscall_unix; /* 124: mpo_proc_check_syscall_unix */
++	uintptr_t unsupported_slot_125; /* 125: mpo_proc_check_expose_task */
++	mpo_proc_check_set_host_special_port_t *mpo_proc_check_set_host_special_port; /* 126: mpo_proc_check_set_host_special_port */
++	mpo_proc_check_set_host_exception_port_t *mpo_proc_check_set_host_exception_port; /* 127: mpo_proc_check_set_host_exception_port */
++	mpo_exc_action_check_exception_send_t *mpo_exc_action_check_exception_send; /* 128: mpo_exc_action_check_exception_send */
++	mpo_exc_action_label_associate_t *mpo_exc_action_label_associate; /* 129: mpo_exc_action_label_associate */
++	mpo_exc_action_label_populate_t *mpo_exc_action_label_populate; /* 130: mpo_exc_action_label_populate */
++	mpo_exc_action_label_destroy_t *mpo_exc_action_label_destroy; /* 131: mpo_exc_action_label_destroy */
++	mpo_exc_action_label_init_t *mpo_exc_action_label_init; /* 132: mpo_exc_action_label_init */
++	mpo_exc_action_label_update_t *mpo_exc_action_label_update; /* 133: mpo_exc_action_label_update */
++	mpo_vnode_check_trigger_resolve_t *mpo_vnode_check_trigger_resolve; /* 134: mpo_vnode_check_trigger_resolve */
++	mpo_mount_check_mount_late_t *mpo_mount_check_mount_late; /* 135: mpo_mount_check_mount_late */
++	mpo_mount_check_snapshot_mount_t *mpo_mount_check_snapshot_mount; /* 136: mpo_mount_check_snapshot_mount */
++	uintptr_t unsupported_slot_137; /* 137: mpo_vnode_notify_reclaim */
++	mpo_skywalk_flow_check_connect_t *mpo_skywalk_flow_check_connect; /* 138: mpo_skywalk_flow_check_connect */
++	mpo_skywalk_flow_check_listen_t *mpo_skywalk_flow_check_listen; /* 139: mpo_skywalk_flow_check_listen */
++	mpo_posixsem_check_create_t *mpo_posixsem_check_create; /* 140: mpo_posixsem_check_create */
++	mpo_posixsem_check_open_t *mpo_posixsem_check_open; /* 141: mpo_posixsem_check_open */
++	mpo_posixsem_check_post_t *mpo_posixsem_check_post; /* 142: mpo_posixsem_check_post */
++	mpo_posixsem_check_unlink_t *mpo_posixsem_check_unlink; /* 143: mpo_posixsem_check_unlink */
++	mpo_posixsem_check_wait_t *mpo_posixsem_check_wait; /* 144: mpo_posixsem_check_wait */
++	mpo_posixsem_label_associate_t *mpo_posixsem_label_associate; /* 145: mpo_posixsem_label_associate */
++	mpo_posixsem_label_destroy_t *mpo_posixsem_label_destroy; /* 146: mpo_posixsem_label_destroy */
++	mpo_posixsem_label_init_t *mpo_posixsem_label_init; /* 147: mpo_posixsem_label_init */
++	mpo_posixshm_check_create_t *mpo_posixshm_check_create; /* 148: mpo_posixshm_check_create */
++	mpo_posixshm_check_mmap_t *mpo_posixshm_check_mmap; /* 149: mpo_posixshm_check_mmap */
++	mpo_posixshm_check_open_t *mpo_posixshm_check_open; /* 150: mpo_posixshm_check_open */
++	mpo_posixshm_check_stat_t *mpo_posixshm_check_stat; /* 151: mpo_posixshm_check_stat */
++	mpo_posixshm_check_truncate_t *mpo_posixshm_check_truncate; /* 152: mpo_posixshm_check_truncate */
++	mpo_posixshm_check_unlink_t *mpo_posixshm_check_unlink; /* 153: mpo_posixshm_check_unlink */
++	mpo_posixshm_label_associate_t *mpo_posixshm_label_associate; /* 154: mpo_posixshm_label_associate */
++	mpo_posixshm_label_destroy_t *mpo_posixshm_label_destroy; /* 155: mpo_posixshm_label_destroy */
++	mpo_posixshm_label_init_t *mpo_posixshm_label_init; /* 156: mpo_posixshm_label_init */
++	mpo_proc_check_debug_v80_t *mpo_proc_check_debug; /* 157: mpo_proc_check_debug */
++	mpo_proc_check_fork_t *mpo_proc_check_fork; /* 158: mpo_proc_check_fork */
++	uintptr_t unsupported_slot_159; /* 159: mpo_proc_check_get_task_name */
++	uintptr_t unsupported_slot_160; /* 160: mpo_proc_check_get_task */
++	mpo_proc_check_getaudit_t *mpo_proc_check_getaudit; /* 161: mpo_proc_check_getaudit */
++	mpo_proc_check_getauid_t *mpo_proc_check_getauid; /* 162: mpo_proc_check_getauid */
++	mpo_proc_check_getlcid_t *mpo_proc_check_getlcid; /* 163: mpo_proc_check_getlcid */
++	mpo_proc_check_mprotect_t *mpo_proc_check_mprotect; /* 164: mpo_proc_check_mprotect */
++	mpo_proc_check_sched_t *mpo_proc_check_sched; /* 165: mpo_proc_check_sched */
++	mpo_proc_check_setaudit_t *mpo_proc_check_setaudit; /* 166: mpo_proc_check_setaudit */
++	mpo_proc_check_setauid_t *mpo_proc_check_setauid; /* 167: mpo_proc_check_setauid */
++	mpo_proc_check_setlcid_t *mpo_proc_check_setlcid; /* 168: mpo_proc_check_setlcid */
++	mpo_proc_check_signal_t *mpo_proc_check_signal; /* 169: mpo_proc_check_signal */
++	mpo_proc_check_wait_t *mpo_proc_check_wait; /* 170: mpo_proc_check_wait */
++	mpo_proc_check_dump_core_t *mpo_proc_check_dump_core; /* 171: mpo_proc_check_dump_core */
++	uintptr_t unsupported_slot_172; /* 172: mpo_proc_check_remote_thread_create */
++	mpo_socket_check_accept_t *mpo_socket_check_accept; /* 173: mpo_socket_check_accept */
++	mpo_socket_check_accepted_t *mpo_socket_check_accepted; /* 174: mpo_socket_check_accepted */
++	mpo_socket_check_bind_t *mpo_socket_check_bind; /* 175: mpo_socket_check_bind */
++	mpo_socket_check_connect_t *mpo_socket_check_connect; /* 176: mpo_socket_check_connect */
++	mpo_socket_check_create_t *mpo_socket_check_create; /* 177: mpo_socket_check_create */
++	uintptr_t unsupported_slot_178; /* 178: mpo_reserved46 */
++	uintptr_t unsupported_slot_179; /* 179: mpo_reserved47 */
++	uintptr_t unsupported_slot_180; /* 180: mpo_reserved48 */
++	mpo_socket_check_listen_t *mpo_socket_check_listen; /* 181: mpo_socket_check_listen */
++	mpo_socket_check_receive_t *mpo_socket_check_receive; /* 182: mpo_socket_check_receive */
++	mpo_socket_check_received_t *mpo_socket_check_received; /* 183: mpo_socket_check_received */
++	uintptr_t unsupported_slot_184; /* 184: mpo_reserved49 */
++	mpo_socket_check_send_t *mpo_socket_check_send; /* 185: mpo_socket_check_send */
++	mpo_socket_check_stat_t *mpo_socket_check_stat; /* 186: mpo_socket_check_stat */
++	mpo_socket_check_setsockopt_t *mpo_socket_check_setsockopt; /* 187: mpo_socket_check_setsockopt */
++	mpo_socket_check_getsockopt_t *mpo_socket_check_getsockopt; /* 188: mpo_socket_check_getsockopt */
++	mpo_proc_check_get_movable_control_port_v80_t *mpo_proc_check_get_movable_control_port; /* 189: mpo_proc_check_get_movable_control_port */
++	mpo_proc_check_dyld_process_info_notify_register_v80_t *mpo_proc_check_dyld_process_info_notify_register; /* 190 */
++	uintptr_t unsupported_slot_191; /* 191: mpo_proc_check_setuid */
++	uintptr_t unsupported_slot_192; /* 192: mpo_proc_check_seteuid */
++	uintptr_t unsupported_slot_193; /* 193: mpo_proc_check_setreuid */
++	uintptr_t unsupported_slot_194; /* 194: mpo_proc_check_setgid */
++	uintptr_t unsupported_slot_195; /* 195: mpo_proc_check_setegid */
++	uintptr_t unsupported_slot_196; /* 196: mpo_proc_check_setregid */
++	uintptr_t unsupported_slot_197; /* 197: mpo_proc_check_settid */
++	mpo_proc_check_memorystatus_control_t *mpo_proc_check_memorystatus_control; /* 198: mpo_proc_check_memorystatus_control */
++	uintptr_t unsupported_slot_199; /* 199: mpo_reserved60 */
++	mpo_thread_telemetry_t *mpo_thread_telemetry; /* 200: mpo_thread_telemetry */
++	mpo_iokit_check_open_service_t *mpo_iokit_check_open_service; /* 201: mpo_iokit_check_open_service */
++	mpo_system_check_acct_t *mpo_system_check_acct; /* 202: mpo_system_check_acct */
++	mpo_system_check_audit_t *mpo_system_check_audit; /* 203: mpo_system_check_audit */
++	mpo_system_check_auditctl_t *mpo_system_check_auditctl; /* 204: mpo_system_check_auditctl */
++	mpo_system_check_auditon_t *mpo_system_check_auditon; /* 205: mpo_system_check_auditon */
++	mpo_system_check_host_priv_t *mpo_system_check_host_priv; /* 206: mpo_system_check_host_priv */
++	mpo_system_check_nfsd_t *mpo_system_check_nfsd; /* 207: mpo_system_check_nfsd */
++	mpo_system_check_reboot_t *mpo_system_check_reboot; /* 208: mpo_system_check_reboot */
++	mpo_system_check_settime_t *mpo_system_check_settime; /* 209: mpo_system_check_settime */
++	mpo_system_check_swapoff_t *mpo_system_check_swapoff; /* 210: mpo_system_check_swapoff */
++	mpo_system_check_swapon_t *mpo_system_check_swapon; /* 211: mpo_system_check_swapon */
++	mpo_socket_check_ioctl_v80_t *mpo_socket_check_ioctl; /* 212: mpo_socket_check_ioctl */
++	mpo_sysvmsg_label_associate_t *mpo_sysvmsg_label_associate; /* 213: mpo_sysvmsg_label_associate */
++	mpo_sysvmsg_label_destroy_t *mpo_sysvmsg_label_destroy; /* 214: mpo_sysvmsg_label_destroy */
++	mpo_sysvmsg_label_init_t *mpo_sysvmsg_label_init; /* 215: mpo_sysvmsg_label_init */
++	mpo_sysvmsg_label_recycle_t *mpo_sysvmsg_label_recycle; /* 216: mpo_sysvmsg_label_recycle */
++	mpo_sysvmsq_check_enqueue_t *mpo_sysvmsq_check_enqueue; /* 217: mpo_sysvmsq_check_enqueue */
++	mpo_sysvmsq_check_msgrcv_t *mpo_sysvmsq_check_msgrcv; /* 218: mpo_sysvmsq_check_msgrcv */
++	mpo_sysvmsq_check_msgrmid_t *mpo_sysvmsq_check_msgrmid; /* 219: mpo_sysvmsq_check_msgrmid */
++	mpo_sysvmsq_check_msqctl_t *mpo_sysvmsq_check_msqctl; /* 220: mpo_sysvmsq_check_msqctl */
++	mpo_sysvmsq_check_msqget_t *mpo_sysvmsq_check_msqget; /* 221: mpo_sysvmsq_check_msqget */
++	mpo_sysvmsq_check_msqrcv_t *mpo_sysvmsq_check_msqrcv; /* 222: mpo_sysvmsq_check_msqrcv */
++	mpo_sysvmsq_check_msqsnd_t *mpo_sysvmsq_check_msqsnd; /* 223: mpo_sysvmsq_check_msqsnd */
++	mpo_sysvmsq_label_associate_t *mpo_sysvmsq_label_associate; /* 224: mpo_sysvmsq_label_associate */
++	mpo_sysvmsq_label_destroy_t *mpo_sysvmsq_label_destroy; /* 225: mpo_sysvmsq_label_destroy */
++	mpo_sysvmsq_label_init_t *mpo_sysvmsq_label_init; /* 226: mpo_sysvmsq_label_init */
++	mpo_sysvmsq_label_recycle_t *mpo_sysvmsq_label_recycle; /* 227: mpo_sysvmsq_label_recycle */
++	mpo_sysvsem_check_semctl_t *mpo_sysvsem_check_semctl; /* 228: mpo_sysvsem_check_semctl */
++	mpo_sysvsem_check_semget_t *mpo_sysvsem_check_semget; /* 229: mpo_sysvsem_check_semget */
++	mpo_sysvsem_check_semop_t *mpo_sysvsem_check_semop; /* 230: mpo_sysvsem_check_semop */
++	mpo_sysvsem_label_associate_t *mpo_sysvsem_label_associate; /* 231: mpo_sysvsem_label_associate */
++	mpo_sysvsem_label_destroy_t *mpo_sysvsem_label_destroy; /* 232: mpo_sysvsem_label_destroy */
++	mpo_sysvsem_label_init_t *mpo_sysvsem_label_init; /* 233: mpo_sysvsem_label_init */
++	mpo_sysvsem_label_recycle_t *mpo_sysvsem_label_recycle; /* 234: mpo_sysvsem_label_recycle */
++	mpo_sysvshm_check_shmat_t *mpo_sysvshm_check_shmat; /* 235: mpo_sysvshm_check_shmat */
++	mpo_sysvshm_check_shmctl_t *mpo_sysvshm_check_shmctl; /* 236: mpo_sysvshm_check_shmctl */
++	mpo_sysvshm_check_shmdt_t *mpo_sysvshm_check_shmdt; /* 237: mpo_sysvshm_check_shmdt */
++	mpo_sysvshm_check_shmget_t *mpo_sysvshm_check_shmget; /* 238: mpo_sysvshm_check_shmget */
++	mpo_sysvshm_label_associate_t *mpo_sysvshm_label_associate; /* 239: mpo_sysvshm_label_associate */
++	mpo_sysvshm_label_destroy_t *mpo_sysvshm_label_destroy; /* 240: mpo_sysvshm_label_destroy */
++	mpo_sysvshm_label_init_t *mpo_sysvshm_label_init; /* 241: mpo_sysvshm_label_init */
++	mpo_sysvshm_label_recycle_t *mpo_sysvshm_label_recycle; /* 242: mpo_sysvshm_label_recycle */
++	mpo_proc_notify_exit_t *mpo_proc_notify_exit; /* 243: mpo_proc_notify_exit */
++	mpo_mount_check_snapshot_revert_t *mpo_mount_check_snapshot_revert; /* 244: mpo_mount_check_snapshot_revert */
++	mpo_vnode_check_getattr_t *mpo_vnode_check_getattr; /* 245: mpo_vnode_check_getattr */
++	mpo_mount_check_snapshot_create_t *mpo_mount_check_snapshot_create; /* 246: mpo_mount_check_snapshot_create */
++	mpo_mount_check_snapshot_delete_t *mpo_mount_check_snapshot_delete; /* 247: mpo_mount_check_snapshot_delete */
++	mpo_vnode_check_clone_t *mpo_vnode_check_clone; /* 248: mpo_vnode_check_clone */
++	mpo_proc_check_get_cs_info_t *mpo_proc_check_get_cs_info; /* 249: mpo_proc_check_get_cs_info */
++	mpo_proc_check_set_cs_info_t *mpo_proc_check_set_cs_info; /* 250: mpo_proc_check_set_cs_info */
++	mpo_iokit_check_hid_control_t *mpo_iokit_check_hid_control; /* 251: mpo_iokit_check_hid_control */
++	mpo_vnode_check_access_t *mpo_vnode_check_access; /* 252: mpo_vnode_check_access */
++	mpo_vnode_check_chdir_t *mpo_vnode_check_chdir; /* 253: mpo_vnode_check_chdir */
++	mpo_vnode_check_chroot_t *mpo_vnode_check_chroot; /* 254: mpo_vnode_check_chroot */
++	mpo_vnode_check_create_t *mpo_vnode_check_create; /* 255: mpo_vnode_check_create */
++	mpo_vnode_check_deleteextattr_t *mpo_vnode_check_deleteextattr; /* 256: mpo_vnode_check_deleteextattr */
++	mpo_vnode_check_exchangedata_t *mpo_vnode_check_exchangedata; /* 257: mpo_vnode_check_exchangedata */
++	mpo_vnode_check_exec_t *mpo_vnode_check_exec; /* 258: mpo_vnode_check_exec */
++	mpo_vnode_check_getattrlist_v80_t *mpo_vnode_check_getattrlist; /* 259: mpo_vnode_check_getattrlist */
++	mpo_vnode_check_getextattr_t *mpo_vnode_check_getextattr; /* 260: mpo_vnode_check_getextattr */
++	mpo_vnode_check_ioctl_v80_t *mpo_vnode_check_ioctl; /* 261: mpo_vnode_check_ioctl */
++	mpo_vnode_check_kqfilter_t *mpo_vnode_check_kqfilter; /* 262: mpo_vnode_check_kqfilter */
++	mpo_vnode_check_label_update_t *mpo_vnode_check_label_update; /* 263: mpo_vnode_check_label_update */
++	mpo_vnode_check_link_t *mpo_vnode_check_link; /* 264: mpo_vnode_check_link */
++	mpo_vnode_check_listextattr_t *mpo_vnode_check_listextattr; /* 265: mpo_vnode_check_listextattr */
++	mpo_vnode_check_lookup_t *mpo_vnode_check_lookup; /* 266: mpo_vnode_check_lookup */
++	mpo_vnode_check_open_t *mpo_vnode_check_open; /* 267: mpo_vnode_check_open */
++	mpo_vnode_check_read_t *mpo_vnode_check_read; /* 268: mpo_vnode_check_read */
++	mpo_vnode_check_readdir_t *mpo_vnode_check_readdir; /* 269: mpo_vnode_check_readdir */
++	mpo_vnode_check_readlink_t *mpo_vnode_check_readlink; /* 270: mpo_vnode_check_readlink */
++	mpo_vnode_check_rename_from_t *mpo_vnode_check_rename_from; /* 271: mpo_vnode_check_rename_from */
++	mpo_vnode_check_rename_to_t *mpo_vnode_check_rename_to; /* 272: mpo_vnode_check_rename_to */
++	mpo_vnode_check_revoke_t *mpo_vnode_check_revoke; /* 273: mpo_vnode_check_revoke */
++	mpo_vnode_check_select_t *mpo_vnode_check_select; /* 274: mpo_vnode_check_select */
++	mpo_vnode_check_setattrlist_t *mpo_vnode_check_setattrlist; /* 275: mpo_vnode_check_setattrlist */
++	mpo_vnode_check_setextattr_t *mpo_vnode_check_setextattr; /* 276: mpo_vnode_check_setextattr */
++	mpo_vnode_check_setflags_t *mpo_vnode_check_setflags; /* 277: mpo_vnode_check_setflags */
++	mpo_vnode_check_setmode_t *mpo_vnode_check_setmode; /* 278: mpo_vnode_check_setmode */
++	mpo_vnode_check_setowner_t *mpo_vnode_check_setowner; /* 279: mpo_vnode_check_setowner */
++	mpo_vnode_check_setutimes_t *mpo_vnode_check_setutimes; /* 280: mpo_vnode_check_setutimes */
++	mpo_vnode_check_stat_t *mpo_vnode_check_stat; /* 281: mpo_vnode_check_stat */
++	mpo_vnode_check_truncate_t *mpo_vnode_check_truncate; /* 282: mpo_vnode_check_truncate */
++	mpo_vnode_check_unlink_t *mpo_vnode_check_unlink; /* 283: mpo_vnode_check_unlink */
++	mpo_vnode_check_write_t *mpo_vnode_check_write; /* 284: mpo_vnode_check_write */
++	mpo_vnode_label_associate_devfs_t *mpo_vnode_label_associate_devfs; /* 285: mpo_vnode_label_associate_devfs */
++	mpo_vnode_label_associate_extattr_t *mpo_vnode_label_associate_extattr; /* 286: mpo_vnode_label_associate_extattr */
++	mpo_vnode_label_associate_file_t *mpo_vnode_label_associate_file; /* 287: mpo_vnode_label_associate_file */
++	mpo_vnode_label_associate_pipe_t *mpo_vnode_label_associate_pipe; /* 288: mpo_vnode_label_associate_pipe */
++	mpo_vnode_label_associate_posixsem_t *mpo_vnode_label_associate_posixsem; /* 289: mpo_vnode_label_associate_posixsem */
++	mpo_vnode_label_associate_posixshm_t *mpo_vnode_label_associate_posixshm; /* 290: mpo_vnode_label_associate_posixshm */
++	mpo_vnode_label_associate_singlelabel_t *mpo_vnode_label_associate_singlelabel; /* 291: mpo_vnode_label_associate_singlelabel */
++	mpo_vnode_label_associate_socket_t *mpo_vnode_label_associate_socket; /* 292: mpo_vnode_label_associate_socket */
++	mpo_vnode_label_copy_t *mpo_vnode_label_copy; /* 293: mpo_vnode_label_copy */
++	mpo_vnode_label_destroy_t *mpo_vnode_label_destroy; /* 294: mpo_vnode_label_destroy */
++	mpo_vnode_label_externalize_audit_t *mpo_vnode_label_externalize_audit; /* 295: mpo_vnode_label_externalize_audit */
++	mpo_vnode_label_externalize_t *mpo_vnode_label_externalize; /* 296: mpo_vnode_label_externalize */
++	mpo_vnode_label_init_t *mpo_vnode_label_init; /* 297: mpo_vnode_label_init */
++	mpo_vnode_label_internalize_t *mpo_vnode_label_internalize; /* 298: mpo_vnode_label_internalize */
++	mpo_vnode_label_recycle_t *mpo_vnode_label_recycle; /* 299: mpo_vnode_label_recycle */
++	mpo_vnode_label_store_t *mpo_vnode_label_store; /* 300: mpo_vnode_label_store */
++	mpo_vnode_label_update_extattr_t *mpo_vnode_label_update_extattr; /* 301: mpo_vnode_label_update_extattr */
++	mpo_vnode_label_update_t *mpo_vnode_label_update; /* 302: mpo_vnode_label_update */
++	mpo_vnode_notify_create_t *mpo_vnode_notify_create; /* 303: mpo_vnode_notify_create */
++	mpo_vnode_check_signature_v80_t *mpo_vnode_check_signature; /* 304: mpo_vnode_check_signature */
++	mpo_vnode_check_uipc_bind_t *mpo_vnode_check_uipc_bind; /* 305: mpo_vnode_check_uipc_bind */
++	mpo_vnode_check_uipc_connect_t *mpo_vnode_check_uipc_connect; /* 306: mpo_vnode_check_uipc_connect */
++	mpo_proc_check_run_cs_invalid_t *mpo_proc_check_run_cs_invalid; /* 307: mpo_proc_check_run_cs_invalid */
++	mpo_proc_check_suspend_resume_t *mpo_proc_check_suspend_resume; /* 308: mpo_proc_check_suspend_resume */
++	mpo_thread_userret_t *mpo_thread_userret; /* 309: mpo_thread_userret */
++	mpo_iokit_check_set_properties_t *mpo_iokit_check_set_properties; /* 310: mpo_iokit_check_set_properties */
++	uintptr_t unsupported_slot_311; /* 311: mpo_vnode_check_supplemental_signature */
++	mpo_vnode_check_searchfs_v80_t *mpo_vnode_check_searchfs; /* 312: mpo_vnode_check_searchfs */
++	mpo_priv_check_t *mpo_priv_check; /* 313: mpo_priv_check */
++	mpo_priv_grant_t *mpo_priv_grant; /* 314: mpo_priv_grant */
++	mpo_proc_check_map_anon_t *mpo_proc_check_map_anon; /* 315: mpo_proc_check_map_anon */
++	mpo_vnode_check_fsgetpath_t *mpo_vnode_check_fsgetpath; /* 316: mpo_vnode_check_fsgetpath */
++	mpo_iokit_check_open_t *mpo_iokit_check_open; /* 317: mpo_iokit_check_open */
++	mpo_proc_check_ledger_t *mpo_proc_check_ledger; /* 318: mpo_proc_check_ledger */
++	mpo_vnode_notify_rename_t *mpo_vnode_notify_rename; /* 319: mpo_vnode_notify_rename */
++	mpo_vnode_check_setacl_t *mpo_vnode_check_setacl; /* 320: mpo_vnode_check_setacl */
++	mpo_vnode_notify_deleteextattr_t *mpo_vnode_notify_deleteextattr; /* 321: mpo_vnode_notify_deleteextattr */
++	mpo_system_check_kas_info_t *mpo_system_check_kas_info; /* 322: mpo_system_check_kas_info */
++	mpo_vnode_check_lookup_preflight_t *mpo_vnode_check_lookup_preflight; /* 323: mpo_vnode_check_lookup_preflight */
++	mpo_vnode_notify_open_t *mpo_vnode_notify_open; /* 324: mpo_vnode_notify_open */
++	mpo_system_check_info_t *mpo_system_check_info; /* 325: mpo_system_check_info */
++	mpo_pty_notify_grant_t *mpo_pty_notify_grant; /* 326: mpo_pty_notify_grant */
++	mpo_pty_notify_close_t *mpo_pty_notify_close; /* 327: mpo_pty_notify_close */
++	mpo_vnode_find_sigs_t *mpo_vnode_find_sigs; /* 328: mpo_vnode_find_sigs */
++	mpo_kext_check_load_t *mpo_kext_check_load; /* 329: mpo_kext_check_load */
++	mpo_kext_check_unload_t *mpo_kext_check_unload; /* 330: mpo_kext_check_unload */
++	mpo_proc_check_proc_info_t *mpo_proc_check_proc_info; /* 331: mpo_proc_check_proc_info */
++	mpo_vnode_notify_link_t *mpo_vnode_notify_link; /* 332: mpo_vnode_notify_link */
++	mpo_iokit_check_filter_properties_t *mpo_iokit_check_filter_properties; /* 333: mpo_iokit_check_filter_properties */
++	mpo_iokit_check_get_property_t *mpo_iokit_check_get_property; /* 334: mpo_iokit_check_get_property */
++};
++#if defined(__cplusplus)
++#define MAC_V80_ASSERT static_assert
++#else
++#define MAC_V80_ASSERT _Static_assert
++#endif
++MAC_V80_ASSERT(sizeof(struct mac_policy_ops_v80) == 335 * sizeof(void *), "v80 ops size");
++MAC_V80_ASSERT(sizeof(struct mac_policy_ops) == 335 * sizeof(void *), "legacy ops size");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_audit_check_postselect) == 0 * sizeof(void *), "v80 slot 0");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_audit_check_preselect) == 1 * sizeof(void *), "v80 slot 1");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_2) == 2 * sizeof(void *), "v80 slot 2");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_3) == 3 * sizeof(void *), "v80 slot 3");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_4) == 4 * sizeof(void *), "v80 slot 4");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_5) == 5 * sizeof(void *), "v80 slot 5");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_check_label_update_execve) == 6 * sizeof(void *), "v80 slot 6");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_check_label_update) == 7 * sizeof(void *), "v80 slot 7");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_check_visible) == 8 * sizeof(void *), "v80 slot 8");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate_fork) == 9 * sizeof(void *), "v80 slot 9");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate_kernel) == 10 * sizeof(void *), "v80 slot 10");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate) == 11 * sizeof(void *), "v80 slot 11");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_associate_user) == 12 * sizeof(void *), "v80 slot 12");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_destroy) == 13 * sizeof(void *), "v80 slot 13");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_externalize_audit) == 14 * sizeof(void *), "v80 slot 14");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_externalize) == 15 * sizeof(void *), "v80 slot 15");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_init) == 16 * sizeof(void *), "v80 slot 16");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_internalize) == 17 * sizeof(void *), "v80 slot 17");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_update_execve) == 18 * sizeof(void *), "v80 slot 18");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_cred_label_update) == 19 * sizeof(void *), "v80 slot 19");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_associate_device) == 20 * sizeof(void *), "v80 slot 20");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_associate_directory) == 21 * sizeof(void *), "v80 slot 21");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_copy) == 22 * sizeof(void *), "v80 slot 22");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_destroy) == 23 * sizeof(void *), "v80 slot 23");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_init) == 24 * sizeof(void *), "v80 slot 24");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_devfs_label_update) == 25 * sizeof(void *), "v80 slot 25");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_change_offset) == 26 * sizeof(void *), "v80 slot 26");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_create) == 27 * sizeof(void *), "v80 slot 27");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_dup) == 28 * sizeof(void *), "v80 slot 28");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_fcntl) == 29 * sizeof(void *), "v80 slot 29");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_get_offset) == 30 * sizeof(void *), "v80 slot 30");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_31) == 31 * sizeof(void *), "v80 slot 31");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_inherit) == 32 * sizeof(void *), "v80 slot 32");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_33) == 33 * sizeof(void *), "v80 slot 33");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_lock) == 34 * sizeof(void *), "v80 slot 34");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_mmap_downgrade) == 35 * sizeof(void *), "v80 slot 35");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_mmap) == 36 * sizeof(void *), "v80 slot 36");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_receive) == 37 * sizeof(void *), "v80 slot 37");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_set) == 38 * sizeof(void *), "v80 slot 38");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_label_init) == 39 * sizeof(void *), "v80 slot 39");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_label_destroy) == 40 * sizeof(void *), "v80 slot 40");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_label_associate) == 41 * sizeof(void *), "v80 slot 41");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_42) == 42 * sizeof(void *), "v80 slot 42");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_43) == 43 * sizeof(void *), "v80 slot 43");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_44) == 44 * sizeof(void *), "v80 slot 44");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_45) == 45 * sizeof(void *), "v80 slot 45");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_46) == 46 * sizeof(void *), "v80 slot 46");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_47) == 47 * sizeof(void *), "v80 slot 47");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_48) == 48 * sizeof(void *), "v80 slot 48");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_49) == 49 * sizeof(void *), "v80 slot 49");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_50) == 50 * sizeof(void *), "v80 slot 50");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_51) == 51 * sizeof(void *), "v80 slot 51");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_52) == 52 * sizeof(void *), "v80 slot 52");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_53) == 53 * sizeof(void *), "v80 slot 53");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_54) == 54 * sizeof(void *), "v80 slot 54");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_55) == 55 * sizeof(void *), "v80 slot 55");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_56) == 56 * sizeof(void *), "v80 slot 56");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_57) == 57 * sizeof(void *), "v80 slot 57");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_58) == 58 * sizeof(void *), "v80 slot 58");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_59) == 59 * sizeof(void *), "v80 slot 59");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_60) == 60 * sizeof(void *), "v80 slot 60");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_61) == 61 * sizeof(void *), "v80 slot 61");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_necp_check_open) == 62 * sizeof(void *), "v80 slot 62");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_necp_check_client_action) == 63 * sizeof(void *), "v80 slot 63");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_library_validation) == 64 * sizeof(void *), "v80 slot 64");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setacl) == 65 * sizeof(void *), "v80 slot 65");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setattrlist) == 66 * sizeof(void *), "v80 slot 66");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setextattr) == 67 * sizeof(void *), "v80 slot 67");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setflags) == 68 * sizeof(void *), "v80 slot 68");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setmode) == 69 * sizeof(void *), "v80 slot 69");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setowner) == 70 * sizeof(void *), "v80 slot 70");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setutimes) == 71 * sizeof(void *), "v80 slot 71");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_truncate) == 72 * sizeof(void *), "v80 slot 72");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_73) == 73 * sizeof(void *), "v80 slot 73");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_74) == 74 * sizeof(void *), "v80 slot 74");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_75) == 75 * sizeof(void *), "v80 slot 75");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_76) == 76 * sizeof(void *), "v80 slot 76");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_77) == 77 * sizeof(void *), "v80 slot 77");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_78) == 78 * sizeof(void *), "v80 slot 78");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_79) == 79 * sizeof(void *), "v80 slot 79");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_80) == 80 * sizeof(void *), "v80 slot 80");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_81) == 81 * sizeof(void *), "v80 slot 81");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_copyfile) == 82 * sizeof(void *), "v80 slot 82");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_quotactl) == 83 * sizeof(void *), "v80 slot 83");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_fsctl) == 84 * sizeof(void *), "v80 slot 84");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_getattr) == 85 * sizeof(void *), "v80 slot 85");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_label_update) == 86 * sizeof(void *), "v80 slot 86");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_mount) == 87 * sizeof(void *), "v80 slot 87");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_remount) == 88 * sizeof(void *), "v80 slot 88");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_setattr) == 89 * sizeof(void *), "v80 slot 89");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_stat) == 90 * sizeof(void *), "v80 slot 90");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_umount) == 91 * sizeof(void *), "v80 slot 91");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_associate) == 92 * sizeof(void *), "v80 slot 92");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_destroy) == 93 * sizeof(void *), "v80 slot 93");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_externalize) == 94 * sizeof(void *), "v80 slot 94");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_init) == 95 * sizeof(void *), "v80 slot 95");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_internalize) == 96 * sizeof(void *), "v80 slot 96");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_expose_task_with_flavor) == 97 * sizeof(void *), "v80 slot 97");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_task_with_flavor) == 98 * sizeof(void *), "v80 slot 98");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_task_id_token_get_task) == 99 * sizeof(void *), "v80 slot 99");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_100) == 100 * sizeof(void *), "v80 slot 100");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_kqfilter) == 101 * sizeof(void *), "v80 slot 101");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_102) == 102 * sizeof(void *), "v80 slot 102");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_read) == 103 * sizeof(void *), "v80 slot 103");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_select) == 104 * sizeof(void *), "v80 slot 104");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_stat) == 105 * sizeof(void *), "v80 slot 105");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_write) == 106 * sizeof(void *), "v80 slot 106");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_associate) == 107 * sizeof(void *), "v80 slot 107");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_108) == 108 * sizeof(void *), "v80 slot 108");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_destroy) == 109 * sizeof(void *), "v80 slot 109");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_110) == 110 * sizeof(void *), "v80 slot 110");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_init) == 111 * sizeof(void *), "v80 slot 111");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_112) == 112 * sizeof(void *), "v80 slot 112");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_syscall_mac) == 113 * sizeof(void *), "v80 slot 113");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_destroy) == 114 * sizeof(void *), "v80 slot 114");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_init) == 115 * sizeof(void *), "v80 slot 115");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_initbsd) == 116 * sizeof(void *), "v80 slot 116");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_syscall) == 117 * sizeof(void *), "v80 slot 117");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_sysctlbyname) == 118 * sizeof(void *), "v80 slot 118");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_inherit_ipc_ports) == 119 * sizeof(void *), "v80 slot 119");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_rename) == 120 * sizeof(void *), "v80 slot 120");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_kext_check_query) == 121 * sizeof(void *), "v80 slot 121");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_notify_exec_complete) == 122 * sizeof(void *), "v80 slot 122");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_123) == 123 * sizeof(void *), "v80 slot 123");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_syscall_unix) == 124 * sizeof(void *), "v80 slot 124");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_125) == 125 * sizeof(void *), "v80 slot 125");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_set_host_special_port) == 126 * sizeof(void *), "v80 slot 126");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_set_host_exception_port) == 127 * sizeof(void *), "v80 slot 127");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_check_exception_send) == 128 * sizeof(void *), "v80 slot 128");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_associate) == 129 * sizeof(void *), "v80 slot 129");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_populate) == 130 * sizeof(void *), "v80 slot 130");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_destroy) == 131 * sizeof(void *), "v80 slot 131");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_init) == 132 * sizeof(void *), "v80 slot 132");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_exc_action_label_update) == 133 * sizeof(void *), "v80 slot 133");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_trigger_resolve) == 134 * sizeof(void *), "v80 slot 134");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_mount_late) == 135 * sizeof(void *), "v80 slot 135");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_mount) == 136 * sizeof(void *), "v80 slot 136");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_137) == 137 * sizeof(void *), "v80 slot 137");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_skywalk_flow_check_connect) == 138 * sizeof(void *), "v80 slot 138");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_skywalk_flow_check_listen) == 139 * sizeof(void *), "v80 slot 139");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_create) == 140 * sizeof(void *), "v80 slot 140");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_open) == 141 * sizeof(void *), "v80 slot 141");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_post) == 142 * sizeof(void *), "v80 slot 142");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_unlink) == 143 * sizeof(void *), "v80 slot 143");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_check_wait) == 144 * sizeof(void *), "v80 slot 144");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_label_associate) == 145 * sizeof(void *), "v80 slot 145");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_label_destroy) == 146 * sizeof(void *), "v80 slot 146");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixsem_label_init) == 147 * sizeof(void *), "v80 slot 147");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_create) == 148 * sizeof(void *), "v80 slot 148");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_mmap) == 149 * sizeof(void *), "v80 slot 149");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_open) == 150 * sizeof(void *), "v80 slot 150");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_stat) == 151 * sizeof(void *), "v80 slot 151");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_truncate) == 152 * sizeof(void *), "v80 slot 152");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_check_unlink) == 153 * sizeof(void *), "v80 slot 153");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_label_associate) == 154 * sizeof(void *), "v80 slot 154");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_label_destroy) == 155 * sizeof(void *), "v80 slot 155");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_posixshm_label_init) == 156 * sizeof(void *), "v80 slot 156");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_debug) == 157 * sizeof(void *), "v80 slot 157");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_fork) == 158 * sizeof(void *), "v80 slot 158");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_159) == 159 * sizeof(void *), "v80 slot 159");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_160) == 160 * sizeof(void *), "v80 slot 160");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_getaudit) == 161 * sizeof(void *), "v80 slot 161");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_getauid) == 162 * sizeof(void *), "v80 slot 162");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_getlcid) == 163 * sizeof(void *), "v80 slot 163");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_mprotect) == 164 * sizeof(void *), "v80 slot 164");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_sched) == 165 * sizeof(void *), "v80 slot 165");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_setaudit) == 166 * sizeof(void *), "v80 slot 166");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_setauid) == 167 * sizeof(void *), "v80 slot 167");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_setlcid) == 168 * sizeof(void *), "v80 slot 168");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_signal) == 169 * sizeof(void *), "v80 slot 169");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_wait) == 170 * sizeof(void *), "v80 slot 170");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_dump_core) == 171 * sizeof(void *), "v80 slot 171");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_172) == 172 * sizeof(void *), "v80 slot 172");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_accept) == 173 * sizeof(void *), "v80 slot 173");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_accepted) == 174 * sizeof(void *), "v80 slot 174");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_bind) == 175 * sizeof(void *), "v80 slot 175");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_connect) == 176 * sizeof(void *), "v80 slot 176");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_create) == 177 * sizeof(void *), "v80 slot 177");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_178) == 178 * sizeof(void *), "v80 slot 178");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_179) == 179 * sizeof(void *), "v80 slot 179");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_180) == 180 * sizeof(void *), "v80 slot 180");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_listen) == 181 * sizeof(void *), "v80 slot 181");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_receive) == 182 * sizeof(void *), "v80 slot 182");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_received) == 183 * sizeof(void *), "v80 slot 183");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_184) == 184 * sizeof(void *), "v80 slot 184");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_send) == 185 * sizeof(void *), "v80 slot 185");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_stat) == 186 * sizeof(void *), "v80 slot 186");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_setsockopt) == 187 * sizeof(void *), "v80 slot 187");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_getsockopt) == 188 * sizeof(void *), "v80 slot 188");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_movable_control_port) == 189 * sizeof(void *), "v80 slot 189");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_dyld_process_info_notify_register) == 190 * sizeof(void *), "v80 slot 190");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_191) == 191 * sizeof(void *), "v80 slot 191");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_192) == 192 * sizeof(void *), "v80 slot 192");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_193) == 193 * sizeof(void *), "v80 slot 193");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_194) == 194 * sizeof(void *), "v80 slot 194");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_195) == 195 * sizeof(void *), "v80 slot 195");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_196) == 196 * sizeof(void *), "v80 slot 196");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_197) == 197 * sizeof(void *), "v80 slot 197");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_memorystatus_control) == 198 * sizeof(void *), "v80 slot 198");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_199) == 199 * sizeof(void *), "v80 slot 199");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_thread_telemetry) == 200 * sizeof(void *), "v80 slot 200");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_open_service) == 201 * sizeof(void *), "v80 slot 201");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_acct) == 202 * sizeof(void *), "v80 slot 202");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_audit) == 203 * sizeof(void *), "v80 slot 203");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_auditctl) == 204 * sizeof(void *), "v80 slot 204");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_auditon) == 205 * sizeof(void *), "v80 slot 205");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_host_priv) == 206 * sizeof(void *), "v80 slot 206");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_nfsd) == 207 * sizeof(void *), "v80 slot 207");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_reboot) == 208 * sizeof(void *), "v80 slot 208");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_settime) == 209 * sizeof(void *), "v80 slot 209");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_swapoff) == 210 * sizeof(void *), "v80 slot 210");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_swapon) == 211 * sizeof(void *), "v80 slot 211");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_socket_check_ioctl) == 212 * sizeof(void *), "v80 slot 212");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_associate) == 213 * sizeof(void *), "v80 slot 213");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_destroy) == 214 * sizeof(void *), "v80 slot 214");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_init) == 215 * sizeof(void *), "v80 slot 215");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsg_label_recycle) == 216 * sizeof(void *), "v80 slot 216");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_enqueue) == 217 * sizeof(void *), "v80 slot 217");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msgrcv) == 218 * sizeof(void *), "v80 slot 218");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msgrmid) == 219 * sizeof(void *), "v80 slot 219");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqctl) == 220 * sizeof(void *), "v80 slot 220");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqget) == 221 * sizeof(void *), "v80 slot 221");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqrcv) == 222 * sizeof(void *), "v80 slot 222");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_check_msqsnd) == 223 * sizeof(void *), "v80 slot 223");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_associate) == 224 * sizeof(void *), "v80 slot 224");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_destroy) == 225 * sizeof(void *), "v80 slot 225");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_init) == 226 * sizeof(void *), "v80 slot 226");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvmsq_label_recycle) == 227 * sizeof(void *), "v80 slot 227");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_check_semctl) == 228 * sizeof(void *), "v80 slot 228");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_check_semget) == 229 * sizeof(void *), "v80 slot 229");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_check_semop) == 230 * sizeof(void *), "v80 slot 230");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_associate) == 231 * sizeof(void *), "v80 slot 231");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_destroy) == 232 * sizeof(void *), "v80 slot 232");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_init) == 233 * sizeof(void *), "v80 slot 233");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvsem_label_recycle) == 234 * sizeof(void *), "v80 slot 234");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmat) == 235 * sizeof(void *), "v80 slot 235");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmctl) == 236 * sizeof(void *), "v80 slot 236");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmdt) == 237 * sizeof(void *), "v80 slot 237");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_check_shmget) == 238 * sizeof(void *), "v80 slot 238");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_associate) == 239 * sizeof(void *), "v80 slot 239");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_destroy) == 240 * sizeof(void *), "v80 slot 240");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_init) == 241 * sizeof(void *), "v80 slot 241");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_sysvshm_label_recycle) == 242 * sizeof(void *), "v80 slot 242");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_notify_exit) == 243 * sizeof(void *), "v80 slot 243");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_revert) == 244 * sizeof(void *), "v80 slot 244");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_getattr) == 245 * sizeof(void *), "v80 slot 245");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_create) == 246 * sizeof(void *), "v80 slot 246");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_snapshot_delete) == 247 * sizeof(void *), "v80 slot 247");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_clone) == 248 * sizeof(void *), "v80 slot 248");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_cs_info) == 249 * sizeof(void *), "v80 slot 249");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_set_cs_info) == 250 * sizeof(void *), "v80 slot 250");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_hid_control) == 251 * sizeof(void *), "v80 slot 251");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_access) == 252 * sizeof(void *), "v80 slot 252");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_chdir) == 253 * sizeof(void *), "v80 slot 253");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_chroot) == 254 * sizeof(void *), "v80 slot 254");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_create) == 255 * sizeof(void *), "v80 slot 255");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_deleteextattr) == 256 * sizeof(void *), "v80 slot 256");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_exchangedata) == 257 * sizeof(void *), "v80 slot 257");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_exec) == 258 * sizeof(void *), "v80 slot 258");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_getattrlist) == 259 * sizeof(void *), "v80 slot 259");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_getextattr) == 260 * sizeof(void *), "v80 slot 260");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_ioctl) == 261 * sizeof(void *), "v80 slot 261");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_kqfilter) == 262 * sizeof(void *), "v80 slot 262");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_label_update) == 263 * sizeof(void *), "v80 slot 263");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_link) == 264 * sizeof(void *), "v80 slot 264");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_listextattr) == 265 * sizeof(void *), "v80 slot 265");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_lookup) == 266 * sizeof(void *), "v80 slot 266");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_open) == 267 * sizeof(void *), "v80 slot 267");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_read) == 268 * sizeof(void *), "v80 slot 268");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_readdir) == 269 * sizeof(void *), "v80 slot 269");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_readlink) == 270 * sizeof(void *), "v80 slot 270");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_rename_from) == 271 * sizeof(void *), "v80 slot 271");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_rename_to) == 272 * sizeof(void *), "v80 slot 272");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_revoke) == 273 * sizeof(void *), "v80 slot 273");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_select) == 274 * sizeof(void *), "v80 slot 274");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setattrlist) == 275 * sizeof(void *), "v80 slot 275");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setextattr) == 276 * sizeof(void *), "v80 slot 276");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setflags) == 277 * sizeof(void *), "v80 slot 277");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setmode) == 278 * sizeof(void *), "v80 slot 278");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setowner) == 279 * sizeof(void *), "v80 slot 279");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setutimes) == 280 * sizeof(void *), "v80 slot 280");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_stat) == 281 * sizeof(void *), "v80 slot 281");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_truncate) == 282 * sizeof(void *), "v80 slot 282");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_unlink) == 283 * sizeof(void *), "v80 slot 283");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_write) == 284 * sizeof(void *), "v80 slot 284");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_devfs) == 285 * sizeof(void *), "v80 slot 285");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_extattr) == 286 * sizeof(void *), "v80 slot 286");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_file) == 287 * sizeof(void *), "v80 slot 287");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_pipe) == 288 * sizeof(void *), "v80 slot 288");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_posixsem) == 289 * sizeof(void *), "v80 slot 289");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_posixshm) == 290 * sizeof(void *), "v80 slot 290");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_singlelabel) == 291 * sizeof(void *), "v80 slot 291");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_associate_socket) == 292 * sizeof(void *), "v80 slot 292");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_copy) == 293 * sizeof(void *), "v80 slot 293");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_destroy) == 294 * sizeof(void *), "v80 slot 294");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_externalize_audit) == 295 * sizeof(void *), "v80 slot 295");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_externalize) == 296 * sizeof(void *), "v80 slot 296");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_init) == 297 * sizeof(void *), "v80 slot 297");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_internalize) == 298 * sizeof(void *), "v80 slot 298");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_recycle) == 299 * sizeof(void *), "v80 slot 299");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_store) == 300 * sizeof(void *), "v80 slot 300");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_update_extattr) == 301 * sizeof(void *), "v80 slot 301");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_label_update) == 302 * sizeof(void *), "v80 slot 302");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_create) == 303 * sizeof(void *), "v80 slot 303");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_signature) == 304 * sizeof(void *), "v80 slot 304");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_uipc_bind) == 305 * sizeof(void *), "v80 slot 305");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_uipc_connect) == 306 * sizeof(void *), "v80 slot 306");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_run_cs_invalid) == 307 * sizeof(void *), "v80 slot 307");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_suspend_resume) == 308 * sizeof(void *), "v80 slot 308");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_thread_userret) == 309 * sizeof(void *), "v80 slot 309");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_set_properties) == 310 * sizeof(void *), "v80 slot 310");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_311) == 311 * sizeof(void *), "v80 slot 311");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_searchfs) == 312 * sizeof(void *), "v80 slot 312");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_priv_check) == 313 * sizeof(void *), "v80 slot 313");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_priv_grant) == 314 * sizeof(void *), "v80 slot 314");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_map_anon) == 315 * sizeof(void *), "v80 slot 315");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_fsgetpath) == 316 * sizeof(void *), "v80 slot 316");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_open) == 317 * sizeof(void *), "v80 slot 317");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_ledger) == 318 * sizeof(void *), "v80 slot 318");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_rename) == 319 * sizeof(void *), "v80 slot 319");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_setacl) == 320 * sizeof(void *), "v80 slot 320");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_deleteextattr) == 321 * sizeof(void *), "v80 slot 321");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_kas_info) == 322 * sizeof(void *), "v80 slot 322");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_lookup_preflight) == 323 * sizeof(void *), "v80 slot 323");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_open) == 324 * sizeof(void *), "v80 slot 324");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_info) == 325 * sizeof(void *), "v80 slot 325");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pty_notify_grant) == 326 * sizeof(void *), "v80 slot 326");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pty_notify_close) == 327 * sizeof(void *), "v80 slot 327");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_find_sigs) == 328 * sizeof(void *), "v80 slot 328");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_kext_check_load) == 329 * sizeof(void *), "v80 slot 329");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_kext_check_unload) == 330 * sizeof(void *), "v80 slot 330");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_proc_info) == 331 * sizeof(void *), "v80 slot 331");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_link) == 332 * sizeof(void *), "v80 slot 332");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_filter_properties) == 333 * sizeof(void *), "v80 slot 333");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_get_property) == 334 * sizeof(void *), "v80 slot 334");
++#undef MAC_V80_ASSERT
++
++static inline int
++mac_policy_translate_v80(const struct mac_policy_ops_v80 *modern,
++    struct mac_policy_ops *legacy)
++{
++	if (modern == NULL || legacy == NULL) return EINVAL;
++	if (modern->unsupported_slot_2 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_3 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_4 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_5 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_31 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_33 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_42 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_43 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_44 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_45 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_46 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_47 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_48 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_49 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_50 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_51 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_52 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_53 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_54 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_55 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_56 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_57 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_58 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_59 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_60 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_61 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_73 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_74 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_75 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_76 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_77 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_78 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_79 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_80 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_81 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_100 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_102 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_108 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_110 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_112 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_123 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_125 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_137 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_159 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_160 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_172 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_178 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_179 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_180 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_184 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_191 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_192 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_193 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_194 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_195 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_196 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_197 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_199 != 0) return ENOTSUP;
++	if (modern->unsupported_slot_311 != 0) return ENOTSUP;
++	bzero(legacy, sizeof(*legacy));
++	legacy->mpo_audit_check_postselect = modern->mpo_audit_check_postselect;
++	legacy->mpo_audit_check_preselect = modern->mpo_audit_check_preselect;
++	legacy->mpo_cred_check_label_update_execve = modern->mpo_cred_check_label_update_execve;
++	legacy->mpo_cred_check_label_update = modern->mpo_cred_check_label_update;
++	legacy->mpo_cred_check_visible = modern->mpo_cred_check_visible;
++	legacy->mpo_cred_label_associate_fork = modern->mpo_cred_label_associate_fork;
++	legacy->mpo_cred_label_associate_kernel = modern->mpo_cred_label_associate_kernel;
++	legacy->mpo_cred_label_associate = modern->mpo_cred_label_associate;
++	legacy->mpo_cred_label_associate_user = modern->mpo_cred_label_associate_user;
++	legacy->mpo_cred_label_destroy = modern->mpo_cred_label_destroy;
++	legacy->mpo_cred_label_externalize_audit = modern->mpo_cred_label_externalize_audit;
++	legacy->mpo_cred_label_externalize = modern->mpo_cred_label_externalize;
++	legacy->mpo_cred_label_init = modern->mpo_cred_label_init;
++	legacy->mpo_cred_label_internalize = modern->mpo_cred_label_internalize;
++	legacy->mpo_cred_label_update_execve = modern->mpo_cred_label_update_execve;
++	legacy->mpo_cred_label_update = modern->mpo_cred_label_update;
++	legacy->mpo_devfs_label_associate_device = modern->mpo_devfs_label_associate_device;
++	legacy->mpo_devfs_label_associate_directory = modern->mpo_devfs_label_associate_directory;
++	legacy->mpo_devfs_label_copy = modern->mpo_devfs_label_copy;
++	legacy->mpo_devfs_label_destroy = modern->mpo_devfs_label_destroy;
++	legacy->mpo_devfs_label_init = modern->mpo_devfs_label_init;
++	legacy->mpo_devfs_label_update = modern->mpo_devfs_label_update;
++	legacy->mpo_file_check_change_offset = modern->mpo_file_check_change_offset;
++	legacy->mpo_file_check_create = modern->mpo_file_check_create;
++	legacy->mpo_file_check_dup = modern->mpo_file_check_dup;
++	legacy->mpo_file_check_fcntl = modern->mpo_file_check_fcntl;
++	legacy->mpo_file_check_get_offset = modern->mpo_file_check_get_offset;
++	legacy->mpo_file_check_inherit = modern->mpo_file_check_inherit;
++	legacy->mpo_file_check_lock = modern->mpo_file_check_lock;
++	legacy->mpo_file_check_mmap_downgrade = modern->mpo_file_check_mmap_downgrade;
++	legacy->mpo_file_check_mmap = modern->mpo_file_check_mmap;
++	legacy->mpo_file_check_receive = modern->mpo_file_check_receive;
++	legacy->mpo_file_label_init = modern->mpo_file_label_init;
++	legacy->mpo_file_label_destroy = modern->mpo_file_label_destroy;
++	legacy->mpo_file_label_associate = modern->mpo_file_label_associate;
++	legacy->mpo_file_check_library_validation = modern->mpo_file_check_library_validation;
++	legacy->mpo_vnode_notify_setacl = modern->mpo_vnode_notify_setacl;
++	legacy->mpo_vnode_notify_setattrlist = modern->mpo_vnode_notify_setattrlist;
++	legacy->mpo_vnode_notify_setextattr = modern->mpo_vnode_notify_setextattr;
++	legacy->mpo_vnode_notify_setflags = modern->mpo_vnode_notify_setflags;
++	legacy->mpo_vnode_notify_setmode = modern->mpo_vnode_notify_setmode;
++	legacy->mpo_vnode_notify_setowner = modern->mpo_vnode_notify_setowner;
++	legacy->mpo_vnode_notify_setutimes = modern->mpo_vnode_notify_setutimes;
++	legacy->mpo_vnode_notify_truncate = modern->mpo_vnode_notify_truncate;
++	legacy->mpo_mount_check_getattr = modern->mpo_mount_check_getattr;
++	legacy->mpo_mount_check_label_update = modern->mpo_mount_check_label_update;
++	legacy->mpo_mount_check_mount = modern->mpo_mount_check_mount;
++	legacy->mpo_mount_check_remount = modern->mpo_mount_check_remount;
++	legacy->mpo_mount_check_setattr = modern->mpo_mount_check_setattr;
++	legacy->mpo_mount_check_stat = modern->mpo_mount_check_stat;
++	legacy->mpo_mount_check_umount = modern->mpo_mount_check_umount;
++	legacy->mpo_mount_label_associate = modern->mpo_mount_label_associate;
++	legacy->mpo_mount_label_destroy = modern->mpo_mount_label_destroy;
++	legacy->mpo_mount_label_externalize = modern->mpo_mount_label_externalize;
++	legacy->mpo_mount_label_init = modern->mpo_mount_label_init;
++	legacy->mpo_mount_label_internalize = modern->mpo_mount_label_internalize;
++	legacy->mpo_pipe_check_kqfilter = modern->mpo_pipe_check_kqfilter;
++	legacy->mpo_pipe_check_read = modern->mpo_pipe_check_read;
++	legacy->mpo_pipe_check_select = modern->mpo_pipe_check_select;
++	legacy->mpo_pipe_check_stat = modern->mpo_pipe_check_stat;
++	legacy->mpo_pipe_check_write = modern->mpo_pipe_check_write;
++	legacy->mpo_pipe_label_associate = modern->mpo_pipe_label_associate;
++	legacy->mpo_pipe_label_destroy = modern->mpo_pipe_label_destroy;
++	legacy->mpo_pipe_label_init = modern->mpo_pipe_label_init;
++	legacy->mpo_policy_destroy = modern->mpo_policy_destroy;
++	legacy->mpo_policy_init = modern->mpo_policy_init;
++	legacy->mpo_policy_initbsd = modern->mpo_policy_initbsd;
++	legacy->mpo_policy_syscall = modern->mpo_policy_syscall;
++	legacy->mpo_proc_check_inherit_ipc_ports = modern->mpo_proc_check_inherit_ipc_ports;
++	legacy->mpo_vnode_check_rename = modern->mpo_vnode_check_rename;
++	legacy->mpo_kext_check_query = modern->mpo_kext_check_query;
++	legacy->mpo_proc_notify_exec_complete = modern->mpo_proc_notify_exec_complete;
++	legacy->mpo_proc_check_syscall_unix = modern->mpo_proc_check_syscall_unix;
++	legacy->mpo_proc_check_set_host_special_port = modern->mpo_proc_check_set_host_special_port;
++	legacy->mpo_proc_check_set_host_exception_port = modern->mpo_proc_check_set_host_exception_port;
++	legacy->mpo_exc_action_check_exception_send = modern->mpo_exc_action_check_exception_send;
++	legacy->mpo_exc_action_label_associate = modern->mpo_exc_action_label_associate;
++	legacy->mpo_exc_action_label_populate = modern->mpo_exc_action_label_populate;
++	legacy->mpo_exc_action_label_destroy = modern->mpo_exc_action_label_destroy;
++	legacy->mpo_exc_action_label_init = modern->mpo_exc_action_label_init;
++	legacy->mpo_exc_action_label_update = modern->mpo_exc_action_label_update;
++	legacy->mpo_vnode_check_trigger_resolve = modern->mpo_vnode_check_trigger_resolve;
++	legacy->mpo_mount_check_mount_late = modern->mpo_mount_check_mount_late;
++	legacy->mpo_mount_check_snapshot_mount = modern->mpo_mount_check_snapshot_mount;
++	legacy->mpo_skywalk_flow_check_connect = modern->mpo_skywalk_flow_check_connect;
++	legacy->mpo_skywalk_flow_check_listen = modern->mpo_skywalk_flow_check_listen;
++	legacy->mpo_posixsem_check_create = modern->mpo_posixsem_check_create;
++	legacy->mpo_posixsem_check_open = modern->mpo_posixsem_check_open;
++	legacy->mpo_posixsem_check_post = modern->mpo_posixsem_check_post;
++	legacy->mpo_posixsem_check_unlink = modern->mpo_posixsem_check_unlink;
++	legacy->mpo_posixsem_check_wait = modern->mpo_posixsem_check_wait;
++	legacy->mpo_posixsem_label_associate = modern->mpo_posixsem_label_associate;
++	legacy->mpo_posixsem_label_destroy = modern->mpo_posixsem_label_destroy;
++	legacy->mpo_posixsem_label_init = modern->mpo_posixsem_label_init;
++	legacy->mpo_posixshm_check_create = modern->mpo_posixshm_check_create;
++	legacy->mpo_posixshm_check_mmap = modern->mpo_posixshm_check_mmap;
++	legacy->mpo_posixshm_check_open = modern->mpo_posixshm_check_open;
++	legacy->mpo_posixshm_check_stat = modern->mpo_posixshm_check_stat;
++	legacy->mpo_posixshm_check_truncate = modern->mpo_posixshm_check_truncate;
++	legacy->mpo_posixshm_check_unlink = modern->mpo_posixshm_check_unlink;
++	legacy->mpo_posixshm_label_associate = modern->mpo_posixshm_label_associate;
++	legacy->mpo_posixshm_label_destroy = modern->mpo_posixshm_label_destroy;
++	legacy->mpo_posixshm_label_init = modern->mpo_posixshm_label_init;
++	legacy->mpo_proc_check_fork = modern->mpo_proc_check_fork;
++	legacy->mpo_proc_check_getaudit = modern->mpo_proc_check_getaudit;
++	legacy->mpo_proc_check_getauid = modern->mpo_proc_check_getauid;
++	legacy->mpo_proc_check_getlcid = modern->mpo_proc_check_getlcid;
++	legacy->mpo_proc_check_mprotect = modern->mpo_proc_check_mprotect;
++	legacy->mpo_proc_check_sched = modern->mpo_proc_check_sched;
++	legacy->mpo_proc_check_setaudit = modern->mpo_proc_check_setaudit;
++	legacy->mpo_proc_check_setauid = modern->mpo_proc_check_setauid;
++	legacy->mpo_proc_check_setlcid = modern->mpo_proc_check_setlcid;
++	legacy->mpo_proc_check_signal = modern->mpo_proc_check_signal;
++	legacy->mpo_proc_check_wait = modern->mpo_proc_check_wait;
++	legacy->mpo_proc_check_dump_core = modern->mpo_proc_check_dump_core;
++	legacy->mpo_socket_check_accept = modern->mpo_socket_check_accept;
++	legacy->mpo_socket_check_accepted = modern->mpo_socket_check_accepted;
++	legacy->mpo_socket_check_bind = modern->mpo_socket_check_bind;
++	legacy->mpo_socket_check_connect = modern->mpo_socket_check_connect;
++	legacy->mpo_socket_check_create = modern->mpo_socket_check_create;
++	legacy->mpo_socket_check_listen = modern->mpo_socket_check_listen;
++	legacy->mpo_socket_check_receive = modern->mpo_socket_check_receive;
++	legacy->mpo_socket_check_received = modern->mpo_socket_check_received;
++	legacy->mpo_socket_check_send = modern->mpo_socket_check_send;
++	legacy->mpo_socket_check_stat = modern->mpo_socket_check_stat;
++	legacy->mpo_socket_check_setsockopt = modern->mpo_socket_check_setsockopt;
++	legacy->mpo_socket_check_getsockopt = modern->mpo_socket_check_getsockopt;
++	legacy->mpo_system_check_acct = modern->mpo_system_check_acct;
++	legacy->mpo_system_check_audit = modern->mpo_system_check_audit;
++	legacy->mpo_system_check_auditctl = modern->mpo_system_check_auditctl;
++	legacy->mpo_system_check_auditon = modern->mpo_system_check_auditon;
++	legacy->mpo_system_check_host_priv = modern->mpo_system_check_host_priv;
++	legacy->mpo_system_check_nfsd = modern->mpo_system_check_nfsd;
++	legacy->mpo_system_check_reboot = modern->mpo_system_check_reboot;
++	legacy->mpo_system_check_settime = modern->mpo_system_check_settime;
++	legacy->mpo_system_check_swapoff = modern->mpo_system_check_swapoff;
++	legacy->mpo_system_check_swapon = modern->mpo_system_check_swapon;
++	legacy->mpo_sysvmsg_label_associate = modern->mpo_sysvmsg_label_associate;
++	legacy->mpo_sysvmsg_label_destroy = modern->mpo_sysvmsg_label_destroy;
++	legacy->mpo_sysvmsg_label_init = modern->mpo_sysvmsg_label_init;
++	legacy->mpo_sysvmsg_label_recycle = modern->mpo_sysvmsg_label_recycle;
++	legacy->mpo_sysvmsq_check_enqueue = modern->mpo_sysvmsq_check_enqueue;
++	legacy->mpo_sysvmsq_check_msgrcv = modern->mpo_sysvmsq_check_msgrcv;
++	legacy->mpo_sysvmsq_check_msgrmid = modern->mpo_sysvmsq_check_msgrmid;
++	legacy->mpo_sysvmsq_check_msqctl = modern->mpo_sysvmsq_check_msqctl;
++	legacy->mpo_sysvmsq_check_msqget = modern->mpo_sysvmsq_check_msqget;
++	legacy->mpo_sysvmsq_check_msqrcv = modern->mpo_sysvmsq_check_msqrcv;
++	legacy->mpo_sysvmsq_check_msqsnd = modern->mpo_sysvmsq_check_msqsnd;
++	legacy->mpo_sysvmsq_label_associate = modern->mpo_sysvmsq_label_associate;
++	legacy->mpo_sysvmsq_label_destroy = modern->mpo_sysvmsq_label_destroy;
++	legacy->mpo_sysvmsq_label_init = modern->mpo_sysvmsq_label_init;
++	legacy->mpo_sysvmsq_label_recycle = modern->mpo_sysvmsq_label_recycle;
++	legacy->mpo_sysvsem_check_semctl = modern->mpo_sysvsem_check_semctl;
++	legacy->mpo_sysvsem_check_semget = modern->mpo_sysvsem_check_semget;
++	legacy->mpo_sysvsem_check_semop = modern->mpo_sysvsem_check_semop;
++	legacy->mpo_sysvsem_label_associate = modern->mpo_sysvsem_label_associate;
++	legacy->mpo_sysvsem_label_destroy = modern->mpo_sysvsem_label_destroy;
++	legacy->mpo_sysvsem_label_init = modern->mpo_sysvsem_label_init;
++	legacy->mpo_sysvsem_label_recycle = modern->mpo_sysvsem_label_recycle;
++	legacy->mpo_sysvshm_check_shmat = modern->mpo_sysvshm_check_shmat;
++	legacy->mpo_sysvshm_check_shmctl = modern->mpo_sysvshm_check_shmctl;
++	legacy->mpo_sysvshm_check_shmdt = modern->mpo_sysvshm_check_shmdt;
++	legacy->mpo_sysvshm_check_shmget = modern->mpo_sysvshm_check_shmget;
++	legacy->mpo_sysvshm_label_associate = modern->mpo_sysvshm_label_associate;
++	legacy->mpo_sysvshm_label_destroy = modern->mpo_sysvshm_label_destroy;
++	legacy->mpo_sysvshm_label_init = modern->mpo_sysvshm_label_init;
++	legacy->mpo_sysvshm_label_recycle = modern->mpo_sysvshm_label_recycle;
++	legacy->mpo_proc_notify_exit = modern->mpo_proc_notify_exit;
++	legacy->mpo_mount_check_snapshot_revert = modern->mpo_mount_check_snapshot_revert;
++	legacy->mpo_vnode_check_getattr = modern->mpo_vnode_check_getattr;
++	legacy->mpo_mount_check_snapshot_create = modern->mpo_mount_check_snapshot_create;
++	legacy->mpo_mount_check_snapshot_delete = modern->mpo_mount_check_snapshot_delete;
++	legacy->mpo_vnode_check_clone = modern->mpo_vnode_check_clone;
++	legacy->mpo_proc_check_get_cs_info = modern->mpo_proc_check_get_cs_info;
++	legacy->mpo_proc_check_set_cs_info = modern->mpo_proc_check_set_cs_info;
++	legacy->mpo_iokit_check_hid_control = modern->mpo_iokit_check_hid_control;
++	legacy->mpo_vnode_check_access = modern->mpo_vnode_check_access;
++	legacy->mpo_vnode_check_chdir = modern->mpo_vnode_check_chdir;
++	legacy->mpo_vnode_check_chroot = modern->mpo_vnode_check_chroot;
++	legacy->mpo_vnode_check_create = modern->mpo_vnode_check_create;
++	legacy->mpo_vnode_check_deleteextattr = modern->mpo_vnode_check_deleteextattr;
++	legacy->mpo_vnode_check_exchangedata = modern->mpo_vnode_check_exchangedata;
++	legacy->mpo_vnode_check_exec = modern->mpo_vnode_check_exec;
++	legacy->mpo_vnode_check_getextattr = modern->mpo_vnode_check_getextattr;
++	legacy->mpo_vnode_check_kqfilter = modern->mpo_vnode_check_kqfilter;
++	legacy->mpo_vnode_check_label_update = modern->mpo_vnode_check_label_update;
++	legacy->mpo_vnode_check_link = modern->mpo_vnode_check_link;
++	legacy->mpo_vnode_check_listextattr = modern->mpo_vnode_check_listextattr;
++	legacy->mpo_vnode_check_lookup = modern->mpo_vnode_check_lookup;
++	legacy->mpo_vnode_check_open = modern->mpo_vnode_check_open;
++	legacy->mpo_vnode_check_read = modern->mpo_vnode_check_read;
++	legacy->mpo_vnode_check_readdir = modern->mpo_vnode_check_readdir;
++	legacy->mpo_vnode_check_readlink = modern->mpo_vnode_check_readlink;
++	legacy->mpo_vnode_check_rename_from = modern->mpo_vnode_check_rename_from;
++	legacy->mpo_vnode_check_rename_to = modern->mpo_vnode_check_rename_to;
++	legacy->mpo_vnode_check_revoke = modern->mpo_vnode_check_revoke;
++	legacy->mpo_vnode_check_select = modern->mpo_vnode_check_select;
++	legacy->mpo_vnode_check_setattrlist = modern->mpo_vnode_check_setattrlist;
++	legacy->mpo_vnode_check_setextattr = modern->mpo_vnode_check_setextattr;
++	legacy->mpo_vnode_check_setflags = modern->mpo_vnode_check_setflags;
++	legacy->mpo_vnode_check_setmode = modern->mpo_vnode_check_setmode;
++	legacy->mpo_vnode_check_setowner = modern->mpo_vnode_check_setowner;
++	legacy->mpo_vnode_check_setutimes = modern->mpo_vnode_check_setutimes;
++	legacy->mpo_vnode_check_stat = modern->mpo_vnode_check_stat;
++	legacy->mpo_vnode_check_truncate = modern->mpo_vnode_check_truncate;
++	legacy->mpo_vnode_check_unlink = modern->mpo_vnode_check_unlink;
++	legacy->mpo_vnode_check_write = modern->mpo_vnode_check_write;
++	legacy->mpo_vnode_label_associate_devfs = modern->mpo_vnode_label_associate_devfs;
++	legacy->mpo_vnode_label_associate_extattr = modern->mpo_vnode_label_associate_extattr;
++	legacy->mpo_vnode_label_associate_file = modern->mpo_vnode_label_associate_file;
++	legacy->mpo_vnode_label_associate_pipe = modern->mpo_vnode_label_associate_pipe;
++	legacy->mpo_vnode_label_associate_posixsem = modern->mpo_vnode_label_associate_posixsem;
++	legacy->mpo_vnode_label_associate_posixshm = modern->mpo_vnode_label_associate_posixshm;
++	legacy->mpo_vnode_label_associate_singlelabel = modern->mpo_vnode_label_associate_singlelabel;
++	legacy->mpo_vnode_label_associate_socket = modern->mpo_vnode_label_associate_socket;
++	legacy->mpo_vnode_label_copy = modern->mpo_vnode_label_copy;
++	legacy->mpo_vnode_label_destroy = modern->mpo_vnode_label_destroy;
++	legacy->mpo_vnode_label_externalize_audit = modern->mpo_vnode_label_externalize_audit;
++	legacy->mpo_vnode_label_externalize = modern->mpo_vnode_label_externalize;
++	legacy->mpo_vnode_label_init = modern->mpo_vnode_label_init;
++	legacy->mpo_vnode_label_internalize = modern->mpo_vnode_label_internalize;
++	legacy->mpo_vnode_label_recycle = modern->mpo_vnode_label_recycle;
++	legacy->mpo_vnode_label_store = modern->mpo_vnode_label_store;
++	legacy->mpo_vnode_label_update_extattr = modern->mpo_vnode_label_update_extattr;
++	legacy->mpo_vnode_label_update = modern->mpo_vnode_label_update;
++	legacy->mpo_vnode_notify_create = modern->mpo_vnode_notify_create;
++	legacy->mpo_vnode_check_uipc_bind = modern->mpo_vnode_check_uipc_bind;
++	legacy->mpo_vnode_check_uipc_connect = modern->mpo_vnode_check_uipc_connect;
++	legacy->mpo_proc_check_run_cs_invalid = modern->mpo_proc_check_run_cs_invalid;
++	legacy->mpo_proc_check_suspend_resume = modern->mpo_proc_check_suspend_resume;
++	legacy->mpo_thread_userret = modern->mpo_thread_userret;
++	legacy->mpo_iokit_check_set_properties = modern->mpo_iokit_check_set_properties;
++	legacy->mpo_priv_check = modern->mpo_priv_check;
++	legacy->mpo_priv_grant = modern->mpo_priv_grant;
++	legacy->mpo_proc_check_map_anon = modern->mpo_proc_check_map_anon;
++	legacy->mpo_vnode_check_fsgetpath = modern->mpo_vnode_check_fsgetpath;
++	legacy->mpo_iokit_check_open = modern->mpo_iokit_check_open;
++	legacy->mpo_proc_check_ledger = modern->mpo_proc_check_ledger;
++	legacy->mpo_vnode_notify_rename = modern->mpo_vnode_notify_rename;
++	legacy->mpo_vnode_check_setacl = modern->mpo_vnode_check_setacl;
++	legacy->mpo_vnode_notify_deleteextattr = modern->mpo_vnode_notify_deleteextattr;
++	legacy->mpo_system_check_kas_info = modern->mpo_system_check_kas_info;
++	legacy->mpo_vnode_check_lookup_preflight = modern->mpo_vnode_check_lookup_preflight;
++	legacy->mpo_vnode_notify_open = modern->mpo_vnode_notify_open;
++	legacy->mpo_system_check_info = modern->mpo_system_check_info;
++	legacy->mpo_pty_notify_grant = modern->mpo_pty_notify_grant;
++	legacy->mpo_pty_notify_close = modern->mpo_pty_notify_close;
++	legacy->mpo_vnode_find_sigs = modern->mpo_vnode_find_sigs;
++	legacy->mpo_kext_check_load = modern->mpo_kext_check_load;
++	legacy->mpo_kext_check_unload = modern->mpo_kext_check_unload;
++	legacy->mpo_proc_check_proc_info = modern->mpo_proc_check_proc_info;
++	legacy->mpo_vnode_notify_link = modern->mpo_vnode_notify_link;
++	legacy->mpo_iokit_check_filter_properties = modern->mpo_iokit_check_filter_properties;
++	legacy->mpo_iokit_check_get_property = modern->mpo_iokit_check_get_property;
++	return 0;
++}
++
++/* Explicit ABI entry point; the legacy entry point never guesses a version. */
++int mac_policy_register_v80(struct mac_policy_conf *, mac_policy_handle_t *, void *);
++#endif
+diff --git a/Kernel/xnu/tests/shared_region_mac_mmap_test.c b/Kernel/xnu/tests/shared_region_mac_mmap_test.c
+new file mode 100644
+index 000000000..9060f77a5
+--- /dev/null
++++ b/Kernel/xnu/tests/shared_region_mac_mmap_test.c
+@@ -0,0 +1,134 @@
++/*
++ * Regression test for shared_region_map_and_slide_2_np() MAC policy maxprot
++ * enforcement (mac_file_check_mmap lowering maxprot) and header validation.
++ * MIT License (original test code in ravynOS lab bring-up).
++ */
++
++#include <assert.h>
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#define _SHARED_REGION_PROT_HOST_TEST 1
++typedef int vm_prot_t;
++#define VM_PROT_NONE    ((vm_prot_t)0x00)
++#define VM_PROT_READ    ((vm_prot_t)0x01)
++#define VM_PROT_WRITE   ((vm_prot_t)0x02)
++#define VM_PROT_EXECUTE ((vm_prot_t)0x04)
++#define VM_PROT_ALL     (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)
++#define VM_PROT_COW     ((vm_prot_t)0x08)
++#define VM_PROT_ZF      ((vm_prot_t)0x10)
++#define VM_PROT_SLIDE   ((vm_prot_t)0x20)
++#define VM_PROT_NOAUTH  ((vm_prot_t)0x40)
++
++#include "../bsd/vm/shared_region_prot.h"
++
++struct sim_mapping {
++	vm_prot_t sms_init_prot;
++	vm_prot_t sms_max_prot;
++};
++
++typedef int (*sim_mpo_file_check_mmap_t)(int req_prot, int flags, vm_prot_t *maxprot);
++
++static int
++policy_strip_execute(int req_prot, int flags, vm_prot_t *maxprot)
++{
++	(void)req_prot;
++	(void)flags;
++	*maxprot &= ~VM_PROT_EXECUTE;
++	return 0;
++}
++
++static int
++policy_strip_write_and_exec(int req_prot, int flags, vm_prot_t *maxprot)
++{
++	(void)req_prot;
++	(void)flags;
++	*maxprot &= ~(VM_PROT_WRITE | VM_PROT_EXECUTE);
++	return 0;
++}
++
++static int
++policy_deny_all(int req_prot, int flags, vm_prot_t *maxprot)
++{
++	(void)req_prot;
++	(void)flags;
++	(void)maxprot;
++	return EPERM;
++}
++
++static int
++simulate_syscall536_policy_check(
++	sim_mpo_file_check_mmap_t policy_cb,
++	const struct sim_mapping *mappings,
++	size_t count)
++{
++	vm_prot_t maxprot = VM_PROT_ALL;
++	int error = 0;
++
++	if (policy_cb != NULL) {
++		error = policy_cb(VM_PROT_ALL, 0x0001 /* MAP_FILE */, &maxprot);
++		if (error != 0) {
++			return error;
++		}
++	}
++	for (size_t i = 0; i < count; i++) {
++		error = shared_region_validate_mapping_protections(
++		    mappings[i].sms_init_prot, mappings[i].sms_max_prot, maxprot);
++		if (error != 0) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++int
++main(void)
++{
++	/* 1. Policy lowers maxprot by stripping EXECUTE -> RX initial/max must fail EPERM. */
++	struct sim_mapping rx_mappings[] = {
++		{ VM_PROT_READ, VM_PROT_READ },
++		{ VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE },
++	};
++	assert(simulate_syscall536_policy_check(policy_strip_execute, rx_mappings, 2) == EPERM);
++
++	/* 2. Even if sms_init_prot is only READ, sms_max_prot with EXECUTE exceeds maxprot -> EPERM. */
++	struct sim_mapping max_exec_only[] = {
++		{ VM_PROT_READ, VM_PROT_READ | VM_PROT_EXECUTE },
++	};
++	assert(simulate_syscall536_policy_check(policy_strip_execute, max_exec_only, 1) == EPERM);
++
++	/* 3. Even if sms_max_prot is only READ, sms_init_prot with EXECUTE exceeds maxprot -> EPERM. */
++	struct sim_mapping init_exec_only[] = {
++		{ VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ },
++	};
++	assert(simulate_syscall536_policy_check(policy_strip_execute, init_exec_only, 1) == EPERM);
++
++	/* 4. Policy lowers maxprot to READ-only; WRITE (even with COW/SLIDE) in init or max -> EPERM. */
++	struct sim_mapping rw_cow[] = {
++		{ VM_PROT_READ, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COW },
++	};
++	assert(simulate_syscall536_policy_check(policy_strip_write_and_exec, rw_cow, 1) == EPERM);
++
++	/* 5. Mappings within reduced maxprot (READ + allowed extra flags) succeed. */
++	struct sim_mapping ro_with_flags[] = {
++		{ VM_PROT_READ | VM_PROT_SLIDE, VM_PROT_READ | VM_PROT_COW | VM_PROT_SLIDE | VM_PROT_NOAUTH },
++		{ VM_PROT_READ | VM_PROT_ZF, VM_PROT_READ | VM_PROT_ZF },
++	};
++	assert(simulate_syscall536_policy_check(policy_strip_write_and_exec, ro_with_flags, 2) == 0);
++
++	/* 6. Unrecognized protection bits fail with EINVAL. */
++	struct sim_mapping bad_bits[] = {
++		{ VM_PROT_READ | 0x80, VM_PROT_READ },
++	};
++	assert(simulate_syscall536_policy_check(NULL, bad_bits, 1) == EINVAL);
++
++	/* 7. Explicit policy denial propagates EPERM. */
++	struct sim_mapping r_only[] = {
++		{ VM_PROT_READ, VM_PROT_READ },
++	};
++	assert(simulate_syscall536_policy_check(policy_deny_all, r_only, 1) == EPERM);
++
++	printf("shared_region_mac_mmap_test: all assertions passed\n");
++	return 0;
++}

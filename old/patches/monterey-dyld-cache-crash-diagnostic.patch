@@ -1,0 +1,42 @@
+--- a/Kernel/xnu/bsd/kern/kern_exit.c
++++ b/Kernel/xnu/bsd/kern/kern_exit.c
+@@ -129,6 +129,7 @@
+ #include <kern/exc_guard.h>
+ 
+ #include <vm/vm_protos.h>
++#include <vm/vm_shared_region.h>
+ #include <os/log.h>
+ 
+ #include <pexpert/pexpert.h>
+@@ -843,6 +844,31 @@
+ 		    p->p_pid, p->p_comm, WTERMSIG(rv), rv,
+ 		    exit_reason ? exit_reason->osr_namespace : 0,
+ 		    exit_reason ? (unsigned long long)exit_reason->osr_code : 0);
++
++		/*
++		 * Preserve the actual shared-cache base and slide alongside process
++		 * crash records so host-side symbolication uses the runtime mapping.
++		 */
++		if (p == current_proc()) {
++			vm_shared_region_t shared_region = vm_shared_region_get(task);
++			if (shared_region != NULL) {
++				mach_vm_offset_t shared_cache_base_address = 0;
++				kern_return_t base_status = vm_shared_region_start_address(
++				    shared_region, &shared_cache_base_address);
++				uint32_t shared_cache_slide = vm_shared_region_get_slide(shared_region);
++				if (base_status == KERN_SUCCESS) {
++					printf("RAVYN-DYLD-CACHE pid=%d name=%s base=0x%llx slide=0x%llx preferred=0x%llx\n",
++					    p->p_pid, p->p_comm,
++					    (unsigned long long)shared_cache_base_address,
++					    (unsigned long long)shared_cache_slide,
++					    (unsigned long long)(shared_cache_base_address - shared_cache_slide));
++				} else {
++					printf("RAVYN-DYLD-CACHE pid=%d name=%s status=0x%x\n",
++					    p->p_pid, p->p_comm, base_status);
++				}
++				vm_shared_region_deallocate(shared_region);
++			}
++		}
+ 	}
+ 
+ 	/*

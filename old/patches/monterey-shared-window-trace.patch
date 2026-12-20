@@ -1,0 +1,53 @@
+--- a/Kernel/xnu/osfmk/mach/shared_region.h
++++ b/Kernel/xnu/osfmk/mach/shared_region.h
+@@ -42,10 +42,10 @@
+ #define SHARED_REGION_NESTING_MIN_I386          0x00200000ULL
+ #define SHARED_REGION_NESTING_MAX_I386          0xFFE00000ULL
+ 
+-#define SHARED_REGION_BASE_X86_64               0x00007FFF00000000ULL
+-#define SHARED_REGION_SIZE_X86_64               0x00000000FFE00000ULL
+-#define SHARED_REGION_NESTING_BASE_X86_64       0x00007FFF00000000ULL
+-#define SHARED_REGION_NESTING_SIZE_X86_64       0x00000000FFE00000ULL
++#define SHARED_REGION_BASE_X86_64               0x00007FF800000000ULL
++#define SHARED_REGION_SIZE_X86_64               0x00000007FE000000ULL
++#define SHARED_REGION_NESTING_BASE_X86_64       0x00007FF800000000ULL
++#define SHARED_REGION_NESTING_SIZE_X86_64       0x00000007FE000000ULL
+ #define SHARED_REGION_NESTING_MIN_X86_64        0x0000000000200000ULL
+ #define SHARED_REGION_NESTING_MAX_X86_64        0xFFFFFFFFFFE00000ULL
+ 
+--- a/Kernel/xnu/bsd/vm/vm_unix.c
++++ b/Kernel/xnu/bsd/vm/vm_unix.c
+@@ -2200,9 +2200,13 @@
+ 	int error = 0;
+ 	kern_return_t kr = KERN_SUCCESS;
+ 	boolean_t mappings_installed = FALSE;
++	boolean_t inputs_copied = FALSE;
+ 	boolean_t is_chrooted = FALSE;
+ 	void *root_dir = NULL;
+ 
++	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u enter\n",
++	    p->p_pid, files_count, mappings_count));
++
+ 	if (files_count == 0 || mappings_count == 0) {
+ 		return 0;
+ 	}
+@@ -2233,6 +2237,8 @@
+ 		goto done;
+ 	}
+ 
++	inputs_copied = TRUE;
++
+ 	/* Every file contributes a contiguous range; require an exact partition. */
+ 	for (i = 0; i < files_count; i++) {
+ 		if (shared_files[i].sf_mappings_count > mappings_count - mappings_next) {
+@@ -2443,6 +2449,10 @@
+ 	}
+ 
+ done:
++	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d\n",
++	    p->p_pid, files_count, mappings_count,
++	    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
++	    slide_amount, is_chrooted, error, kr, mappings_installed));
+ 	if (file_state != NULL) {
+ 		for (i = 0; i < files_count; i++) {
+ 			if (file_state[i].vp != NULL) {

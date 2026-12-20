@@ -1,0 +1,3 @@
+#!/bin/sh
+# Build/verify a Malum image for the Radxa ROCK 3A. See ROCK3A-INSTALL.md.
+exec python3 "$(dirname "$0")/scripts/rock3a-image.py" "$@"

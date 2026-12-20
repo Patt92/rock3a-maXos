@@ -1,0 +1,174 @@
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -77,6 +77,26 @@
+ 	int callnum
+ 	);
+ 
++typedef int mpo_vnode_check_copyfile_t(
++	kauth_cred_t cred,
++	struct vnode *dvp,
++	struct label *dlabel,
++	struct vnode *tvp,      /* NULLOK */
++	struct label *tlabel,   /* NULLOK */
++	struct vnode *fvp,
++	struct label *flabel,
++	struct componentname *cnp,
++	mode_t mode,
++	int flags
++	);
++
++typedef int mpo_mount_check_quotactl_t(
++	kauth_cred_t cred,
++	struct mount *mp,
++	int cmd,
++	int id
++	);
++
+ struct mac_policy_ops_v80 {
+ 	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
+ 	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
+@@ -160,8 +180,8 @@
+ 	uintptr_t unsupported_slot_79; /* 79: mpo_reserved33 */
+ 	uintptr_t unsupported_slot_80; /* 80: mpo_reserved34 */
+ 	uintptr_t unsupported_slot_81; /* 81: mpo_reserved35 */
+-	uintptr_t unsupported_slot_82; /* 82: mpo_vnode_check_copyfile */
+-	uintptr_t unsupported_slot_83; /* 83: mpo_mount_check_quotactl */
++	mpo_vnode_check_copyfile_t *mpo_vnode_check_copyfile; /* 82: mpo_vnode_check_copyfile */
++	mpo_mount_check_quotactl_t *mpo_mount_check_quotactl; /* 83: mpo_mount_check_quotactl */
+ 	mpo_mount_check_fsctl_v80_t *mpo_mount_check_fsctl; /* 84: mpo_mount_check_fsctl */
+ 	mpo_mount_check_getattr_t *mpo_mount_check_getattr; /* 85: mpo_mount_check_getattr */
+ 	mpo_mount_check_label_update_t *mpo_mount_check_label_update; /* 86: mpo_mount_check_label_update */
+@@ -503,8 +523,8 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_79) == 79 * sizeof(void *), "v80 slot 79");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_80) == 80 * sizeof(void *), "v80 slot 80");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_81) == 81 * sizeof(void *), "v80 slot 81");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_82) == 82 * sizeof(void *), "v80 slot 82");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_83) == 83 * sizeof(void *), "v80 slot 83");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_check_copyfile) == 82 * sizeof(void *), "v80 slot 82");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_quotactl) == 83 * sizeof(void *), "v80 slot 83");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_fsctl) == 84 * sizeof(void *), "v80 slot 84");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_getattr) == 85 * sizeof(void *), "v80 slot 85");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_check_label_update) == 86 * sizeof(void *), "v80 slot 86");
+@@ -800,8 +820,6 @@
+ 	if (modern->unsupported_slot_79 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_80 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_81 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_82 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_83 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_97 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_98 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_99 != 0) return ENOTSUP;
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -2783,3 +2783,52 @@
+ 	}
+ 	mac_label_set(l, slot, v);
+ }
++
++
++int
++mac_vnode_check_copyfile(vfs_context_t ctx, struct vnode *dvp,
++    struct vnode *tvp, struct vnode *fvp, struct componentname *cnp,
++    mode_t mode, int flags)
++{
++	kauth_cred_t cred;
++	int error;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	/* 21167099 - only check if we allow write */
++	if (!mac_vnode_enforce) {
++		return 0;
++	}
++#endif
++	cred = vfs_context_ucred(ctx);
++	if (!mac_cred_check_enforce(cred)) {
++		return 0;
++	}
++	VFS_KERNEL_DEBUG_START1(97, dvp);
++	MAC_CHECK_V80(vnode_check_copyfile, (cred, dvp, dvp->v_label, tvp, tvp ? tvp->v_label : NULL, fvp, fvp->v_label, cnp, mode, flags));
++	VFS_KERNEL_DEBUG_END1(97, dvp);
++	return error;
++}
++
++
++int
++mac_mount_check_quotactl(vfs_context_t ctx, struct mount *mp, int cmd, int id)
++{
++	kauth_cred_t cred;
++	int error;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	/* 21167099 - only check if we allow write */
++	if (!mac_vnode_enforce) {
++		return 0;
++	}
++#endif
++	cred = vfs_context_ucred(ctx);
++	if (!mac_cred_check_enforce(cred)) {
++		return 0;
++	}
++	VFS_KERNEL_DEBUG_START1(95, mp);
++	MAC_CHECK_V80(mount_check_quotactl, (cred, mp, cmd, id));
++	VFS_KERNEL_DEBUG_END1(95, mp);
++
++	return error;
++}
+--- a/security/mac_framework.h
++++ b/security/mac_framework.h
+@@ -266,6 +266,12 @@
+ int mac_vnode_check_getattrlist_v80(vfs_context_t ctx, struct vnode *vp, struct attrlist *alist, uint64_t options);
+ int mac_vnode_check_searchfs_v80(vfs_context_t ctx, struct vnode *vp, struct attrlist *returnattrs, struct attrlist *alist);
+ 
++int mac_vnode_check_copyfile(vfs_context_t ctx, struct vnode *dvp,
++    struct vnode *tvp, struct vnode *fvp, struct componentname *cnp,
++    mode_t mode, int flags);
++
++int mac_mount_check_quotactl(vfs_context_t ctx, struct mount *mp, int cmd, int id);
++
+ int     mac_mount_check_fsctl(vfs_context_t ctx, struct mount *mp,
+     unsigned int cmd);
+ int     mac_mount_check_getattr(vfs_context_t ctx, struct mount *mp,
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -2814,6 +2814,14 @@
+ 	vnode_put(nd.ni_vp);
+ 	nameidone(&nd);
+ 
++
++#if CONFIG_MACF
++	error = mac_mount_check_quotactl(ctx, mp, uap->cmd, uap->uid);
++	if (error != 0) {
++		goto mac_quota_out;
++	}
++#endif
++
+ 	/* copyin any data we will need for downstream code */
+ 	quota_cmd = uap->cmd >> SUBCMDSHIFT;
+ 
+@@ -2885,6 +2893,10 @@
+ 		break;
+ 	} /* switch */
+ 
++
++#if CONFIG_MACF
++mac_quota_out:
++#endif
+ 	mount_drop(mp, 0);
+ 	return error;
+ }
+@@ -7599,6 +7611,15 @@
+ 		goto out;
+ 	}
+ 
++
++#if CONFIG_MACF
++	error = mac_vnode_check_copyfile(ctx, tdvp, tvp, fvp, &tond.ni_cnd,
++	    (mode_t)uap->mode, uap->flags);
++	if (error != 0) {
++		goto out;
++	}
++#endif
++
+ 	/* This calls existing MAC hooks for open  */
+ 	if ((error = vn_authorize_open_existing(fvp, &fromnd.ni_cnd, FREAD, ctx,
+ 	    NULL))) {

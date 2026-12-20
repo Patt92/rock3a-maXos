@@ -1,0 +1,11 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/pi5-platform-match.cpp	2026-10-28 11:21:46.682309549 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/iokit/KernelConfigTables.cpp	2026-10-28 11:29:49.078610057 -0500
+@@ -38,7 +38,7 @@
+     "   {"
+     "     'IOClass'         = RavynBCMPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+-    "     'IONameMatch'     = bcm2837;"
++    "     'IONameMatch'     = (bcm2837, 'ravyn,pi5-core');"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+ #endif

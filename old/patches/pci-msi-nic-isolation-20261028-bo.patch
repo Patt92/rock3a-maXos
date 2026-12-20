@@ -1,0 +1,21 @@
+--- a/Kernel/Extensions/IOPCIFamily/IOPCIMessagedInterruptController.cpp
++++ b/Kernel/Extensions/IOPCIFamily/IOPCIMessagedInterruptController.cpp
+@@ -372,6 +372,18 @@
+     if (!device) msiCapability = 0;
+     msiPhysVectors = 0;
+ 
++    int nicOnly = 0;
++    PE_parse_boot_argn("ravyn_pci_msi_nic_only", &nicOnly, sizeof(nicOnly));
++    if (nicOnly && device)
++    {
++        uint32_t id = device->configRead32(kIOPCIConfigVendorID);
++        kprintf("RAVYN-MSI-REQUEST name=%s id=0x%08x allowed=%u\n",
++                device->getName(), id, id == 0x07b015ad);
++        // Diagnostic isolation: leave all other devices on their existing path.
++        // Reject before vector allocation or any MSI capability programming.
++        if (id != 0x07b015ad) return kIOReturnUnsupported;
++    }
++
+     if (msiCapability)
+     {
+         uint32_t    vendorProd;

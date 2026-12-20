@@ -1,0 +1,106 @@
+# Project Malum — Engineering Instructions
+
+These instructions apply repository-wide to human and automated contributors. More specific module instructions may add requirements, but must not weaken correctness, evidence, safety, or review requirements. `README.md`, `ROADMAP.md`, module documentation and current source define the project and its supported targets. Historical notes are evidence of previous experiments, not current build instructions or permission to change unrelated code.
+
+## 1. Engineering objective
+
+Malum is a bare-metal macOS porting and hardware enablement platform for non-Apple ARM64 systems. Preserve native execution, correctness, performance, reproducibility, and maintainability. A working demo is not equivalent to a conforming implementation. Prefer a small, complete and verifiable contribution over a large speculative implementation. Code volume, test count, apparent progress, and absence of crashes are not measures of correctness by themselves.
+
+Before editing, inspect the relevant implementation, callers, ABI contracts, tests and hardware/upstream references. Search the repository for existing implementations before creating anything new. Verify APIs, CLI flags, structures, register definitions and toolchain versions against actual headers, source or installed tools; never guess. Identify the requirement, root cause and observable acceptance criterion. If evidence is incomplete, investigate or state the limitation; never invent behavior, capabilities, measurements or test results.
+
+## 2. Contribution scope and design
+
+- Every change must have a clear technical purpose and a reviewer-verifiable acceptance criterion. Keep unrelated changes separate. Prefer cohesive commits and narrowly scoped pull requests; explain genuinely necessary cross-module changes.
+- Follow existing language and platform constraints. Kernel code is freestanding C++20, boot/translation code is C, assembly and Python as appropriate, Metal integration uses the existing Objective-C/C interfaces, and AIR lowering uses the LLVM/Mesa toolchain.
+- Use the smallest coherent design that fully satisfies the contract. Prefer direct calls, local state, early error returns and existing abstractions. Introduce a type or abstraction only when it enforces an invariant, reduces genuine duplication or isolates a meaningful boundary. Do not add speculative extensibility, wrapper chains, registries, factories, generic managers, catch-all utility modules or dependencies for trivial functionality.
+- Make invalid states difficult to represent. Use explicit state transitions, enums, appropriately sized types and units (`size_bytes`, `timeout_us`, `gpu_va`, `phys_addr`). Distinguish addresses, offsets and handles where confusion is plausible; do not introduce wrapper types solely for stylistic purity. Handle known enum variants exhaustively while rejecting unknown external values.
+- Keep interfaces narrow and internal by default. Separate deterministic parsing, arithmetic and translation from I/O where that improves testability. Do not wrap established LLVM/Mesa/IOKit types merely to hide a dependency. Keep one authoritative representation of state; any derived cache requires documented invalidation. Prefer immutable local values, with explicit ownership for mutation.
+- A change to an ABI, selector, packet layout, CLI or public contract must update affected callers, fixtures, tests and relevant documentation together. Preserve compatibility deliberately; version incompatible interfaces or document the supported migration.
+- Aim for fewer than 1,000 physical lines per handwritten source file, including comments and blank lines. Begin considering decomposition around 800 lines. New files at or above 1,000 lines and net growth of existing oversized files require a concrete technical justification in the PR. Prefer cohesive boundaries (e.g., Metal resources, pipelines, encoders and command submission), not arbitrary chunks, `part2` files, include fragments or code moved into headers to evade the target. Generated code, vendored sources and historical snapshots are exempt; identify them clearly. Do not split existing files or rewrite unrelated code merely to satisfy this target.
+- Keep functions at a consistent abstraction level and make error paths easy to follow. Use descriptive domain names; conventional concise names such as `i`, `fd`, `bo`, `va` and `handle` are fine in context. Avoid premature generalization, duplicate scripts and version-suffixed copies of an implementation. Remove superseded code after checking callers and preserving any necessary research evidence.
+- No collateral churn: do not reformat untouched code, reorder unrelated declarations/imports, rename unrelated symbols or conduct unsolicited rewrites. Every changed hunk must contribute to the stated objective.
+- Documentation must earn its space. Comments explain why, not what: hardware errata, ordering, ownership, ABI assumptions, units, unusual algorithms and consequences of changing them. A short comment is normally enough; move substantial rationale to the relevant design note and link it. Do not explain elementary language features, standard library includes, trivial getters or obvious control flow. No boilerplate docstrings, decorative banners, repeated explanations, AI-style summaries, or marketing adjectives. Public contracts should document non-obvious preconditions, outputs and failure behavior, not paraphrase their signatures.
+- Update existing authoritative documentation instead of generating parallel reports, status files or READMEs. Add design records only for consequential decisions; record the context, choice, alternatives and consequences concisely. Preserve historical research without treating it as active guidance.
+- Preserve upstream attribution and license notices. Record the version, source and license of imported or generated code. Never copy proprietary binaries, private SDKs, keys, secrets or personal build paths into the repository.
+
+## 3. Correct behavior — mandatory
+
+- No fake success, empty implementations disguised as working features, fabricated telemetry, placeholder returns, swallowed exceptions, silent data loss, or dummy output offered as a completed implementation.
+- Do not use an unconditional success return, zero value, no-op, guessed ABI signature, CPU fallback or broad exception handler merely to make a failing test, app or boot succeed. A documented legitimate no-op must satisfy the actual interface contract.
+- Explicitly report unsupported operations through the correct API contract. Necessary bring-up shims must be narrowly scoped, identified as experimental, tested and documented with their limitations and removal criteria. Never count these as full support. Do not broaden existing permissive fallbacks.
+- Propagate real failures with enough context to diagnose them. Check all externally supplied sizes, offsets, counts, identifiers, ranges and arithmetic before use. Prefer explicit runtime validation to assertions for external input, including in release builds.
+- Preserve correctness on failure: unwind resources, restore state, avoid partial output, and distinguish success, failure and unsupported behavior. Use scoped cleanup (RAII, `finally`, or an equivalent explicit cleanup path appropriate to freestanding code). Retry only transient, retry-safe operations with bounded attempts and deadlines; do not replay destructive or non-idempotent commands blindly.
+- Validate at trust boundaries and maintain internal invariants rather than scattering redundant checks. Treat external files, environment variables, IPC, GPU submissions and network data as untrusted. Use argument arrays and safe path handling; do not interpolate untrusted input into shell commands. Never assert or panic on malformed userspace input when a proper error return is possible. Do not disable warnings, tests, validation or security controls to obtain a green result.
+- Document the safety contract for non-obvious pointer casts, FFI, raw MMIO and unsafe memory access at the relevant boundary: bounds, alignment, ownership, lifetime and synchronization. Do not add repetitive `SAFETY:` essays to every ordinary pointer operation. Bound queues, allocations, batches and waits; avoid accidental quadratic work on scalable inputs. Never hold a lock across an unknown callback; justify necessary hardware waits under locks and bound them.
+
+## 4. Subsystem contracts
+
+### `malum-xlate/` — translation and boot
+- Declare the supported OS build, kernel target, CPU ISA, endianness and assumptions about page size and layout. Validate input identity, structure, bounds, alignment and expected original bytes before applying binary patches. Reject unexpected layouts or partial patch sets; make output atomic and preserve the original input.
+- For each instruction rewrite, document architectural semantics, register and flag effects, ordering, exceptions and security differences. Distinguish architectural compatibility substitutions from semantic equivalence. Do not describe stripping pointer authentication or bypassing an integrity check as preserving the original security property.
+- Add positive and negative opcode tests, boundary and malformed-input tests, and where possible differential checks against a reference decoder or emulator. Record any remaining unsupported instructions or behavior.
+- Treat security-sensitive boot changes as separately reviewable and disclose their consequences. Do not silently widen a bypass or claim production security on the basis of a successful boot.
+
+### `malum-kext/` — kernel, storage, GPU and hardware
+- Verify register maps, offsets, access widths, bit definitions, DMA addresses, clocks and timing against reliable documentation or reproducible hardware measurements. Identify assumptions that are specific to BCM2712 or an OS build.
+- Document lock ownership/order, interrupt context, lifetime and reference-count contracts, MMIO barriers, cache coherency, DMA synchronization and timeout/recovery behavior. Do not substitute `volatile` for synchronization. Use bounded waits and ensure error paths release resources.
+- Treat IOKit user-client calls, GPU command lists, buffer handles, `IOSurface` imports, external memory and all submitted offsets as untrusted input. Validate caller authorization, per-client resource ownership, mapping permissions, lengths, integer overflow, hardware-accessible ranges and resource limits. Reject unauthorized and stale handles. Ensure teardown releases resources safely and handles in-flight work.
+- Shared framebuffer access, global GPU state, privileged clock controls and debug operations require explicit access policy. No arbitrary physical-memory exposure, unchecked user-controlled DMA, silent truncation of invalid requests or implicit trust in callers.
+- Storage and thermal changes must preserve data integrity and hardware protections. Test timeout, reset, allocation failure, concurrent access, invalid requests and recovery as appropriate. Never report an unrun physical-board test as passed.
+
+### `malum-metal/` — Metal runtime
+- Implement actual API behavior: resource lifetime, reference ownership, command ordering, synchronization, formats, error propagation and completion status. Honor Objective-C ABI and method signatures. Do not guess selector encodings or add universal forwarding behavior to conceal unsupported methods.
+- Never advertise a feature, pixel format, device capability or successful operation unless the implementation fulfills its contract. In particular, pipeline archives must actually perform the requested operation or report unsupported/error using the relevant API contract.
+- Keep CPU and GPU paths identifiable. A hardware rendering claim requires evidence that GPU work completed and that the result is correct. A displayed image alone is insufficient. Avoid process-specific shortcuts, hardcoded frame content and benchmark-only rendering paths presented as general functionality.
+- Add contract tests for changed methods, resource lifecycle and error behavior; validate rendering output and synchronization, including invalid and concurrent use where relevant.
+
+### `malum-air2v3d/` — shader compiler
+- Preserve LLVM/AIR semantics, address spaces, types, control flow, bindings, precision rules and supported Metal features through NIR lowering and V3D emission. Unsupported constructs must produce a precise diagnostic, not silently compile to zero or a dummy shader.
+- Distinguish compilation success, generated-code validity, actual GPU execution and semantic output correctness. Test all relevant layers. Use small synthetic fixtures, negative IR cases and known expected results; include numerical tolerances where justified. Test graphics and compute separately.
+- Use test assertions that remain active under Release/`NDEBUG`. Pin compatible LLVM/Mesa versions or commits; record toolchain requirements and the generation process for generated headers. Never manually edit generated output without changing its generator.
+
+### `malum-bmc/` — test harness and provisioning
+- Keep hardware addresses, network endpoints, credentials, paths and target devices configurable; use local-only defaults where appropriate. Enforce timeouts, verify remote command exit status and handle interruption/recovery. Do not expose an unauthenticated remote-control or raw-write interface as production-ready.
+- Destructive storage operations require explicit target selection and authorization, device identity/capacity checks, source validation before any write or discard, unmount/exclusivity verification, and a clear preflight/dry-run. Never bypass backup or device safety checks. Run physical tests only against an identified authorized target.
+- Capture machine-readable test results and preserve raw UART logs, boot IDs, firmware/configuration and relevant artifact hashes. Distinguish host, emulator and real-board evidence.
+
+## 5. Reproducible builds and tests
+
+- Build from the checked-out repository, not an agent scratch directory, unrelated checkout or private workstation state. Use explicit CLI/configuration inputs, paths relative to the repository, configurable output directories and pinned dependencies. Build scripts must not silently overwrite tracked source or change runtime behavior via hidden string replacements.
+- Document exact setup/build/test commands, required toolchain versions and hardware dependencies. Use existing module build instructions when available; fix those instructions if they cannot run from a clean checkout. Do not invent a passing command or rely on a private environment as the only build path.
+- Test observable contracts, not implementation trivia or mock call counts. For every behavioral fix, reproduce the defect and add a regression test that fails before and passes after the fix when practicable. Include relevant malformed input, boundary, failure, resource exhaustion and concurrency cases. Do not invent irrelevant tests to inflate coverage.
+- Keep host tests deterministic and isolated: fixed seeds, explicit fixtures, temporary directories, and no accidental dependency on local time, network, host paths or test order. Use explicit synchronization or bounded polling instead of arbitrary sleeps to wait for events; hardware-mandated timing delays are different and must be justified. Add property/differential tests and fuzz targets for parsers, binary patchers and shader lowering where supported.
+- Run the smallest relevant checks first, then affected integration tests and compiler diagnostics after the final edit. Do not delete, weaken, skip, loosen tolerances, regenerate golden output or change expected results merely to make tests pass. A legitimate contract correction requires independent justification.
+- Host-buildable code should be tested in Debug and Release where relevant; use sanitizers and static analysis when supported. Kernel and GPU changes require target-specific compile checks and appropriate hardware or emulator verification. Preserve `-Werror` for owned kernel code; document narrowly scoped exceptions rather than suppressing warnings globally.
+- If dependencies, proprietary input, or hardware are unavailable, run applicable host checks, state what was not run and why, and provide exact outstanding validation. Do not present an unverified change as hardware-verified. A draft PR is preferable to claiming completion without evidence.
+
+## 6. Performance and evidence
+
+- Preserve Malum's near-native performance objective. In hot paths, prefer direct dispatch, bounded allocation, cache-friendly data, hardware execution, safe zero-copy and batching where justified. Avoid unnecessary syscalls, copies, allocations, synchronization and abstraction overhead. Use SIMD or inspect emitted assembly when relevant; never trade correctness, security or numerical semantics for a benchmark score.
+- Measure, do not speculate. Profile suspected bottlenecks; compare against an appropriate baseline on the same hardware, clocks, firmware, workload, resolution, settings and correctness criteria. Record sample count, warmup, timing method, temperature/throttling and relevant toolchain/driver revisions.
+- Separate end-to-end application FPS from GPU execution throughput, synthetic compute from application performance, and offline shader compilation from runtime API coverage. Never call a result "1:1 parity" without an equivalent baseline and comparable results. Report variability and regressions; preserve the raw measurements or a reproducible artifact reference.
+- Do not cherry-pick, fabricate, massage or silently overwrite results. Scope assertions to the tests actually performed. Claims like "zero crashes," "zero stubs," "native," "full support," and "verified" require precise scope and evidence. Update documentation only to reflect demonstrated behavior.
+
+## 7. Pull request acceptance
+
+A PR must be reviewable and contain enough evidence to support its claims. Include:
+
+1. **Problem and scope:** what changes, why, and what does not change; relevant issue or design reference if available.
+2. **Implementation:** key design choices, invariants and tradeoffs; sources for novel ABI, instruction or register behavior.
+3. **Validation:** exact commands and observed outcomes; test environment; regression/failure tests; distinguish host, emulator and physical-board results.
+4. **Risks and limitations:** security/ABI/data-integrity implications, remaining unsupported functionality, unrun tests, performance changes, and rollback/recovery considerations where relevant.
+5. **Provenance:** new third-party dependencies, generated artifacts or externally sourced code and applicable licenses.
+
+Before submitting, inspect the complete diff, including generated changes. Trace each hunk to the task; review all failure paths, ownership, bounds, ABI changes and performance implications. Remove dead code, unrelated changes, private paths, accidental artifacts and redundant comments. Check formatting and whitespace (`git diff --check`), run applicable build/lint/test gates after the final edit, and confirm tests actually exercise the changed behavior. Report commands and outcomes, not a bare checklist of claimed successes. Never claim tests or review that did not occur.
+
+The same standard applies whether code is human-written or AI-assisted. Contributors must be able to explain and defend every changed line. Large unexplained diffs, fake implementations, unsupported claims, inaccessible build inputs, and unverified hardware claims are grounds to return a PR for revision. Do not use AI to generate repetitive PRs, evade review, or overwhelm maintainers.
+
+## 8. Review and merge policy
+
+Reviewers should prioritize correctness, security, resource lifetime, API/ABI fidelity, reproducibility and regression evidence over superficial style. Do not approve based on plausible-looking code, a green build alone, a screenshot or an AI-generated summary. Material changes to kernel/user-client boundaries, binary translation, boot security, storage writes or GPU command submission require explicit maintainer review. Do not merge or mark such changes complete without the required evidence or an explicitly documented maintainer decision to retain an experimental change outside the supported path.
+
+The quality policy is enforced by review and actual automated checks, not by an agent asserting compliance. Run the repository's documented verification entry point once it exists; until then use the relevant module commands. Do not invent configuration files or CI results that are not present.
+
+Existing defects and research code are not precedents for introducing new defects. When touching an area, fix directly related violations or record them as separate actionable issues rather than expanding scope without justification. Keep historical research available, but do not let it silently become supported production tooling.
+
+When uncertain, choose the smallest defensible implementation, state assumptions and report the actual result.

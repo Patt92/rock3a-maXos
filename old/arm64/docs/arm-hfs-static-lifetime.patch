@@ -1,0 +1,25 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/hfs_vfsops-before-builtin.c	2026-10-18 04:03:40.781456902 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/Extensions/hfs/core/hfs_vfsops.c	2026-10-28 16:02:50.334829664 -0500
+@@ -520,7 +520,10 @@
+ #if	TARGET_OS_OSX 
+ 		// increment kext retain count
+ 		OSIncrementAtomic(&hfs_active_mounts);
+-		OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
++
++#ifndef RAVYN_HFS_BUILTIN
++	OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
++#endif /* Static filesystem lives for the kernel lifetime. */
+ 		if (hfs_active_mounts <= 0 && panic_on_assert)
+ 			panic("hfs_mount: error - kext resource count is non-positive: %d but at least one active mount\n", hfs_active_mounts);
+ #endif
+@@ -2230,7 +2233,10 @@
+ 	// decrement kext retain count
+ #if	TARGET_OS_OSX
+ 	OSDecrementAtomic(&hfs_active_mounts);
++
++#ifndef RAVYN_HFS_BUILTIN
+ 	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
++#endif /* Static filesystem lives for the kernel lifetime. */
+ #endif
+ 
+ #if HFS_LEAK_DEBUG && TARGET_OS_OSX

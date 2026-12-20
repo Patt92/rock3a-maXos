@@ -1,0 +1,203 @@
+--- a/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -345,6 +345,158 @@
+  return ENOTSUP;
+ }
+ 
++
++struct lab_fixed_descriptor {
++ void *zone,*stats;const char *name;void *next;const char *signature;
++ uint32_t flags,size;void *unused1,*unused2;
++};
++struct lab_variable_descriptor {
++ uint16_t version,header_size;uint32_t type_size;void *stats;const char *name;void *next;
++ uint16_t heap_start;uint8_t zones[20];const char *header_signature,*type_signature;uint32_t flags;
++};
++static_assert(sizeof(lab_fixed_descriptor)==64,"fixed ABI");
++static_assert(sizeof(lab_variable_descriptor)==80,"variable ABI");
++extern "C" void *lab_alloc_fixed(lab_fixed_descriptor *) __asm("_IOMallocTypeImpl");
++extern "C" void lab_free_fixed(lab_fixed_descriptor *,void *) __asm("_IOFreeTypeImpl");
++extern "C" void *lab_alloc_variable(lab_variable_descriptor *,vm_size_t) __asm("_IOMallocTypeVarImpl");
++extern "C" void lab_free_variable(lab_variable_descriptor *,void *,vm_size_t) __asm("_IOFreeTypeVarImpl");
++extern "C" void *lab_alloc_data(vm_size_t) __asm("_IOMallocData");
++extern "C" void lab_free_data(void *,vm_size_t) __asm("_IOFreeData");
++extern "C" boolean_t ravyn_kalloc_is_data(void *);
++static lab_fixed_descriptor fixed_descriptors[]={
++{0,0,"site.typeof(*pd)",0,"211",0x64,24,0,0},
++{0,0,"site.struct protected_device",0,"211",0x64,24,0,0},
++{0,0,"site.struct iofilter",0,"",0x6c,24,0,0},
++{0,0,"site.typeof(*filter)",0,"",0x6c,24,0,0},
++{0,0,"site.struct pathindex",0,"12221",0x64,40,0,0},
++{0,0,"site.typeof(*index)",0,"12221",0x64,40,0,0},
++{0,0,"site.typeof(*node)",0,"322111",0x64,48,0,0},
++{0,0,"site.struct pathindex_node",0,"322111",0x64,48,0,0},
++{0,0,"site.typeof(*new_node)",0,"322111",0x64,48,0,0},
++{0,0,"site.struct macl",0,"2212112332133",0x64,104,0,0},
++{0,0,"site.struct macl_entry",0,"112222",0x64,48,0,0},
++{0,0,"site.typeof(*entry)",0,"112222",0x64,48,0,0},
++{0,0,"site.typeof(*macl)",0,"2212112332133",0x64,104,0,0},
++{0,0,"site.struct sb_reference",0,"111221",0x64,48,0,0},
++{0,0,"site.struct sb_holder",0,"111111111111112",0x64,120,0,0},
++{0,0,"site.typeof(*ref)",0,"111221",0x64,48,0,0},
++{0,0,"site.typeof(*holder)",0,"111111111111112",0x64,120,0,0},
++{0,0,"site.typeof(*fc->socket.sockname)",0,"",0x6c,128,0,0},
++{0,0,"site.struct sockaddr_storage",0,"",0x6c,128,0,0},
++{0,0,"site.typeof(*state)",0,"12111",0x64,40,0,0},
++{0,0,"site.struct profile_state",0,"12111",0x64,40,0,0},
++{0,0,"site.typeof(*state)",0,"12111",0x64,40,0,0},
++{0,0,"site.typeof(*entry)",0,"211111",0x64,48,0,0},
++{0,0,"site.typeof(*event)",0,"121122",0x64,48,0,0},
++{0,0,"site.typeof(*entry)",0,"211111",0x64,48,0,0},
++{0,0,"site.typeof(*copied_pe)",0,"121122",0x64,48,0,0},
++{0,0,"site.typeof(*entry)",0,"211111",0x64,48,0,0},
++{0,0,"site.struct filecache_entry",0,"11111121",0x64,64,0,0},
++{0,0,"site.typeof(*entry)",0,"11111121",0x64,64,0,0},
++{0,0,"site.struct tm_device_uuid",0,"122222",0x64,48,0,0},
++{0,0,"site.struct sb_mount_info",0,"2212",0x64,32,0,0},
++{0,0,"site.typeof(*minfo)",0,"2212",0x64,32,0,0},
++{0,0,"site.struct sandbox_state",0,"12211222",0x64,64,0,0},
++{0,0,"site.typeof(*state)",0,"12211222",0x64,64,0,0},
++{0,0,"site.typeof(*state)",0,"12211222",0x64,64,0,0},
++{0,0,"site.typeof(*extensions)",0,"1111111111111111112222",0x64,176,0,0},
++{0,0,"site.typeof(*esc)",0,"112",0x64,24,0,0},
++{0,0,"site.typeof(*ec)",0,"111",0xe4,24,0,0},
++{0,0,"site.typeof(*extensions)",0,"1111111111111111112222",0x64,176,0,0},
++{0,0,"site.typeof(*ex)",0,"12222222132211",0x64,112,0,0},
++{0,0,"site.typeof(*esc)",0,"112",0x64,24,0,0},
++{0,0,"site.typeof(*ex)",0,"12222222132211",0x64,112,0,0},
++{0,0,"site.typeof(*ec)",0,"111",0xe4,24,0,0},
++{0,0,"site.typeof(*ec)",0,"111",0xe4,24,0,0},
++{0,0,"site.struct policy_id_allocation",0,"112",0x64,24,0,0},
++{0,0,"site.typeof(*entry)",0,"112",0x64,24,0,0},
++{0,0,"site.typeof(*entry)",0,"112",0x64,24,0,0},
++{0,0,"site.typeof(*entry)",0,"112",0x64,24,0,0},
++{0,0,"site.struct macl_xlate_entry",0,"1111112222221",0x64,104,0,0},
++{0,0,"site.struct macl_xlate_entry",0,"1111112222221",0x64,104,0,0},
++{0,0,"site.struct sb_packbuff",0,"2222211",0x64,56,0,0},
++{0,0,"site.typeof(*new)",0,"2222211",0x64,56,0,0},
++{0,0,"site.struct sb_packbuff",0,"2222211",0x64,56,0,0},
++{0,0,"site.typeof(*pb)",0,"2222211",0x64,56,0,0},
++{0,0,"site.proc_stash",0,"11",0xe4,16,0,0},
++{0,0,"site.typeof(*stash)",0,"11",0xe4,16,0,0},
++{0,0,"site.typeof(*stash)",0,"11",0xe4,16,0,0},
++{0,0,"site.typeof(*sblabel)",0,"222322222222222222221",0x64,168,0,0},
++{0,0,"site.typeof(*sblabel)",0,"222322222222222222221",0x64,168,0,0},
++{0,0,"site.typeof(*sblabel)",0,"222322222222222222221",0x64,168,0,0},
++{0,0,"site.typeof(*sblabel)",0,"222322222222222222221",0x64,168,0,0},
++{0,0,"site.struct pending_update",0,"121212",0x64,48,0,0},
++{0,0,"site.typeof(*pending)",0,"121212",0x64,48,0,0},
++{0,0,"site.struct pending_approval_entry",0,"1122112222",0x64,80,0,0},
++{0,0,"site.typeof(*entry)",0,"1122112222",0x64,80,0,0},
++{0,0,"site.typeof(*entry)",0,"1122112222",0x64,80,0,0},
++};
++static lab_variable_descriptor variable_descriptors[]={
++{1,0,16,0,"site.typeof(*free_entries)",0,0,{0},NULL,"21",0x64},
++{1,0,16,0,"site.struct bsddev_cache_entry",0,0,{0},NULL,"21",0x64},
++{1,0,16,0,"site.typeof(*entries)",0,0,{0},NULL,"21",0x64},
++{1,0,8,0,"site.typeof(*nodelist->nodes)",0,0,{0},NULL,"1",0xe4},
++{1,0,8,0,"site.typeof(*new_nodes)",0,0,{0},NULL,"1",0xe4},
++{1,0,8,0,"site.typeof(*nodelist->nodes)",0,0,{0},NULL,"1",0xe4},
++{1,0,24,0,"site.struct userret_task_entry",0,0,{0},NULL,"221",0x64},
++{1,0,24,0,"site.typeof(*new_tasks)",0,0,{0},NULL,"221",0x64},
++{1,0,24,0,"site.typeof(*userret_tasks)",0,0,{0},NULL,"221",0x64},
++{1,0,8,0,"site.struct variable_info",0,0,{0},NULL,"",0x6c},
++{1,0,8,0,"site.matchExpr_t",0,0,{0},NULL,"1",0xe4},
++{1,0,8,0,"site.typeof(*pr->regexes)",0,0,{0},NULL,"1",0xe4},
++{1,0,8,0,"site.typeof(*pr->variables)",0,0,{0},NULL,"",0x6c},
++{1,0,8,0,"site.typeof(*ancestors)",0,0,{0},NULL,"1",0xe4},
++{1,0,8,0,"site.typeof(*ancestors)",0,0,{0},NULL,"1",0xe4},
++{1,0,16,0,"site.struct storage_class_descriptor",0,0,{0},NULL,"12",0x64},
++{1,0,16,0,"site.typeof(*storage_class_descriptors)",0,0,{0},NULL,"12",0x64},
++
++};
++static bool allocator_zero(void *p,vm_size_t n) {
++ if(!p)return false;
++ for(vm_size_t i=0;i<n;i++)if(((unsigned char *)p)[i])return false;
++ return true;
++}
++static void allocator_check(bool ok,int &checks,int &failures,const char *name,int index){
++ checks++;failures+=!ok;if(!ok)IOLog("RAVYN-ALLOCATOR_FAIL name=%s index=%d\n",name,index);
++}
++static int allocator_probe(user_addr_t output){
++ int checks=0,failures=0;
++ for(unsigned i=0;i<sizeof(fixed_descriptors)/sizeof(fixed_descriptors[0]);i++){
++  lab_fixed_descriptor *d=&fixed_descriptors[i];void *p=lab_alloc_fixed(d);
++  allocator_check(p&&allocator_zero(p,d->size),checks,failures,"fixed_zero",i);
++  allocator_check(p&&!ravyn_kalloc_is_data(p),checks,failures,"fixed_default_fallback",i);
++  if(p){memset(p,0xa5,d->size);lab_fixed_descriptor other=*d;other.name="distinct free descriptor";lab_free_fixed(&other,p);}
++ }
++ for(unsigned i=0;i<sizeof(variable_descriptors)/sizeof(variable_descriptors[0]);i++){
++  lab_variable_descriptor *d=&variable_descriptors[i];
++  const vm_size_t sizes[]={0,1,15,16,17,79,128,513,8192,8193,65553};
++  for(unsigned n=0;n<sizeof(sizes)/sizeof(sizes[0]);n++){
++   vm_size_t size=sizes[n];void *p=lab_alloc_variable(d,size);
++   allocator_check(p&&allocator_zero(p,size),checks,failures,"variable_zero",i);
++   allocator_check(p&&(!!ravyn_kalloc_is_data(p)==!!(d->flags&8)),checks,failures,"variable_heap",i);
++   if(p){memset(p,0x5a,size);lab_variable_descriptor other=*d;other.name="distinct variable free";lab_free_variable(&other,p,size);}
++  }
++  allocator_check(lab_alloc_variable(d,1ULL<<63)==NULL,checks,failures,"variable_overflow",i);
++  lab_free_variable(d,NULL,1ULL<<63);
++ }
++ const vm_size_t sizes[]={0,1,15,16,17,47,48,49,79,80,81,127,128,129,511,512,513,1024,2048,4096,8192,8193,65553,1048576};
++ for(unsigned n=0;n<sizeof(sizes)/sizeof(sizes[0]);n++){
++  vm_size_t size=sizes[n];void *p=lab_alloc_data(size);
++  allocator_check(p&&ravyn_kalloc_is_data(p),checks,failures,"data_storage",n);
++  if(p){memset(p,0xc3,size);allocator_check(size==0||((unsigned char *)p)[size-1]==0xc3,checks,failures,"data_real_bytes",n);lab_free_data(p,size);}
++ }
++ allocator_check(lab_alloc_data(1ULL<<63)==NULL,checks,failures,"data_overflow",0);
++ lab_free_data(NULL,1ULL<<63);lab_free_fixed(NULL,NULL);lab_free_variable(NULL,NULL,1ULL<<63);
++ for(unsigned round=0;round<40;round++){
++  lab_variable_descriptor *d=&variable_descriptors[0];void *p=lab_alloc_variable(d,113);
++  allocator_check(p&&allocator_zero(p,113),checks,failures,"reused_zero",round);
++  if(p){memset(p,0xa5,113);lab_free_variable(d,p,113);}
++ }
++ int result[4]={checks,failures,(int)(sizeof(fixed_descriptors)/sizeof(fixed_descriptors[0])),(int)(sizeof(variable_descriptors)/sizeof(variable_descriptors[0]))};
++ IOLog("RAVYN-ALLOCATOR_RESULT checks=%d failures=%d fixed=%d variable=%d\n",result[0],result[1],result[2],result[3]);
++ return copyout(result,output,sizeof(result));
++}
++
+ static volatile SInt32 syscall_effects;
+ static int modern_mac_syscall(struct proc *p,const char *policy,int callnum) {
+     if(!target(p))return 0;
+@@ -354,6 +506,7 @@
+ }
+ static int legacy_policy_syscall(struct proc *p,int callnum,user_addr_t arg) {
+     if(!target(p))return EPERM;
++    if(callnum==750)return allocator_probe(arg);
+     if(callnum>=730&&callnum<=742)return filter_command(p,callnum,arg);
+     if(callnum==720){telemetry_expected_unique=proc_uniqueid(p);telemetry_expected_pid=proc_pid(p);return mac_schedule_telemetry();}
+     if(callnum==721){SInt32 results[4]={OSAddAtomic(0,&telemetry_callbacks),OSAddAtomic(0,&telemetry_valid),OSAddAtomic(0,&telemetry_errors),OSAddAtomic(0,&telemetry_frames)};return copyout(results,arg,sizeof(results));}
+--- a/tools/mac-v80-probe.c
++++ b/tools/mac-v80-probe.c
+@@ -266,5 +266,9 @@
+  int donor_mapping[4]={0};rc=filter_cmd(742,donor_mapping);
+  opcheck("filter_donor_mapping_audit",rc==0&&donor_mapping[0]==365&&donor_mapping[1]+donor_mapping[2]==365&&donor_mapping[3]==0,rc,errno,&checks,&failures);
+  printf("MACV80_OBSERVE donor_mapping entries=%d mapped=%d missing=%d unexpected=%d\n",donor_mapping[0],donor_mapping[1],donor_mapping[2],donor_mapping[3]);
++
++ int allocator_results[4]={0};rc=filter_cmd(750,allocator_results);
++ opcheck("real_iokit_allocators",rc==0&&allocator_results[0]>500&&allocator_results[1]==0&&allocator_results[2]==66&&allocator_results[3]==17,rc,errno,&checks,&failures);
++ printf("MACV80_OBSERVE allocators checks=%d failures=%d fixed=%d variable=%d\n",allocator_results[0],allocator_results[1],allocator_results[2],allocator_results[3]);
+  printf("MACV80_RESULT checks=%d failures=%d\n",checks,failures);return failures?1:0;
+ }
+--- a/tools/prelink-drivers.py
++++ b/tools/prelink-drivers.py
+@@ -18,6 +18,7 @@
+ parser.add_argument("--apple-keystore", action="store_true")
+ parser.add_argument("--mac-v80-probe", action="store_true", help="Include explicit version80 policy ABI lab driver and implemented registration KPI")
+ parser.add_argument("--monterey-mach-filter", action="store_true", help="Expose implemented Mach/KOBJ filter registration and index KPIs")
++parser.add_argument("--monterey-iokit-allocator", action="store_true", help="Expose implemented external typed/data allocation APIs and read-only data ownership diagnostic")
+ parser.add_argument("--monterey-proc-ident", action="store_true", help="Export implemented Monterey process-identity KPIs through legacy interfaces")
+ parser.add_argument("--kernel",type=Path,default=root/"images/demo-kernel-bare.macho")
+ parser.add_argument("--cache-name")
+@@ -58,7 +59,11 @@
+         destination = contents / "MacOS" / bundle.stem
+         destination.parent.mkdir(exist_ok=True)
+         names = []
++        if info["CFBundleIdentifier"] == "com.apple.kpi.iokit" and options.monterey_iokit_allocator:
++            names += ["_IOMallocData", "_IOFreeData", "_IOMallocTypeImpl", "_IOFreeTypeImpl", "_IOMallocTypeVarImpl", "_IOFreeTypeVarImpl"]
+         if info["CFBundleIdentifier"] == "com.apple.kpi.private":
++            if options.monterey_iokit_allocator:
++                names += ["_ravyn_kalloc_is_data"]
+             if options.monterey_mach_filter:
+                 names += ["_proc_set_syscall_filter_callbacks", "_proc_set_syscall_filter_index"]
+             if options.apple_security or options.apple_corecrypto:

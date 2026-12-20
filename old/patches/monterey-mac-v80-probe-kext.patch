@@ -1,0 +1,135 @@
+--- /dev/null
++++ b/Kernel/Extensions/RavynMacPolicyProbe/Makefile
+@@ -0,0 +1,9 @@
++MK_WERROR = no
++KEXT = RavynMacPolicyProbe
++KERNEL_PRIVATE = yes
++INFO_PLIST = Info.plist
++BUNDLE_IDENTIFIER = com.ravynos.lab.RavynMacPolicyProbe
++BUNDLE_VERSION = 1.0.0
++SRCS = RavynMacPolicyProbe.cpp
++CFLAGS = -I/mnt/build/ravynOS/src/ravynos/Kernel/xnu -Wno-sign-conversion
++.include <rvn.kext.mk>
+--- /dev/null
++++ b/Kernel/Extensions/RavynMacPolicyProbe/Info.plist
+@@ -0,0 +1,45 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>CFBundleExecutable</key>
++	<string>RavynMacPolicyProbe</string>
++	<key>CFBundleIdentifier</key>
++	<string>com.ravynos.lab.RavynMacPolicyProbe</string>
++	<key>CFBundlePackageType</key>
++	<string>KEXT</string>
++	<key>CFBundleVersion</key>
++	<string>1.0.0</string>
++	<key>IOKitPersonalities</key>
++	<dict>
++		<key>RavynMacPolicyProbe</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>com.ravynos.lab.RavynMacPolicyProbe</string>
++			<key>IOClass</key>
++			<string>RavynMacPolicyProbe</string>
++			<key>IOMatchCategory</key>
++			<string>RavynMacPolicyProbe</string>
++			<key>IOProviderClass</key>
++			<string>IOResources</string>
++			<key>IOResourceMatch</key>
++			<string>IOKit</string>
++		</dict>
++	</dict>
++	<key>OSBundleLibraries</key>
++	<dict>
++		<key>com.apple.kpi.bsd</key>
++		<string>19.0.0</string>
++		<key>com.apple.kpi.dsep</key>
++		<string>19.0.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>19.0.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>19.0.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>19.0.0</string>
++	</dict>
++	<key>OSBundleRequired</key>
++	<string>Root</string>
++</dict>
++</plist>
+--- /dev/null
++++ b/Kernel/Extensions/RavynMacPolicyProbe/RavynMacPolicyProbe.cpp
+@@ -0,0 +1,72 @@
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++extern "C" {
++#include <sys/kernel_types.h>
++#include <security/mac_policy_v80.h>
++#include <sys/proc.h>
++#include <sys/signal.h>
++}
++class RavynMacPolicyProbe : public IOService {
++    OSDeclareDefaultStructors(RavynMacPolicyProbe)
++public:
++    bool start(IOService *provider) override;
++    void stop(IOService *provider) override;
++};
++OSDefineMetaClassAndStructors(RavynMacPolicyProbe, IOService)
++static mac_policy_handle_t legacy_handle,modern_handle;
++static bool legacy_loaded,modern_loaded;
++static int probe_initialized,probe_destroyed;
++static struct mac_policy_ops old_ops;
++static struct mac_policy_ops_v80 new_ops;
++static struct mac_policy_conf old_conf,new_conf;
++static void policy_init(struct mac_policy_conf *) { probe_initialized++; }
++static void policy_destroy(struct mac_policy_conf *) { probe_destroyed++; }
++static bool target(struct proc *p) {
++    char name[32]={0};proc_name(proc_pid(p),name,sizeof(name));
++    return strcmp(name,"mac-v80-probe")==0;
++}
++static int legacy_signal(kauth_cred_t,struct proc *p,int signal) {
++    if(!target(p))return 0;
++    int error=signal==SIGUSR2?EPERM:0;
++    IOLog("RAVYN-MACV80_HOOK abi=62 signal=%d error=%d\n",signal,error);
++    return error;
++}
++static int modern_signal(kauth_cred_t,struct proc *p,int signal) {
++    if(!target(p))return 0;
++    int error=signal==SIGUSR1?EACCES:0;
++    IOLog("RAVYN-MACV80_HOOK abi=80 signal=%d error=%d\n",signal,error);
++    return error;
++}
++bool RavynMacPolicyProbe::start(IOService *provider) {
++    if(!IOService::start(provider))return false;
++    old_ops.mpo_proc_check_signal=legacy_signal;
++    old_ops.mpo_policy_init=policy_init;old_ops.mpo_policy_destroy=policy_destroy;
++    old_conf.mpc_name="ravyn_v80_lab_legacy";old_conf.mpc_fullname="ravyn lab legacy policy";
++    old_conf.mpc_ops=&old_ops;old_conf.mpc_loadtime_flags=MPC_LOADTIME_FLAG_UNLOADOK;
++    new_ops.mpo_proc_check_signal=modern_signal;
++    new_ops.mpo_policy_init=policy_init;new_ops.mpo_policy_destroy=policy_destroy;
++    new_conf.mpc_name="ravyn_v80_lab_modern";new_conf.mpc_fullname="ravyn lab version80 policy";
++    new_conf.mpc_ops=(const struct mac_policy_ops *)&new_ops;
++    new_conf.mpc_loadtime_flags=MPC_LOADTIME_FLAG_UNLOADOK;
++    new_ops.unsupported_slot_31=1;
++    int rejected=mac_policy_register_v80(&new_conf,&modern_handle,0);
++    bool unchanged=new_conf.mpc_list==0&&new_conf.mpc_runtime_flags==0&&probe_initialized==0;
++    new_ops.unsupported_slot_31=0;
++    int oldrc=mac_policy_register(&old_conf,&legacy_handle,0);legacy_loaded=oldrc==0;
++    int newrc=mac_policy_register_v80(&new_conf,&modern_handle,0);modern_loaded=newrc==0;
++    bool retained=new_conf.mpc_ops==(const struct mac_policy_ops *)&new_ops;
++    IOLog("RAVYN-MACV80_REGISTER reject=%d expected=%d unchanged=%d legacy=%d modern=%d initialized=%d original_ops_retained=%d\n",rejected,ENOTSUP,unchanged,oldrc,newrc,probe_initialized,retained);
++    if(!legacy_loaded||!modern_loaded||rejected!=ENOTSUP||!unchanged||probe_initialized!=2||!retained) {
++        if(modern_loaded){mac_policy_unregister(modern_handle);modern_loaded=false;}
++        if(legacy_loaded){mac_policy_unregister(legacy_handle);legacy_loaded=false;}
++        IOLog("RAVYN-MACV80_SETUP_FAILED\n");return false;
++    }
++    registerService();return true;
++}
++void RavynMacPolicyProbe::stop(IOService *provider) {
++    int modern=modern_loaded?mac_policy_unregister(modern_handle):0;modern_loaded=false;
++    int legacy=legacy_loaded?mac_policy_unregister(legacy_handle):0;legacy_loaded=false;
++    IOLog("RAVYN-MACV80_UNREGISTER modern=%d legacy=%d destroyed=%d shadow_cleared=%d\n",modern,legacy,probe_destroyed,new_conf.mpc_list==0);
++    IOService::stop(provider);
++}

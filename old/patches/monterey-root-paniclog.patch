@@ -1,0 +1,36 @@
+--- /mnt/build/ravynOS/build/monterey-root-paniclog/vm_unix.before.c	2026-10-20 14:53:40.991963511 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/bsd/vm/vm_unix.c	2026-10-20 14:54:04.789334976 -0500
+@@ -42,6 +42,9 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/debug.h>
++
++/* Retain focused syscall 536 diagnostics in the panic buffer as well. */
++extern int paniclog_append_noflush(const char *, ...);
+ #include <kern/extmod_statistics.h>
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+@@ -2206,6 +2209,10 @@
+ 
+ 	SHARED_REGION_TRACE_INFO(("shared_region: syscall536 pid=%d files=%u mappings=%u enter\n",
+ 	    p->p_pid, files_count, mappings_count));
++	if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
++		paniclog_append_noflush("shared_region: syscall536 pid=%d files=%u mappings=%u enter\n",
++		    p->p_pid, files_count, mappings_count);
++	}
+ 
+ 	if (files_count == 0 || mappings_count == 0) {
+ 		return 0;
+@@ -2453,6 +2460,12 @@
+ 	    p->p_pid, files_count, mappings_count,
+ 	    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
+ 	    slide_amount, is_chrooted, error, kr, mappings_installed));
++	if (shared_region_trace_level >= SHARED_REGION_TRACE_INFO_LVL) {
++		paniclog_append_noflush("shared_region: syscall536 pid=%d files=%u mappings=%u first=0x%llx slide=0x%x chroot=%d errno=%d kr=%d installed=%d\n",
++		    p->p_pid, files_count, mappings_count,
++		    (unsigned long long)(inputs_copied ? mappings[0].sms_address : 0),
++		    slide_amount, is_chrooted, error, kr, mappings_installed);
++	}
+ 	if (file_state != NULL) {
+ 		for (i = 0; i < files_count; i++) {
+ 			if (file_state[i].vp != NULL) {

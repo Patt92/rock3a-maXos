@@ -1,0 +1,116 @@
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -71,6 +71,12 @@
+ 	struct attrlist *searchattrs
+ 	);
+ 
++typedef int mpo_proc_check_syscall_mac_t(
++	struct proc *proc,
++	const char *policy,
++	int callnum
++	);
++
+ struct mac_policy_ops_v80 {
+ 	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
+ 	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
+@@ -185,7 +191,7 @@
+ 	uintptr_t unsupported_slot_110; /* 110: mpo_reserved43 */
+ 	mpo_pipe_label_init_t *mpo_pipe_label_init; /* 111: mpo_pipe_label_init */
+ 	uintptr_t unsupported_slot_112; /* 112: mpo_reserved44 */
+-	uintptr_t unsupported_slot_113; /* 113: mpo_proc_check_syscall_mac */
++	mpo_proc_check_syscall_mac_t *mpo_proc_check_syscall_mac; /* 113: mpo_proc_check_syscall_mac */
+ 	mpo_policy_destroy_t *mpo_policy_destroy; /* 114: mpo_policy_destroy */
+ 	mpo_policy_init_t *mpo_policy_init; /* 115: mpo_policy_init */
+ 	mpo_policy_initbsd_t *mpo_policy_initbsd; /* 116: mpo_policy_initbsd */
+@@ -528,7 +534,7 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_110) == 110 * sizeof(void *), "v80 slot 110");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_label_init) == 111 * sizeof(void *), "v80 slot 111");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_112) == 112 * sizeof(void *), "v80 slot 112");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_113) == 113 * sizeof(void *), "v80 slot 113");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_syscall_mac) == 113 * sizeof(void *), "v80 slot 113");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_destroy) == 114 * sizeof(void *), "v80 slot 114");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_init) == 115 * sizeof(void *), "v80 slot 115");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_policy_initbsd) == 116 * sizeof(void *), "v80 slot 116");
+@@ -804,7 +810,6 @@
+ 	if (modern->unsupported_slot_108 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_110 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_112 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_113 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_123 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_125 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_137 != 0) return ENOTSUP;
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -306,6 +306,34 @@
+     } \
+ } while (0)
+ 
++
++/* Modern-only operations have no matching legacy table cell. */
++#define MAC_CHECK_V80_ONE(check, args) do { \
++    if (mpc->mpc_runtime_flags & MPC_RUNTIME_FLAG_RAVYN_OPS_V80) { \
++        const struct mac_policy_ops_v80 *v80 = \
++            (const struct mac_policy_ops_v80 *)(const void *)mpc->mpc_ops; \
++        if (v80->mpo_ ## check != NULL) \
++            error = mac_error_select(v80->mpo_ ## check args, error); \
++    } \
++} while (0)
++
++#define MAC_CHECK_V80(check, args) do { \
++    struct mac_policy_conf *mpc; \
++    u_int i; \
++    error = 0; \
++    for (i = 0; i < mac_policy_list.staticmax; i++) { \
++        mpc = mac_policy_list.entries[i].mpc; \
++        if (mpc != NULL) MAC_CHECK_V80_ONE(check, args); \
++    } \
++    if (mac_policy_list_conditional_busy() != 0) { \
++        for (; i <= mac_policy_list.maxindex; i++) { \
++            mpc = mac_policy_list.entries[i].mpc; \
++            if (mpc != NULL) MAC_CHECK_V80_ONE(check, args); \
++        } \
++        mac_policy_list_unbusy(); \
++    } \
++} while (0)
++
+ #define MAC_CHECK(check, args...) do {                                  \
+ 	struct mac_policy_conf *mpc;                                    \
+ 	u_int i;                                                        \
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1861,6 +1861,23 @@
+ 	return mac_set_filelink(p, uap->mac_p, uap->path_p, 0);
+ }
+ 
++static int
++mac_proc_check_mac_syscall(proc_t p, const char *target, int callnum)
++{
++	int error;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	/* 21167099 - only check if we allow write */
++	if (!mac_proc_enforce) {
++		return 0;
++	}
++#endif
++
++	MAC_CHECK_V80(proc_check_syscall_mac, (p, target, callnum));
++
++	return error;
++}
++
+ /*
+  * __mac_syscall: Perform a MAC policy system call
+  *
+@@ -1892,6 +1909,11 @@
+ 	AUDIT_ARG(value32, uap->call);
+ 	AUDIT_ARG(mac_string, target);
+ 
++	error = mac_proc_check_mac_syscall(p, target, uap->call);
++	if (error) {
++		return error;
++	}
++
+ 	error = ENOPOLICY;
+ 
+ 	for (i = 0; i < mac_policy_list.staticmax; i++) {

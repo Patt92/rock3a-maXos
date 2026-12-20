@@ -1,0 +1,41 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/vm-shared-region-before-generic-pauth.c	2026-10-20 09:51:30.462698009 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/vm/vm_shared_region.c	2026-10-28 17:08:49.344096794 -0500
+@@ -2297,7 +2297,7 @@
+ 	si->start = start;
+ 	si->end = si->start + size;
+ 	si->slide = slide;
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) || (defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837))
+ 	if (sr->sr_cpu_type == CPU_TYPE_ARM64 &&
+ 	    sr->sr_cpu_subtype == CPU_SUBTYPE_ARM64E) {
+ 		/* arm64e has pointer authentication */
+@@ -3036,6 +3036,10 @@
+ 		uint16_t diversity_data = (uint16_t)(value >> 32);
+ 		bool hasAddressDiversity = (value & (1ULL << 48)) != 0;
+ 		ptrauth_key key = (ptrauth_key)((value >> 49) & 0x3);
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++        uint16_t diversity_data=(uint16_t)(value>>32);
++        bool hasAddressDiversity=(value & (1ULL<<48))!=0;
++        unsigned int key=(unsigned int)((value>>49)&3);
+ #endif /* HAS_APPLE_PAC */
+ 		bool isAuthenticated = (value & (1ULL << 63)) != 0;
+ 
+@@ -3062,6 +3066,18 @@
+ 				 */
+ 				value = (uintptr_t)pmap_sign_user_ptr((void *)value, key, discriminator);
+ 			}
++#elif defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++            if (si->si_ptrauth) {
++                uint64_t discriminator=diversity_data;
++                if (hasAddressDiversity) {
++                    uintptr_t pageOffset=rebaseLocation-page_content;
++                    discriminator=(((uintptr_t)uservaddr+pageOffset)&0x0000ffffffffffffULL)
++                        | ((uint64_t)diversity_data<<48);
++                }
++                extern boolean_t ravyn_sign_shared_cache_ptr(uint64_t,unsigned,uint64_t,uint64_t*);
++                if (!ravyn_sign_shared_cache_ptr(value,key,discriminator,&value))
++                    return KERN_NOT_SUPPORTED;
++            }
+ #endif /* HAS_APPLE_PAC */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.

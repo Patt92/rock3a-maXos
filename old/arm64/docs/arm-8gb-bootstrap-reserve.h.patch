@@ -1,0 +1,16 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-8gb-bootstrap-reserve.h	2026-10-18 04:03:40.897457684 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm/pmap.h	2026-10-28 11:34:53.186507690 -0500
+@@ -138,7 +138,13 @@
+ 
+ #if defined(__arm64__)
+ 
++/* An 8 GiB / 4 KiB target needs more than the original 2 GiB allowance:
++ * two roots plus two L2 tables per GiB, with room for the physmap slide. */
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 32)
++#else
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++#endif
+ 
+ typedef uint64_t        tt_entry_t;                                     /* translation table entry type */
+ #define TT_ENTRY_NULL    ((tt_entry_t *) 0)

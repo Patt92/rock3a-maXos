@@ -1,0 +1,76 @@
+--- a/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.h
++++ b/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.h
+@@ -26,6 +26,8 @@
+     virtual uint32_t getDepth() ;
+ 
+     virtual IOReturn enableController() APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getAttributeForConnection(IOIndex connectIndex,
++        IOSelect attribute, uintptr_t *value) APPLE_KEXT_OVERRIDE;
+ 
+     virtual const char * getPixelFormats() APPLE_KEXT_OVERRIDE;
+     virtual IOReturn getCurrentDisplayMode(IODisplayModeID * displayMode,
+--- a/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
++++ b/Kernel/Extensions/IOGraphics/IOGOPFramebuffer.cpp
+@@ -119,6 +119,27 @@
+     return kIOReturnSuccess;
+ }
+ 
++IOReturn
++IOGOPFramebuffer::getAttributeForConnection(IOIndex connectIndex,
++                                           IOSelect attribute, uintptr_t *value)
++{
++    if (connectIndex != 0 || !value)
++        return kIOReturnBadArgument;
++    switch (attribute) {
++        case kConnectionFlags:
++            /* Fixed GOP scanout, without built-in-panel or stereo features. */
++            *value = 0;
++            return kIOReturnSuccess;
++        case kConnectionEnable:
++        case kConnectionCheckEnable:
++            /* The single firmware-provided scanout is already active. */
++            *value = 1;
++            return kIOReturnSuccess;
++        default:
++            return super::getAttributeForConnection(connectIndex, attribute, value);
++    }
++}
++
+ const char *
+ IOGOPFramebuffer::getPixelFormats()
+ {
+@@ -174,9 +195,13 @@
+ }
+ 
+ IOReturn
+-IOGOPFramebuffer::getInformationForDisplayMode(IODisplayModeID,
++IOGOPFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode,
+                                                IODisplayModeInformation * info)
+ {
++    if (!info)
++        return kIOReturnBadArgument;
++    if (displayMode != kDisplayModeID)
++        return kIOReturnUnsupportedMode;
+     bzero(info, sizeof(*info));
+ 
+     info->nominalWidth  = width;
+@@ -184,6 +209,8 @@
+     info->refreshRate   = 60 << 16;
+ 
+     info->maxDepthIndex = kDepthIndex;
++    /* This is the firmware-selected, currently scanning-out fixed mode. */
++    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+ 
+     return kIOReturnSuccess;
+ }
+--- a/Kernel/Extensions/IOGraphics/makefile
++++ b/Kernel/Extensions/IOGraphics/makefile
+@@ -8,7 +8,7 @@
+ MAIN_FUNCTION = IOGraphicsFamilyModuleStart
+ 
+ CSTD = gnu11
+-CXXSTD = gnu++11
++CXXSTD = gnu++14
+ 
+ .PATH: ${.CURDIR}/IOGraphicsFamily
+ .PATH: ${ROOT_SOURCE_DIR}/Developer/Default.xctoolchain/lzvndecode

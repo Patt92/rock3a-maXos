@@ -1,0 +1,11 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/empty-builtin-personalities.cpp	2026-10-19 14:05:05.953229193 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/libsa/bootstrap.cpp	2026-10-28 11:21:46.707342485 -0500
+@@ -922,7 +922,7 @@
+ 	 * the mach_kernel image.
+ 	 */
+ 	infosect   = getsectbyname("__BUILTIN", "__info");
+-	if (!infosect) {
++	if (!infosect || !infosect->size) {
+ 		// this isn't fatal
+ 		goto finish;
+ 	}

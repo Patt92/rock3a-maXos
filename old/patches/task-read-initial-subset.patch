@@ -1,0 +1,573 @@
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -467,6 +467,9 @@
+ 	mach_vm_address_t mach_header_vm_address;
+ 
+ 	uint32_t loadTag; /* dext ID used for logging identity */
++
++	/* Append compatibility state: preserve every established task field offset. */
++	struct ipc_port *itk_read;      /* task-owned READ receive right; no task ref */
+ };
+ 
+ /*
+@@ -985,6 +988,7 @@
+ /* Convert from a task to a port */
+ extern ipc_port_t convert_task_to_port(task_t);
+ extern ipc_port_t convert_task_name_to_port(task_name_t);
++extern ipc_port_t convert_task_read_to_port(task_read_t);
+ extern ipc_port_t convert_task_inspect_to_port(task_inspect_t);
+ extern ipc_port_t convert_task_suspension_token_to_port(task_suspension_token_t task);
+ 
+--- a/osfmk/kern/ipc_tt.h
++++ b/osfmk/kern/ipc_tt.h
+@@ -127,6 +127,10 @@
+ extern task_name_t convert_port_to_task_name(
+ 	ipc_port_t      port);
+ 
++/* READ conversion accepts CONTROL or READ; never used by control APIs. */
++extern task_read_t convert_port_to_task_read(ipc_port_t port);
++extern vm_map_t convert_port_to_map_read(ipc_port_t port);
++
+ /* Convert from a port to a task inspect */
+ extern task_inspect_t convert_port_to_task_inspect(
+ 	ipc_port_t      port);
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -156,6 +156,10 @@
+ 	itk_lock_init(task);
+ 	task->itk_self = kport;
+ 	task->itk_nself = nport;
++	task->itk_read = ipc_port_alloc_kernel();
++	if (task->itk_read == IP_NULL) {
++		panic("ipc_task_init read port");
++	}
+ 	task->itk_resume = IP_NULL; /* Lazily allocated on-demand */
+ 	if (task_is_a_corpse_fork(task)) {
+ 		/*
+@@ -269,6 +273,9 @@
+ 	if (nport != IP_NULL) {
+ 		ipc_kobject_set(nport, (ipc_kobject_t) task, IKOT_TASK_NAME);
+ 	}
++	if (task->itk_read != IP_NULL) {
++		ipc_kobject_set(task->itk_read, (ipc_kobject_t)task, IKOT_TASK_READ);
++	}
+ 	itk_unlock(task);
+ }
+ 
+@@ -296,6 +303,9 @@
+ 	nport = task->itk_nself;
+ 	if (nport != IP_NULL) {
+ 		ipc_kobject_set(nport, IKO_NULL, IKOT_NONE);
++	}
++	if (task->itk_read != IP_NULL) {
++		ipc_kobject_set(task->itk_read, IKO_NULL, IKOT_NONE);
+ 	}
+ 
+ 	rport = task->itk_resume;
+@@ -333,6 +343,7 @@
+ 	ipc_port_t kport;
+ 	ipc_port_t nport;
+ 	ipc_port_t rport;
++	ipc_port_t readport;
+ 	int i;
+ 
+ 	itk_lock(task);
+@@ -348,6 +359,8 @@
+ 	nport = task->itk_nself;
+ 	assert(nport != IP_NULL);
+ 	task->itk_nself = IP_NULL;
++	readport = task->itk_read;
++	task->itk_read = IP_NULL;
+ 
+ 	rport = task->itk_resume;
+ 	task->itk_resume = IP_NULL;
+@@ -402,6 +415,9 @@
+ 	/* destroy the kernel ports */
+ 	ipc_port_dealloc_kernel(kport);
+ 	ipc_port_dealloc_kernel(nport);
++	if (readport != IP_NULL) {
++		ipc_port_dealloc_kernel(readport);
++	}
+ 	if (rport != IP_NULL) {
+ 		ipc_port_dealloc_kernel(rport);
+ 	}
+@@ -426,6 +442,7 @@
+ 	task_t          task)
+ {
+ 	ipc_port_t old_kport, new_kport;
++	ipc_port_t old_readport, new_readport;
+ 	ipc_port_t old_sself;
+ 	ipc_port_t old_exc_actions[EXC_TYPES_COUNT];
+ 	int i;
+@@ -437,6 +454,9 @@
+ 
+ 	new_kport = ipc_kobject_alloc_port((ipc_kobject_t)task, IKOT_TASK,
+ 	    IPC_KOBJECT_ALLOC_MAKE_SEND);
++
++	new_readport = ipc_kobject_alloc_port((ipc_kobject_t)task, IKOT_TASK_READ,
++	    IPC_KOBJECT_ALLOC_NONE);
+ 
+ 	itk_lock(task);
+ 
+@@ -447,10 +467,17 @@
+ 		itk_unlock(task);
+ 		ipc_port_release_send(new_kport);
+ 		ipc_port_dealloc_kernel(new_kport);
++		ipc_port_dealloc_kernel(new_readport);
+ #if CONFIG_MACF
+ 		mac_exc_free_label(unset_label);
+ #endif
+ 		return;
++	}
++
++	old_readport = task->itk_read;
++	task->itk_read = new_readport;
++	if (old_readport != IP_NULL) {
++		ipc_kobject_set(old_readport, IKO_NULL, IKOT_NONE);
+ 	}
+ 
+ 	old_sself = task->itk_sself;
+@@ -503,6 +530,9 @@
+ 
+ 	/* destroy the kernel port */
+ 	ipc_port_dealloc_kernel(old_kport);
++	if (old_readport != IP_NULL) {
++		ipc_port_dealloc_kernel(old_readport);
++	}
+ }
+ 
+ /*
+@@ -1673,7 +1703,8 @@
+ 
+ 		if (ip_active(port) &&
+ 		    (ip_kotype(port) == IKOT_TASK ||
+-		    ip_kotype(port) == IKOT_TASK_NAME)) {
++		    ip_kotype(port) == IKOT_TASK_NAME ||
++		    ip_kotype(port) == IKOT_TASK_READ)) {
+ 			task = (task_name_t) ip_get_kobject(port);
+ 			assert(task != TASK_NAME_NULL);
+ 
+@@ -1684,6 +1715,83 @@
+ 	}
+ 
+ 	return task;
++}
++
++/* Genuine READ input conversion. The port lock pins the kobject until referenced.
++ * Do not broaden inspect/control converters: their old port-returning APIs can
++ * otherwise upgrade a read capability into task or thread control rights. */
++task_read_t
++convert_port_to_task_read(ipc_port_t port)
++{
++    task_t task = TASK_NULL;
++    if (IP_VALID(port)) {
++        ip_lock(port);
++        if (ip_active(port) && (ip_kotype(port) == IKOT_TASK ||
++            ip_kotype(port) == IKOT_TASK_READ)) {
++            task_t candidate = (task_t)ip_get_kobject(port);
++            if (candidate != TASK_NULL &&
++                task_conversion_eval(current_task(), candidate) == KERN_SUCCESS) {
++                task_reference_internal(candidate);
++                task = candidate;
++            }
++        }
++        ip_unlock(port);
++    }
++    return task;
++}
++
++/* Consume the caller task reference, vend only the distinct READ send right. */
++ipc_port_t
++convert_task_read_to_port(task_read_t task)
++{
++    ipc_port_t port = IP_NULL;
++    itk_lock(task);
++    if (task->itk_self != IP_NULL && task->itk_read != IP_NULL) {
++        ip_lock(task->itk_read);
++        boolean_t enabled = ip_active(task->itk_read) &&
++            ip_kotype(task->itk_read) == IKOT_TASK_READ;
++        ip_unlock(task->itk_read);
++        if (enabled) {
++            port = ipc_port_make_send(task->itk_read);
++        }
++    }
++    itk_unlock(task);
++    task_deallocate(task);
++    return port;
++}
++
++/* Preserve Catalina's task-lock/map swap-reference ownership protocol. */
++vm_map_t
++convert_port_to_map_read(ipc_port_t port)
++{
++    int tries = 0;
++    while (IP_VALID(port)) {
++        task_t task;
++        ip_lock(port);
++        if (!ip_active(port) || (ip_kotype(port) != IKOT_TASK &&
++            ip_kotype(port) != IKOT_TASK_READ)) {
++            ip_unlock(port);
++            return VM_MAP_NULL;
++        }
++        task = (task_t)ip_get_kobject(port);
++        if (task == TASK_NULL || task_conversion_eval(current_task(), task)) {
++            ip_unlock(port);
++            return VM_MAP_NULL;
++        }
++        if (task_lock_try(task)) {
++            vm_map_t map = VM_MAP_NULL;
++            ip_unlock(port);
++            if (task->active) {
++                map = task->map;
++                vm_map_reference_swap(map);
++            }
++            task_unlock(task);
++            return map;
++        }
++        ip_unlock(port);
++        mutex_pause(++tries);
++    }
++    return VM_MAP_NULL;
+ }
+ 
+ static task_inspect_t
+--- a/osfmk/kern/ipc_kobject.h
++++ b/osfmk/kern/ipc_kobject.h
+@@ -133,6 +133,8 @@
+ #define IKOT_UEXT_OBJECT                41
+ #define IKOT_ARCADE_REG                 42
+ 
++#define IKOT_TASK_READ                  45
++
+ #define IKOT_SUID_CRED                  48
+ 
+ /*
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -5396,7 +5396,7 @@
+ 	kern_return_t ret;
+ 
+ 	if (flavor == TASK_DYLD_INFO) {
+-		task = convert_port_to_task(task_port);
++		task = convert_port_to_task_read(task_port);
+ 	} else {
+ 		task = convert_port_to_task_name(task_port);
+ 	}
+--- a/osfmk/mach/mach_types.h
++++ b/osfmk/mach/mach_types.h
+@@ -118,7 +118,7 @@
+  * If we are in the kernel, then pick up the kernel definitions for
+  * the basic mach types.
+  */
+-typedef struct task                     *task_t, *task_name_t, *task_inspect_t, *task_suspension_token_t;
++typedef struct task                     *task_t, *task_name_t, *task_read_t, *task_inspect_t, *task_suspension_token_t;
+ typedef struct thread           *thread_t, *thread_act_t, *thread_inspect_t;
+ typedef struct ipc_space                *ipc_space_t, *ipc_space_inspect_t;
+ typedef struct coalition                *coalition_t;
+@@ -170,6 +170,7 @@
+  */
+ typedef mach_port_t             task_t;
+ typedef mach_port_t             task_name_t;
++typedef mach_port_t             task_read_t;
+ typedef mach_port_t             task_inspect_t;
+ typedef mach_port_t             task_suspension_token_t;
+ typedef mach_port_t             thread_t;
+@@ -267,6 +268,7 @@
+ #ifdef KERNEL
+ #define TASK_NULL               ((task_t) NULL)
+ #define TASK_NAME_NULL          ((task_name_t) NULL)
++#define TASK_READ_NULL          ((task_read_t) NULL)
+ #define TASK_INSPECT_NULL               ((task_inspect_t) NULL)
+ #define THREAD_NULL             ((thread_t) NULL)
+ #define THREAD_INSPECT_NULL     ((thread_inspect_t)NULL)
+@@ -291,6 +293,7 @@
+ #else
+ #define TASK_NULL               ((task_t) 0)
+ #define TASK_NAME_NULL          ((task_name_t) 0)
++#define TASK_READ_NULL          ((task_read_t) 0)
+ #define TASK_INSPECT_NULL               ((task_inspect_t) 0)
+ #define THREAD_NULL             ((thread_t) 0)
+ #define THREAD_INSPECT_NULL     ((thread_inspect_t) 0)
+@@ -331,4 +334,10 @@
+  */
+ #include <mach/std_types.h>
+ 
++/* Monterey task-port capability flavors (task_access RPC ABI). */
++#define TASK_FLAVOR_CONTROL 0
++#define TASK_FLAVOR_READ 1
++#define TASK_FLAVOR_INSPECT 2
++#define TASK_FLAVOR_NAME 3
++
+ #endif  /* _MACH_MACH_TYPES_H_ */
+--- a/osfmk/mach/mach_types.defs
++++ b/osfmk/mach/mach_types.defs
+@@ -203,6 +203,14 @@
+ 		intran: vm_map_t convert_port_to_map(mach_port_t)
+ 		destructor: vm_map_deallocate(vm_map_t)
+ #endif	/* KERNEL_SERVER */
++		;
++
++type vm_map_read_t = mach_port_t
++		cusertype: vm_map_t
++#if KERNEL_SERVER
++		intran: vm_map_t convert_port_to_map_read(mach_port_t)
++		destructor: vm_map_deallocate(vm_map_t)
++#endif
+ 		;
+ 
+ type vm_task_entry_t = mach_port_t
+--- a/osfmk/mach/task_access.defs
++++ b/osfmk/mach/task_access.defs
+@@ -56,4 +56,13 @@
+ 		task_access_port			: mach_port_t;
+ 		new_pid					: int32_t);
+ 
++/* Appended Monterey flavor-aware request: preserve the old routine IDs. */
++routine check_task_access_with_flavor(
++        task_access_port : mach_port_t;
++        calling_pid : int32_t;
++        calling_gid : uint32_t;
++        target_pid : int32_t;
++        flavor : int32_t;
++        ServerAuditToken caller_cred : audit_token_t);
++
+ /* vim: set ft=c : */
+--- a/osfmk/mach/mach_vm.defs
++++ b/osfmk/mach/mach_vm.defs
+@@ -207,7 +207,7 @@
+ #else
+ routine PREFIX(vm_read) (
+ #endif
+-		target_task	: vm_map_t;
++		target_task	: vm_map_read_t;
+ 		address		: mach_vm_address_t;
+ 		size		: mach_vm_size_t;
+ 	out	data		: pointer_t);
+@@ -221,7 +221,7 @@
+ #else
+ routine vm_read_list(
+ #endif
+-		target_task 	: vm_map_t;
++		target_task 	: vm_map_read_t;
+ 	inout	data_list   	: mach_vm_read_entry_t;
+ 		count		: natural_t);
+ 
+@@ -274,7 +274,7 @@
+ #else
+ routine vm_read_overwrite(
+ #endif
+-		target_task	: vm_map_t;
++		target_task	: vm_map_read_t;
+ 		address		: mach_vm_address_t;
+ 		size		: mach_vm_size_t;
+ 		data		: mach_vm_address_t;
+@@ -405,7 +405,7 @@
+ #else
+ routine vm_map_page_query(
+ #endif
+-                target_map      :vm_map_t;
++                target_map      :vm_map_read_t;
+                 offset          :mach_vm_offset_t;
+         out     disposition     :integer_t;
+         out     ref_count       :integer_t);
+@@ -416,7 +416,7 @@
+ #else
+ routine vm_region_recurse_64(
+ #endif
+-                target_task     : vm_map_t;
++                target_task     : vm_map_read_t;
+ 	inout	address		: mach_vm_address_t;
+         out     size            : mach_vm_size_t;
+ 	inout	nesting_depth	: natural_t;
+@@ -438,7 +438,7 @@
+ #else
+ routine vm_region_64(
+ #endif
+-                target_task     : vm_map_t;
++                target_task     : vm_map_read_t;
+ 	inout	address		: mach_vm_address_t;
+         out     size            : mach_vm_size_t;
+ 		flavor		: vm_region_flavor_t;
+@@ -491,7 +491,7 @@
+ 
+ #if !defined(_MACH_VM_PUBLISH_AS_LOCAL_)
+ routine mach_vm_page_info(
+-			target_task		: vm_map_t;
++			target_task		: vm_map_read_t;
+ 			address			: mach_vm_address_t;
+ 			flavor			: vm_page_info_flavor_t;
+ 	out		info			: vm_page_info_t, CountInOut);
+@@ -501,7 +501,7 @@
+ 
+ #if !defined(_MACH_VM_PUBLISH_AS_LOCAL_)
+ routine mach_vm_page_range_query(
+-                target_map		: vm_map_t;
++                target_map		: vm_map_read_t;
+                 address			: mach_vm_offset_t;
+                 size			: mach_vm_size_t;
+                 dispositions		: mach_vm_address_t;
+--- a/osfmk/mach/vm_map.defs
++++ b/osfmk/mach/vm_map.defs
+@@ -96,7 +96,7 @@
+  *      the one specified are allocated, the call returns KERN_NO_SPACE.]
+  */
+ routine vm_region(
+-                target_task     : vm_map_t;
++                target_task     : vm_map_read_t;
+ 	inout	address		: vm_address_t;
+         out     size            : vm_size_t;
+ 		flavor		: vm_region_flavor_t;
+@@ -182,7 +182,7 @@
+  *	protection on the specified range must permit reading.]
+  */
+ routine PREFIX(vm_read) (
+-		target_task	: vm_map_t;
++		target_task	: vm_map_read_t;
+ 		address		: vm_address_t;
+ 		size		: vm_size_t;
+ 	out	data		: pointer_t);
+@@ -192,7 +192,7 @@
+  * ranges within target address space.
+  */
+ routine vm_read_list(
+-		target_task 	: vm_map_t;
++		target_task 	: vm_map_read_t;
+ 	inout	data_list   	: vm_read_entry_t;
+ 		count		: natural_t);
+ 
+@@ -233,7 +233,7 @@
+  *	must permit reading.]
+  */
+ routine vm_read_overwrite(
+-		target_task	: vm_map_t;
++		target_task	: vm_map_read_t;
+ 		address		: vm_address_t;
+ 		size		: vm_size_t;
+ 		data		: vm_address_t;
+@@ -361,7 +361,7 @@
+  *      address space.  If a page is mapped return ref and dirty info.
+  */
+ routine vm_map_page_query(
+-                target_map      :vm_map_t;
++                target_map      :vm_map_read_t;
+                 offset          :vm_offset_t;
+         out     disposition     :integer_t;
+         out     ref_count       :integer_t);
+@@ -403,7 +403,7 @@
+  *	address space.
+  */
+ routine vm_region_recurse(
+-                target_task     : vm_map_t;
++                target_task     : vm_map_read_t;
+ 	inout	address		: vm_address_t;
+         out     size            : vm_size_t;
+ 	inout	nesting_depth	: natural_t;
+@@ -417,7 +417,7 @@
+ 
+ 
+ routine vm_region_recurse_64(
+-                target_task     : vm_map_t;
++                target_task     : vm_map_read_t;
+ 	inout	address		: vm_address_t;
+         out     size            : vm_size_t;
+ 	inout	nesting_depth	: natural_t;
+@@ -430,7 +430,7 @@
+ 	out	objects		: vm_info_object_array_t);
+ 
+ routine vm_region_64(
+-                target_task     : vm_map_t;
++                target_task     : vm_map_read_t;
+ 	inout	address		: vm_address_t;
+         out     size            : vm_size_t;
+ 		flavor		: vm_region_flavor_t;
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -959,6 +959,67 @@
+ }
+ 
+ /*
++ * Monterey syscall 539. The READ capability is genuine; the initial supported
++ * methods are task_info and audited VM reads/queries. Other methods reject it.
++ * Preserve the Catalina binary MAC policy ABI: use the existing stronger
++ * get-task hook conservatively, rather than modifying registered policy layout.
++ */
++int
++task_read_for_pid(struct proc *caller __unused,
++    struct task_read_for_pid_args *args, int *ret)
++{
++    task_t anchor = TASK_NULL;
++    task_read_t task = TASK_READ_NULL;
++    proc_t target = PROC_NULL;
++    ipc_port_t access = IPC_PORT_NULL;
++    mach_port_name_t name = MACH_PORT_NULL;
++    boolean_t self = FALSE;
++    int error = 0;
++
++    if (args->pid == 0) { error = EPERM; goto out; }
++    anchor = port_name_to_task(args->target_tport);
++    if (anchor == TASK_NULL) { error = EINVAL; goto out; }
++    target = proc_find(args->pid);
++    if (target == PROC_NULL) { error = ESRCH; goto out; }
++    self = target == current_proc();
++    if (!task_for_pid_posix_check(target)) { error = EPERM; goto out; }
++    if (target->task == TASK_NULL) { goto out; }
++#if CONFIG_MACF
++    /* Conservative: a READ-only grant denied by the old CONTROL hook stays denied. */
++    if (mac_proc_check_get_task(kauth_cred_get(), target)) {
++        error = EPERM; goto out;
++    }
++#endif
++    task = target->task;
++    task_reference(task);
++    proc_rele(target);
++    target = PROC_NULL;
++    if (!kauth_cred_issuser(kauth_cred_get()) && !self &&
++        task_get_task_access_port(task, &access) == 0 && access != IPC_PORT_NULL) {
++        if (access == IPC_PORT_DEAD) { error = EACCES; goto out; }
++        error = check_task_access_with_flavor(access, proc_selfpid(),
++            kauth_getgid(), args->pid, TASK_FLAVOR_READ);
++        if (error != MACH_MSG_SUCCESS) {
++            error = error == MACH_RCV_INTERRUPTED ? EINTR : EPERM;
++            goto out;
++        }
++    }
++    if (is_corpsetask(task)) { error = EACCES; goto out; }
++    name = ipc_port_copyout_send(convert_task_read_to_port(task),
++        get_task_ipcspace(current_task()));
++    task = TASK_READ_NULL; /* conversion consumed the reference */
++out:
++    if (target != PROC_NULL) { proc_rele(target); }
++    if (access != IPC_PORT_NULL && access != IPC_PORT_DEAD) { ipc_port_release_send(access); }
++    if (task != TASK_READ_NULL) { task_deallocate(task); }
++    if (anchor != TASK_NULL) { task_deallocate(anchor); }
++    /* Match the reference syscall's output/error convention, including copyout. */
++    (void)copyout((char *)&name, args->t, sizeof(name));
++    *ret = error;
++    return error;
++}
++
++/*
+  *	Routine:	task_name_for_pid
+  *	Purpose:
+  *		Get the task name port for another "process", named by its
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -855,7 +855,7 @@
+ 
+ 537 AUE_NULL ALL { int nosys(void); }
+ 538 AUE_NULL ALL { int nosys(void); }
+-539 AUE_NULL ALL { int nosys(void); }
++539 AUE_NULL ALL { int task_read_for_pid(mach_port_name_t target_tport, int pid, mach_port_name_t *t); }
+ 540 AUE_NULL ALL { int nosys(void); }
+ 541 AUE_NULL ALL { int nosys(void); }
+ 542 AUE_NULL ALL { int nosys(void); }
+--- a/bsd/sys/proc.h
++++ b/bsd/sys/proc.h
+@@ -457,6 +457,7 @@
+ 
+ __BEGIN_DECLS
+ 
++int task_read_for_pid(unsigned int target_tport, int pid, unsigned int *t);
+ int pid_suspend(int pid);
+ int pid_resume(int pid);
+ 

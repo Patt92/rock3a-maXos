@@ -1,0 +1,61 @@
+--- a/MdeModulePkg/Application/Loader/config.c
++++ b/MdeModulePkg/Application/Loader/config.c
+@@ -36,6 +36,7 @@
+     .KernelPath      = "\\ravynOS\\kernelcache",
+     .PlatformUUID    = "",
+     .BootUUID        = "",
++    .NativeEFINVRAM  = FALSE,
+     .CsrActiveConfig = CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_UNRESTRICTED_FS |
+                        CSR_ALLOW_KERNEL_DEBUGGER | CSR_ALLOW_APPLE_INTERNAL |
+                        CSR_ALLOW_UNRESTRICTED_DTRACE | CSR_ALLOW_UNRESTRICTED_NVRAM |
+@@ -79,6 +80,9 @@
+         CopyValue(gBootConfig.BootUUID, sizeof(gBootConfig.BootUUID), val, valLen);
+     } else if(isString && KeyMatch(key, keyLen, "platform-uuid")) {
+         CopyValue(gBootConfig.PlatformUUID, sizeof(gBootConfig.PlatformUUID), val, valLen);
++    } else if(!isString && KeyMatch(key, keyLen, "native-efi-nvram")) {
++        if(valLen == 1 && (val[0] == '0' || val[0] == '1'))
++            gBootConfig.NativeEFINVRAM = (val[0] == '1');
+     } else if(!isString && KeyMatch(key, keyLen, "csr-active-config")) {
+         CHAR8 buf[32];
+         UINTN n = valLen < sizeof(buf) - 1 ? valLen : sizeof(buf) - 1;
+--- a/MdeModulePkg/Application/Loader/config.h
++++ b/MdeModulePkg/Application/Loader/config.h
+@@ -38,6 +38,7 @@
+     CHAR8   KernelPath[256];    // "boot-file" -> path the booter opens
+     CHAR8   PlatformUUID[40];   // "platform-uuid" -> UUID of the machine
+     CHAR8   BootUUID[40];       // "boot-uuid" -> boot file system UUID
++    BOOLEAN NativeEFINVRAM;    // "native-efi-nvram" 0/1: genuine EFI driver owns /options
+     UINT32  CsrActiveConfig;    // "csr-active-config"  -> BOOT_ARGS.csrActiveConfig
+ } BOOT_CONFIG;
+ 
+--- a/MdeModulePkg/Application/Loader/loader.c
++++ b/MdeModulePkg/Application/Loader/loader.c
+@@ -335,10 +335,14 @@
+ 
+     FdtCreateNode(DTB, "/", "cpus");
+     FdtCreateNode(DTB, "/", "memory");
+-    FdtCreateNode(DTB, "/", "options"); /* IODTPlane:/options */
+-    FdtSetStringProperty(DTB, "/options", "boot-args", "keepsyms=1");
+-    val = 0;
+-    FdtSetProperty(DTB, "/options", "csr-active-config", &val, 4);
++    /* AppleEFINVRAM creates /options itself and refuses an existing raw node.
++     * Legacy profiles retain their original boot-property-only node. */
++    if(!gBootConfig.NativeEFINVRAM) {
++        FdtCreateNode(DTB, "/", "options"); /* IODTPlane:/options */
++        FdtSetStringProperty(DTB, "/options", "boot-args", "keepsyms=1");
++        val = 0;
++        FdtSetProperty(DTB, "/options", "csr-active-config", &val, 4);
++    }
+ 
+     FdtCreateNode(DTB, "/", "chosen"); /* IODTPlane:/chosen */
+     FdtSetProperty(DTB, "/chosen", "random-seed", entropy, ENTROPY_SIZE);
+@@ -432,7 +436,8 @@
+     UINT8 SystemUUID[16];
+     if (ravyn_smbios_system_uuid((UINT8 *)(UINTN)Address, Length, SystemUUID)) {
+         FdtSetProperty(DTB, "/efi/platform", "system-id", SystemUUID, sizeof(SystemUUID));
+-        FdtSetProperty(DTB, "/options", "platform-uuid", SystemUUID, sizeof(SystemUUID));
++        if(!gBootConfig.NativeEFINVRAM)
++            FdtSetProperty(DTB, "/options", "platform-uuid", SystemUUID, sizeof(SystemUUID));
+         Trace("EFI genuine SMBIOS system UUID supplied\r\n");
+     }
+     return TRUE;

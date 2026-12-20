@@ -1,0 +1,43 @@
+--- a/osfmk/kern/zalloc.h
++++ b/osfmk/kern/zalloc.h
+@@ -78,7 +78,7 @@
+ typedef uint32_t zro_atomic_op_t;
+ typedef uint32_t zone_create_ro_id_t;
+ __options_decl(zone_create_flags_t, uint64_t, {
+- ZC_NONE=0, ZC_NOCACHING=0x00000020, ZC_READONLY=0x00800000,
++ ZC_NONE=0, ZC_CACHING=0x00000010, ZC_NOCACHING=0x00000020, ZC_READONLY=0x00800000,
+  ZC_ZFREE_CLEARMEM=0x02000000, ZC_NOGC=0x04000000,
+  ZC_NOENCRYPT=0x08000000, ZC_ALIGNMENT_REQUIRED=0x10000000,
+  ZC_NOGZALLOC=0x20000000, ZC_NOCALLOUT=0x40000000
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -5410,16 +5410,24 @@
+ zone_t
+ zone_create(const char *name, vm_size_t size, zone_create_flags_t flags)
+ {
+-    const uint64_t supported = ZC_NOCACHING | ZC_ZFREE_CLEARMEM | ZC_NOGC |
++    const uint64_t supported = ZC_CACHING | ZC_NOCACHING | ZC_ZFREE_CLEARMEM | ZC_NOGC |
+         ZC_NOENCRYPT | ZC_ALIGNMENT_REQUIRED | ZC_NOGZALLOC | ZC_NOCALLOUT;
+-    if (!name || !size || ((uint64_t)flags & ~supported))
++    if (!name || !size || ((uint64_t)flags & ~supported) ||
++        ((flags & (ZC_CACHING | ZC_NOCACHING)) == (ZC_CACHING | ZC_NOCACHING)))
+         panic("zone_create: unsupported flags 0x%llx", (uint64_t)flags);
+     zone_t zone = zinit(size, 0, 0, name);
+     if (zone == ZONE_NULL) panic("zone_create: allocation failed");
+-    /* Disable caching for these new zones: every free traverses the clearing
+-     * path above, including on kernels built with CONFIG_ZCACHE enabled. */
+-    zone_change(zone, Z_CACHING_ENABLED, FALSE);
++    /* Native zfree clears sensitive bytes before poison/cache insertion.
++     * Establish this contract before enabling the real per-CPU cache. */
+     zone->zero_on_free = (flags & ZC_ZFREE_CLEARMEM) != 0;
++    if (flags & ZC_CACHING) {
++        zone_change(zone, Z_CACHING_ENABLED, TRUE);
++    } else {
++        /* zinit may have enabled a boot-policy cache.  The new ordinary-zone
++         * adapter defaults to uncached and must also cancel pending enabling. */
++        zone->cpu_cache_enabled = FALSE;
++        zone->cpu_cache_enable_when_ready = FALSE;
++    }
+     if (flags & ZC_NOGC) zone_change(zone, Z_COLLECT, FALSE);
+     if (flags & ZC_NOENCRYPT) zone_change(zone, Z_NOENCRYPT, TRUE);
+     if (flags & ZC_ALIGNMENT_REQUIRED) zone_change(zone, Z_ALIGNMENT_REQUIRED, TRUE);

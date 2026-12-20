@@ -1,0 +1,31 @@
+--- a/tools/prelink-drivers.py
++++ b/tools/prelink-drivers.py
+@@ -16,6 +16,7 @@
+ parser.add_argument("--apple-smc", action="store_true")
+ parser.add_argument("--apple-acpi", action="store_true")
+ parser.add_argument("--apple-keystore", action="store_true")
++parser.add_argument("--monterey-proc-ident", action="store_true", help="Export implemented Monterey process-identity KPIs through legacy interfaces")
+ parser.add_argument("--kernel",type=Path,default=root/"images/demo-kernel-bare.macho")
+ parser.add_argument("--cache-name")
+ options = parser.parse_args()
+@@ -54,11 +55,18 @@
+         assert struct.unpack_from("<I", data, 12)[0] == 11, "Expected MH_KEXT_STUB interface"
+         destination = contents / "MacOS" / bundle.stem
+         destination.parent.mkdir(exist_ok=True)
+-        if (options.apple_security or options.apple_corecrypto) and info["CFBundleIdentifier"] == "com.apple.kpi.private":
++        names = []
++        if info["CFBundleIdentifier"] == "com.apple.kpi.private":
++            if options.apple_security or options.apple_corecrypto:
++                names += ["_pmap_in_ppl", "_pmap_claim_reserved_ppl_page", "_pmap_free_reserved_ppl_page"]
++            if options.monterey_proc_ident:
++                names += ["_proc_is_translated", "_proc_isinitproc"]
++        elif info["CFBundleIdentifier"] == "com.apple.kpi.bsd" and options.monterey_proc_ident:
++            names += ["_proc_find_ident"]
++        if names:
+             # These real x86 kernel implementations are absent from the demo's
+             # private-KPI whitelist. Extend only its undefined-symbol interface;
+             # implementations remain in the source-built kernel.
+-            names = ["_pmap_in_ppl", "_pmap_claim_reserved_ppl_page", "_pmap_free_reserved_ppl_page"]
+             symbols = (root / "logs/source-kernel-symbols.txt").read_text()
+             for name in names:
+                 assert any(line.split()[-1:] == [name] for line in symbols.splitlines()), name

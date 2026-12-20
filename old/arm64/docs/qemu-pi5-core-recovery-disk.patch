@@ -1,0 +1,494 @@
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 219597c..07a1f6c 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -48,6 +48,9 @@
+ #include "system/tcg.h"
+ #include "system/kvm.h"
+ #include "system/hvf.h"
++#include "hw/core/qdev-properties-system.h"
++#include "system/block-backend.h"
++#include "system/blockdev.h"
+ #include "system/whpx.h"
+ #include "system/qtest.h"
+ #include "system/system.h"
+@@ -172,6 +175,220 @@ static void arm_virt_compat_default_set(MachineClass *mc)
+  * Note that devices should generally be placed at multiples of 0x10000,
+  * to accommodate guests using 64K pages.
+  */
++/* Pi 5 core development model. Non-Pi virtual peripherals remain labelled
++ * as such. No RP1, VideoCore, EEPROM or BCM2712 storage implementation. */
++#define TYPE_RAVYN_PI5_CORE MACHINE_TYPE_NAME("ravyn-pi5-core")
++
++typedef struct RavynPi5MachineState {
++    VirtMachineState parent;
++    bool recovery_pointer;
++    bool recovery_disk;
++} RavynPi5MachineState;
++
++static bool ravyn_get_recovery_disk(Object *obj, Error **errp)
++{
++    return ((RavynPi5MachineState *)obj)->recovery_disk;
++}
++
++static void ravyn_set_recovery_disk(Object *obj, bool value, Error **errp)
++{
++    ((RavynPi5MachineState *)obj)->recovery_disk = value;
++}
++
++#define TYPE_RAVYN_RECOVERY_DISK "ravyn-recovery-disk"
++OBJECT_DECLARE_SIMPLE_TYPE(RavynRecoveryDiskState, RAVYN_RECOVERY_DISK)
++
++#define RVN_DISK_MAGIC       0x52564E44 /* "RVND" */
++#define RVN_DISK_VERSION     1
++#define RVN_DISK_BLOCK_SIZE  512
++#define RVN_DISK_BUFFER_SIZE 65536 /* 64 KB */
++
++#define REG_MAGIC        0x00
++#define REG_VERSION      0x04
++#define REG_CAPACITY_L   0x08
++#define REG_CAPACITY_H   0x0c
++#define REG_BLOCK_SIZE   0x10
++#define REG_BUFFER_SIZE  0x14
++#define REG_SECTOR_L     0x18
++#define REG_SECTOR_H     0x1c
++#define REG_SECTOR_COUNT 0x20
++#define REG_COMMAND      0x24
++#define REG_STATUS       0x28
++
++#define CMD_READ         1
++#define CMD_WRITE        2
++#define CMD_FLUSH        3
++
++struct RavynRecoveryDiskState {
++    SysBusDevice parent_obj;
++    BlockBackend *blk;
++    MemoryRegion container;
++    MemoryRegion regs_mr;
++    MemoryRegion buffer_mr;
++    uint64_t capacity;
++    uint32_t sector_l;
++    uint32_t sector_h;
++    uint32_t sector_count;
++    uint32_t status;
++};
++
++static uint64_t ravyn_disk_read(void *opaque, hwaddr addr, unsigned size)
++{
++    RavynRecoveryDiskState *s = opaque;
++    switch (addr) {
++    case REG_MAGIC:
++        return RVN_DISK_MAGIC;
++    case REG_VERSION:
++        return RVN_DISK_VERSION;
++    case REG_CAPACITY_L:
++        return (uint32_t)(s->capacity & 0xFFFFFFFF);
++    case REG_CAPACITY_H:
++        return (uint32_t)(s->capacity >> 32);
++    case REG_BLOCK_SIZE:
++        return RVN_DISK_BLOCK_SIZE;
++    case REG_BUFFER_SIZE:
++        return RVN_DISK_BUFFER_SIZE;
++    case REG_SECTOR_L:
++        return s->sector_l;
++    case REG_SECTOR_H:
++        return s->sector_h;
++    case REG_SECTOR_COUNT:
++        return s->sector_count;
++    case REG_STATUS:
++        return s->status;
++    default:
++        return 0;
++    }
++}
++
++static void ravyn_disk_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    RavynRecoveryDiskState *s = opaque;
++    switch (addr) {
++    case REG_SECTOR_L:
++        s->sector_l = (uint32_t)val;
++        break;
++    case REG_SECTOR_H:
++        s->sector_h = (uint32_t)val;
++        break;
++    case REG_SECTOR_COUNT:
++        s->sector_count = (uint32_t)val;
++        break;
++    case REG_COMMAND: {
++        uint32_t cmd = (uint32_t)val;
++        if (!s->blk) {
++            s->status = 1;
++            return;
++        }
++        uint64_t sector = ((uint64_t)s->sector_h << 32) | s->sector_l;
++        uint64_t bytes = (uint64_t)s->sector_count * RVN_DISK_BLOCK_SIZE;
++        uint8_t *buf = (uint8_t *)memory_region_get_ram_ptr(&s->buffer_mr);
++        if (cmd == CMD_READ) {
++            if (bytes > RVN_DISK_BUFFER_SIZE || (sector * RVN_DISK_BLOCK_SIZE + bytes) > s->capacity) {
++                s->status = 1;
++            } else {
++                int ret = blk_pread(s->blk, sector * RVN_DISK_BLOCK_SIZE, bytes, buf, 0);
++                s->status = (ret < 0) ? 1 : 0;
++            }
++        } else if (cmd == CMD_WRITE) {
++            if (bytes > RVN_DISK_BUFFER_SIZE || (sector * RVN_DISK_BLOCK_SIZE + bytes) > s->capacity) {
++                s->status = 1;
++            } else {
++                int ret = blk_pwrite(s->blk, sector * RVN_DISK_BLOCK_SIZE, bytes, buf, 0);
++                s->status = (ret < 0) ? 1 : 0;
++            }
++        } else if (cmd == CMD_FLUSH) {
++            int ret = blk_flush(s->blk);
++            s->status = (ret < 0) ? 1 : 0;
++        } else {
++            s->status = 1;
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps ravyn_disk_ops = {
++    .read = ravyn_disk_read,
++    .write = ravyn_disk_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void ravyn_recovery_disk_init(Object *obj)
++{
++    RavynRecoveryDiskState *s = RAVYN_RECOVERY_DISK(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init(&s->container, obj, "ravyn-recovery-disk", 0x20000);
++    memory_region_init_io(&s->regs_mr, obj, &ravyn_disk_ops, s,
++                          "ravyn-recovery-disk-regs", 0x1000);
++    memory_region_init_ram(&s->buffer_mr, obj,
++                           "ravyn-recovery-disk-buf", RVN_DISK_BUFFER_SIZE, &error_fatal);
++    memory_region_add_subregion(&s->container, 0, &s->regs_mr);
++    memory_region_add_subregion(&s->container, 0x1000, &s->buffer_mr);
++
++    sysbus_init_mmio(sbd, &s->container);
++}
++
++static void ravyn_recovery_disk_realize(DeviceState *dev, Error **errp)
++{
++    RavynRecoveryDiskState *s = RAVYN_RECOVERY_DISK(dev);
++    if (s->blk) {
++        if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
++                         BLK_PERM_ALL, errp) < 0) {
++            return;
++        }
++        int64_t len = blk_getlength(s->blk);
++        if (len < 0) {
++            error_setg(errp, "ravyn-recovery-disk: failed to get disk length");
++            return;
++        }
++        s->capacity = (uint64_t)len;
++    } else {
++        s->capacity = 64 * MiB;
++    }
++}
++
++static const Property ravyn_recovery_disk_properties[] = {
++    DEFINE_PROP_DRIVE("drive", RavynRecoveryDiskState, blk),
++};
++
++static void ravyn_recovery_disk_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    device_class_set_props(dc, ravyn_recovery_disk_properties);
++    dc->realize = ravyn_recovery_disk_realize;
++    dc->desc = "Ravyn Recovery persistent MMIO block device";
++}
++
++static const TypeInfo ravyn_recovery_disk_info = {
++    .name = TYPE_RAVYN_RECOVERY_DISK,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(RavynRecoveryDiskState),
++    .instance_init = ravyn_recovery_disk_init,
++    .class_init = ravyn_recovery_disk_class_init,
++};
++
++static bool ravyn_get_recovery_pointer(Object *obj, Error **errp)
++{
++    return ((RavynPi5MachineState *)obj)->recovery_pointer;
++}
++
++static void ravyn_set_recovery_pointer(Object *obj, bool value, Error **errp)
++{
++    ((RavynPi5MachineState *)obj)->recovery_pointer = value;
++}
++static bool ravyn_pi5_core(const VirtMachineState *vms)
++{
++    return !strcmp(object_get_typename(OBJECT(vms)), TYPE_RAVYN_PI5_CORE);
++}
++
+ static const MemMapEntry base_memmap[] = {
+     /* Space up to 0x8000000 is reserved for a boot ROM */
+     [VIRT_FLASH] =              {          0, 0x08000000 },
+@@ -1291,7 +1508,7 @@ static void gic_connect_ppis(VirtMachineState *vms)
+ 
+     for (int i = 0; i < smp_cpus; i++) {
+         DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
+-        int intidbase = NUM_IRQS + i * GIC_INTERNAL;
++        int intidbase = (ravyn_pi5_core(vms) ? 480 : NUM_IRQS) + i * GIC_INTERNAL;
+         /*
+          * Mapping from the output timer irq lines from the CPU to the
+          * GIC PPI inputs we use for the virt board.
+@@ -1363,7 +1580,7 @@ static void create_gicv2(VirtMachineState *vms, MemoryRegion *mem)
+      * Note that the num-irq property counts both internal and external
+      * interrupts; there are always 32 of the former (mandated by GIC spec).
+      */
+-    qdev_prop_set_uint32(vms->gic, "num-irq", NUM_IRQS + 32);
++    qdev_prop_set_uint32(vms->gic, "num-irq", ravyn_pi5_core(vms) ? 512 : NUM_IRQS + 32);
+     if (!kvm_irqchip_in_kernel()) {
+         qdev_prop_set_bit(vms->gic, "has-security-extensions", vms->secure);
+         qdev_prop_set_bit(vms->gic, "has-virtualization-extensions", vms->virt);
+@@ -1419,7 +1636,7 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
+      * Note that the num-irq property counts both internal and external
+      * interrupts; there are always 32 of the former (mandated by GIC spec).
+      */
+-    qdev_prop_set_uint32(vms->gic, "num-irq", NUM_IRQS + 32);
++    qdev_prop_set_uint32(vms->gic, "num-irq", ravyn_pi5_core(vms) ? 512 : NUM_IRQS + 32);
+     if (!kvm_irqchip_in_kernel() && !hvf_irqchip_in_kernel()) {
+         qdev_prop_set_bit(vms->gic, "has-security-extensions", vms->secure);
+     }
+@@ -1506,7 +1723,7 @@ static void create_uart(const VirtMachineState *vms, int uart,
+     char *nodename;
+     hwaddr base = vms->memmap[uart].base;
+     hwaddr size = vms->memmap[uart].size;
+-    int irq = vms->irqmap[uart];
++    int irq = (ravyn_pi5_core(vms) && uart == VIRT_UART0) ? 121 : vms->irqmap[uart];
+     const char compat[] = "arm,pl011\0arm,primecell";
+     const char clocknames[] = "uartclk\0apb_pclk";
+     DeviceState *dev = qdev_new(TYPE_PL011);
+@@ -2440,6 +2657,7 @@ void virt_machine_done(Notifier *notifier, void *data)
+                                        vms->memmap[VIRT_PLATFORM_BUS].size,
+                                        vms->irqmap[VIRT_PLATFORM_BUS]);
+     }
++    if (ravyn_pi5_core(vms)) info->dtb_start = 0x02000000;
+     if (arm_load_dtb(info->dtb_start, info, info->dtb_limit, as, ms, cpu) < 0) {
+         exit(1);
+     }
+@@ -2455,6 +2673,8 @@ static uint64_t virt_cpu_mp_affinity(VirtMachineState *vms, int idx)
+ {
+     uint8_t clustersz;
+ 
++    if (ravyn_pi5_core(vms)) return (uint64_t)idx << 8;
++
+     /*
+      * Adjust MPIDR to make TCG consistent (with 64-bit KVM hosts)
+      * and to improve SGI efficiency.
+@@ -2538,6 +2758,21 @@ static void virt_set_memmap(VirtMachineState *vms, int pa_bits)
+         vms->memmap[i] = base_memmap[i];
+     }
+ 
++    if (ravyn_pi5_core(vms)) {
++        /* Move virtual-only devices out of low DDR. Core interfaces use the
++         * physical addresses in Raspberry Pi's bcm2712.dtsi. */
++        for (i = 0; i < ARRAY_SIZE(base_memmap); i++) {
++            if (i != VIRT_MEM) vms->memmap[i].base += 0x1000000000ULL;
++        }
++        vms->memmap[VIRT_MEM].base = 0;
++        vms->memmap[VIRT_CPUPERIPHS] = (MemMapEntry){0x107fff9000ULL, 0x7000};
++        vms->memmap[VIRT_GIC_DIST] = (MemMapEntry){0x107fff9000ULL, 0x1000};
++        vms->memmap[VIRT_GIC_CPU] = (MemMapEntry){0x107fffa000ULL, 0x2000};
++        vms->memmap[VIRT_GIC_HYP] = (MemMapEntry){0x107fffc000ULL, 0x2000};
++        vms->memmap[VIRT_GIC_VCPU] = (MemMapEntry){0x107fffe000ULL, 0x2000};
++        vms->memmap[VIRT_UART0] = (MemMapEntry){0x107d001000ULL, 0x1000};
++    }
++
+     if (ms->ram_slots > ACPI_MAX_RAM_SLOTS) {
+         error_report("unsupported number of memory slots: %"PRIu64,
+                      ms->ram_slots);
+@@ -3039,6 +3274,9 @@ static void machvirt_init(MachineState *machine)
+         }
+ 
+         cpuobj = object_new(possible_cpus->cpus[n].type);
++        if (ravyn_pi5_core(vms))
++            object_property_set_int(cpuobj, "cntfrq", 54000000, &error_fatal);
++
+         object_property_set_int(cpuobj, "mp-affinity",
+                                 possible_cpus->cpus[n].arch_id, NULL);
+ 
+@@ -3191,6 +3429,27 @@ static void machvirt_init(MachineState *machine)
+         }
+     }
+     create_uart(vms, VIRT_UART0, sysmem, serial_hd(0), false);
++    if (ravyn_pi5_core(vms) && ((RavynPi5MachineState *)vms)->recovery_pointer) {
++        /* Virtual lab peripheral in an unused slot of the relocated I/O map. */
++        sysbus_create_simple("pl050_mouse", 0x10090d0000ULL, NULL);
++    }
++    if (ravyn_pi5_core(vms)) {
++        BlockBackend *blk = blk_by_name("pdisk");
++        if (!blk) {
++            DriveInfo *dinfo = drive_get(IF_NONE, 0, 0);
++            if (dinfo) {
++                blk = blk_by_legacy_dinfo(dinfo);
++            }
++        }
++        if (blk || ((RavynPi5MachineState *)vms)->recovery_disk) {
++            DeviceState *rdev = qdev_new(TYPE_RAVYN_RECOVERY_DISK);
++            if (blk) {
++                qdev_prop_set_drive_err(rdev, "drive", blk, &error_fatal);
++            }
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(rdev), &error_fatal);
++            sysbus_mmio_map(SYS_BUS_DEVICE(rdev), 0, 0x10090e0000ULL);
++        }
++    }
+     if (vms->secure) {
+         create_uart(vms, VIRT_UART1, secure_sysmem, serial_hd(1), true);
+     }
+@@ -4435,9 +4694,49 @@ static const TypeInfo virt_machine_info = {
+     },
+ };
+ 
++static const char *ravyn_pi5_default_cpu(const MachineState *ms)
++{
++    return ARM_CPU_TYPE_NAME("cortex-a76");
++}
++static void ravyn_pi5_instance_init(Object *obj)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++    vms->gic_version = VIRT_GIC_VERSION_2;
++    vms->virt = true;
++    vms->highmem_ecam = false;
++    vms->highmem_mmio = false;
++    vms->highmem_redists = false;
++    vms->msi_controller = VIRT_MSI_CTRL_NONE;
++}
++static void ravyn_pi5_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    object_class_property_add_bool(oc, "x-ravyn-pointer",
++                                   ravyn_get_recovery_pointer,
++                                   ravyn_set_recovery_pointer);
++    object_class_property_add_bool(oc, "x-ravyn-disk",
++                                   ravyn_get_recovery_disk,
++                                   ravyn_set_recovery_disk);
++    mc->desc = "Ravyn Pi5 core development (A76/GICv2/UART10; no RP1/GPU)";
++    mc->get_default_cpu_type = ravyn_pi5_default_cpu;
++    mc->default_ram_size = 8 * GiB;
++    mc->max_cpus = 4;
++    mc->default_cpus = 4;
++}
++static const TypeInfo ravyn_pi5_info = {
++    .name = TYPE_RAVYN_PI5_CORE,
++    .parent = TYPE_VIRT_MACHINE,
++    .instance_size = sizeof(RavynPi5MachineState),
++    .class_init = ravyn_pi5_class_init,
++    .instance_init = ravyn_pi5_instance_init,
++    .interfaces = arm_aarch64_machine_interfaces,
++};
++
+ static void machvirt_machine_init(void)
+ {
+     type_register_static(&virt_machine_info);
++    type_register_static(&ravyn_pi5_info);
++    type_register_static(&ravyn_recovery_disk_info);
+ }
+ type_init(machvirt_machine_init);
+ 
+diff --git a/hw/display/ramfb-standalone.c b/hw/display/ramfb-standalone.c
+index 8e8ba37..c630fca 100644
+--- a/hw/display/ramfb-standalone.c
++++ b/hw/display/ramfb-standalone.c
+@@ -18,6 +18,10 @@ struct RAMFBStandaloneState {
+     RAMFBState *state;
+     bool migrate;
+     bool use_legacy_x86_rom;
++    uint64_t ravyn_base;
++    uint32_t ravyn_width;
++    uint32_t ravyn_height;
++    uint32_t ravyn_stride;
+ };
+ 
+ static bool display_update_wrapper(void *dev)
+@@ -43,6 +47,15 @@ static void ramfb_realizefn(DeviceState *dev, Error **errp)
+ 
+     ramfb->con = qemu_graphic_console_create(dev, 0, &wrapper_ops, dev);
+     ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);
++    if (!ramfb->state || *errp) {
++        return;
++    }
++    if (ramfb->ravyn_base &&
++        !ramfb_setup_static(ramfb->state, ramfb->ravyn_base,
++                            ramfb->ravyn_width, ramfb->ravyn_height,
++                            ramfb->ravyn_stride, errp)) {
++        return;
++    }
+ }
+ 
+ static bool migrate_needed(void *opaque)
+@@ -67,6 +80,10 @@ static const Property ramfb_properties[] = {
+     DEFINE_PROP_BOOL("x-migrate", RAMFBStandaloneState, migrate,  true),
+     DEFINE_PROP_BOOL("use-legacy-x86-rom", RAMFBStandaloneState,
+                      use_legacy_x86_rom, false),
++    DEFINE_PROP_UINT64("x-ravyn-base", RAMFBStandaloneState, ravyn_base, 0),
++    DEFINE_PROP_UINT32("x-ravyn-width", RAMFBStandaloneState, ravyn_width, 0),
++    DEFINE_PROP_UINT32("x-ravyn-height", RAMFBStandaloneState, ravyn_height, 0),
++    DEFINE_PROP_UINT32("x-ravyn-stride", RAMFBStandaloneState, ravyn_stride, 0),
+ };
+ 
+ static void ramfb_class_initfn(ObjectClass *klass, const void *data)
+diff --git a/hw/display/ramfb.c b/hw/display/ramfb.c
+index f477bdc..842bc18 100644
+--- a/hw/display/ramfb.c
++++ b/hw/display/ramfb.c
+@@ -120,6 +120,36 @@ void ramfb_display_update(QemuConsole *con, RAMFBState *s)
+     qemu_console_update_full(con);
+ }
+ 
++bool ramfb_setup_static(RAMFBState *s, uint64_t addr, uint32_t width,
++                       uint32_t height, uint32_t stride, Error **errp)
++{
++    if (!s || !addr || !width || !height || width > UINT32_MAX / 4) {
++        error_setg(errp, "invalid ravyn ramfb geometry");
++        return false;
++    }
++    if (!stride) {
++        stride = width * 4;
++    }
++    if (stride < width * 4) {
++        error_setg(errp, "ravyn ramfb stride is smaller than a 32-bit scanline");
++        return false;
++    }
++
++    /* DRM_FORMAT_XRGB8888, set before the direct Darwin kernel handoff. */
++    s->cfg.addr = cpu_to_be64(addr);
++    s->cfg.fourcc = cpu_to_be32(0x34325258);
++    s->cfg.flags = 0;
++    s->cfg.width = cpu_to_be32(width);
++    s->cfg.height = cpu_to_be32(height);
++    s->cfg.stride = cpu_to_be32(stride);
++    ramfb_fw_cfg_write(s, 0, sizeof(s->cfg));
++    if (!s->ds) {
++        error_setg(errp, "could not map ravyn ramfb guest memory at 0x%" PRIx64, addr);
++        return false;
++    }
++    return true;
++}
++
+ static int ramfb_post_load(void *opaque, int version_id)
+ {
+     ramfb_fw_cfg_write(opaque, 0, 0);
+diff --git a/include/hw/display/ramfb.h b/include/hw/display/ramfb.h
+index 172aa6d..ddd2dd8 100644
+--- a/include/hw/display/ramfb.h
++++ b/include/hw/display/ramfb.h
+@@ -7,6 +7,8 @@
+ typedef struct RAMFBState RAMFBState;
+ void ramfb_display_update(QemuConsole *con, RAMFBState *s);
+ RAMFBState *ramfb_setup(bool romfile, Error **errp);
++bool ramfb_setup_static(RAMFBState *s, uint64_t addr, uint32_t width,
++                       uint32_t height, uint32_t stride, Error **errp);
+ 
+ extern const VMStateDescription ramfb_vmstate;
+ 

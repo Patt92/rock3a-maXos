@@ -1,0 +1,331 @@
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -97,6 +97,29 @@
+ 	int id
+ 	);
+ 
++typedef int mpo_necp_check_open_t(
++	kauth_cred_t cred,
++	int flags
++	);
++
++typedef int mpo_necp_check_client_action_t(
++	kauth_cred_t cred,
++	struct fileglob *fg,
++	uint32_t action
++	);
++
++typedef int mpo_proc_check_memorystatus_control_t(
++	kauth_cred_t cred,
++	int32_t command,
++	pid_t pid
++	);
++
++typedef int mpo_iokit_check_open_service_t(
++	kauth_cred_t cred,
++	io_object_t service,
++	unsigned int user_client_type
++	);
++
+ struct mac_policy_ops_v80 {
+ 	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
+ 	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
+@@ -160,8 +183,8 @@
+ 	uintptr_t unsupported_slot_59; /* 59: mpo_reserved22 */
+ 	uintptr_t unsupported_slot_60; /* 60: mpo_reserved23 */
+ 	uintptr_t unsupported_slot_61; /* 61: mpo_reserved24 */
+-	uintptr_t unsupported_slot_62; /* 62: mpo_necp_check_open */
+-	uintptr_t unsupported_slot_63; /* 63: mpo_necp_check_client_action */
++	mpo_necp_check_open_t *mpo_necp_check_open; /* 62: mpo_necp_check_open */
++	mpo_necp_check_client_action_t *mpo_necp_check_client_action; /* 63: mpo_necp_check_client_action */
+ 	mpo_file_check_library_validation_t *mpo_file_check_library_validation; /* 64: mpo_file_check_library_validation */
+ 	mpo_vnode_notify_setacl_t *mpo_vnode_notify_setacl; /* 65: mpo_vnode_notify_setacl */
+ 	mpo_vnode_notify_setattrlist_t *mpo_vnode_notify_setattrlist; /* 66: mpo_vnode_notify_setattrlist */
+@@ -296,10 +319,10 @@
+ 	uintptr_t unsupported_slot_195; /* 195: mpo_proc_check_setegid */
+ 	uintptr_t unsupported_slot_196; /* 196: mpo_proc_check_setregid */
+ 	uintptr_t unsupported_slot_197; /* 197: mpo_proc_check_settid */
+-	uintptr_t unsupported_slot_198; /* 198: mpo_proc_check_memorystatus_control */
++	mpo_proc_check_memorystatus_control_t *mpo_proc_check_memorystatus_control; /* 198: mpo_proc_check_memorystatus_control */
+ 	uintptr_t unsupported_slot_199; /* 199: mpo_reserved60 */
+ 	uintptr_t unsupported_slot_200; /* 200: mpo_thread_telemetry */
+-	uintptr_t unsupported_slot_201; /* 201: mpo_iokit_check_open_service */
++	mpo_iokit_check_open_service_t *mpo_iokit_check_open_service; /* 201: mpo_iokit_check_open_service */
+ 	mpo_system_check_acct_t *mpo_system_check_acct; /* 202: mpo_system_check_acct */
+ 	mpo_system_check_audit_t *mpo_system_check_audit; /* 203: mpo_system_check_audit */
+ 	mpo_system_check_auditctl_t *mpo_system_check_auditctl; /* 204: mpo_system_check_auditctl */
+@@ -503,8 +526,8 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_59) == 59 * sizeof(void *), "v80 slot 59");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_60) == 60 * sizeof(void *), "v80 slot 60");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_61) == 61 * sizeof(void *), "v80 slot 61");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_62) == 62 * sizeof(void *), "v80 slot 62");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_63) == 63 * sizeof(void *), "v80 slot 63");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_necp_check_open) == 62 * sizeof(void *), "v80 slot 62");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_necp_check_client_action) == 63 * sizeof(void *), "v80 slot 63");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_file_check_library_validation) == 64 * sizeof(void *), "v80 slot 64");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setacl) == 65 * sizeof(void *), "v80 slot 65");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_vnode_notify_setattrlist) == 66 * sizeof(void *), "v80 slot 66");
+@@ -639,10 +662,10 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_195) == 195 * sizeof(void *), "v80 slot 195");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_196) == 196 * sizeof(void *), "v80 slot 196");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_197) == 197 * sizeof(void *), "v80 slot 197");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_198) == 198 * sizeof(void *), "v80 slot 198");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_memorystatus_control) == 198 * sizeof(void *), "v80 slot 198");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_199) == 199 * sizeof(void *), "v80 slot 199");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_200) == 200 * sizeof(void *), "v80 slot 200");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_201) == 201 * sizeof(void *), "v80 slot 201");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_open_service) == 201 * sizeof(void *), "v80 slot 201");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_acct) == 202 * sizeof(void *), "v80 slot 202");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_audit) == 203 * sizeof(void *), "v80 slot 203");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_auditctl) == 204 * sizeof(void *), "v80 slot 204");
+@@ -809,8 +832,6 @@
+ 	if (modern->unsupported_slot_59 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_60 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_61 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_62 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_63 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_73 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_74 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_75 != 0) return ENOTSUP;
+@@ -847,10 +868,8 @@
+ 	if (modern->unsupported_slot_195 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_196 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_197 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_198 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_199 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_200 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_201 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_304 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_311 != 0) return ENOTSUP;
+ 	bzero(legacy, sizeof(*legacy));
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -690,3 +690,80 @@
+ 
+ 	return error;
+ }
++
++
++/* From pinned XNU 8020.140.41 security/mac_necp.c. */
++int
++mac_necp_check_open(proc_t proc, int flags)
++{
++	kauth_cred_t cred;
++	int error;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	/* 21167099 - only check if we allow write */
++	if (!mac_proc_enforce) {
++		return 0;
++	}
++#endif
++
++	if (!mac_proc_check_enforce(proc)) {
++		return 0;
++	}
++
++	cred = kauth_cred_proc_ref(proc);
++	MAC_CHECK_V80(necp_check_open, (cred, flags));
++	kauth_cred_unref(&cred);
++
++	return error;
++}
++
++
++/* From pinned XNU 8020.140.41 security/mac_necp.c. */
++int
++mac_necp_check_client_action(proc_t proc, struct fileglob *fg, uint32_t action)
++{
++	kauth_cred_t cred;
++	int error;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	/* 21167099 - only check if we allow write */
++	if (!mac_proc_enforce) {
++		return 0;
++	}
++#endif
++
++	if (!mac_proc_check_enforce(proc)) {
++		return 0;
++	}
++
++	cred = kauth_cred_proc_ref(proc);
++	MAC_CHECK_V80(necp_check_client_action, (cred, fg, action));
++	kauth_cred_unref(&cred);
++
++	return error;
++}
++
++
++/* From pinned XNU 8020.140.41 security/mac_process.c. */
++int
++mac_proc_check_memorystatus_control(proc_t proc, uint32_t command, pid_t pid)
++{
++	kauth_cred_t cred;
++	int error;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	/* 21167099 - only check if we allow write */
++	if (!mac_proc_enforce) {
++		return 0;
++	}
++#endif
++	if (!mac_proc_check_enforce(proc)) {
++		return 0;
++	}
++
++	cred = kauth_cred_proc_ref(proc);
++	MAC_CHECK_V80(proc_check_memorystatus_control, (cred, command, pid));
++	kauth_cred_unref(&cred);
++
++	return error;
++}
+--- a/security/mac_iokit.c
++++ b/security/mac_iokit.c
+@@ -118,3 +118,14 @@
+ 	MAC_CHECK(iokit_check_hid_control, cred);
+ 	return error;
+ }
++
++
++/* From pinned XNU 8020.140.41 security/mac_iokit.c. */
++int
++mac_iokit_check_open_service(kauth_cred_t cred, io_object_t service, unsigned int user_client_type)
++{
++	int error;
++
++	MAC_CHECK_V80(iokit_check_open_service, (cred, service, user_client_type));
++	return error;
++}
+--- a/security/mac_framework.h
++++ b/security/mac_framework.h
+@@ -272,6 +272,14 @@
+ 
+ int mac_mount_check_quotactl(vfs_context_t ctx, struct mount *mp, int cmd, int id);
+ 
++int mac_necp_check_open(proc_t proc, int flags);
++
++int mac_necp_check_client_action(proc_t proc, struct fileglob *fg, uint32_t action);
++
++int mac_proc_check_memorystatus_control(proc_t proc, uint32_t command, pid_t pid);
++
++int mac_iokit_check_open_service(kauth_cred_t cred, io_object_t service, unsigned int user_client_type);
++
+ int     mac_mount_check_fsctl(vfs_context_t ctx, struct mount *mp,
+     unsigned int cmd);
+ int     mac_mount_check_getattr(vfs_context_t ctx, struct mount *mp,
+--- a/bsd/net/necp_client.c
++++ b/bsd/net/necp_client.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <string.h>
++#include <security/mac_framework.h>
+ 
+ #include <kern/thread_call.h>
+ #include <kern/zalloc.h>
+@@ -1310,7 +1311,7 @@
+ }
+ 
+ static int
+-necp_find_fd_data(int fd, struct necp_fd_data **fd_data)
++necp_find_fd_data(int fd, struct necp_fd_data **fd_data, struct fileglob **fg)
+ {
+ 	proc_t p = current_proc();
+ 	struct fileproc *fp = NULL;
+@@ -1335,6 +1336,9 @@
+ 	}
+ 
+ done:
++	if (error == 0) {
++		*fg = fp->f_fglob;
++	}
+ 	proc_fdunlock(p);
+ 	return error;
+ }
+@@ -4494,6 +4498,14 @@
+ 		}
+ 	}
+ 
++
++#if CONFIG_MACF
++	error = mac_necp_check_open(p, uap->flags);
++	if (error != 0) {
++		goto done;
++	}
++#endif
++
+ 	error = falloc(p, &fp, &fd, vfs_context_current());
+ 	if (error != 0) {
+ 		goto done;
+@@ -6143,13 +6155,21 @@
+ 	int error = 0;
+ 	int return_value = 0;
+ 	struct necp_fd_data *fd_data = NULL;
+-	error = necp_find_fd_data(uap->necp_fd, &fd_data);
++	struct fileglob *fg = NULL;
++	error = necp_find_fd_data(uap->necp_fd, &fd_data, &fg);
+ 	if (error != 0) {
+ 		NECPLOG(LOG_ERR, "necp_client_action find fd error (%d)", error);
+ 		return error;
+ 	}
+ 
+ 	u_int32_t action = uap->action;
++#if CONFIG_MACF
++	error = mac_necp_check_client_action(p, fg, action);
++	if (error != 0) {
++		file_drop(uap->necp_fd);
++		return error;
++	}
++#endif
+ 	switch (action) {
+ 	case NECP_CLIENT_ACTION_ADD: {
+ 		return_value = necp_client_add(p, fd_data, uap, retval);
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -52,6 +52,7 @@
+ #include <sys/coalition.h>
+ #include <sys/kern_event.h>
+ #include <sys/proc.h>
++#include <security/mac_framework.h>
+ #include <sys/proc_info.h>
+ #include <sys/reason.h>
+ #include <sys/signal.h>
+@@ -7496,6 +7497,13 @@
+ 		}
+ 	}
+ 
++#if CONFIG_MACF
++	error = mac_proc_check_memorystatus_control(p, args->command, args->pid);
++	if (error != 0) {
++		goto out;
++	}
++#endif
++
+ 	switch (args->command) {
+ 	case MEMORYSTATUS_CMD_GET_PRIORITY_LIST:
+ 		error = memorystatus_cmd_get_priority_list(args->pid, args->buffer, args->buffersize, ret);
+@@ -7625,6 +7633,7 @@
+ #endif /* CONFIG_JETSAM */
+ 
+ 	default:
++		error = EINVAL;
+ 		break;
+ 	}
+ 
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3950,6 +3950,12 @@
+ 		return kIOReturnBadArgument;
+ 	}
+ 
++#if CONFIG_MACF
++	if (mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
++		return kIOReturnNotPermitted;
++	}
++#endif
++
+ 	do{
+ 		if (properties) {
+ 			return kIOReturnUnsupported;

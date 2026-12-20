@@ -1,0 +1,398 @@
+--- a/security/mac_policy_v80.h
++++ b/security/mac_policy_v80.h
+@@ -134,6 +134,13 @@
+ 	mac_policy_task_flavor_v80_t flavor
+ 	);
+ 
++typedef void mpo_thread_telemetry_t(
++	struct thread *thread,
++	int err,
++	const void *data,
++	size_t length
++	);
++
+ struct mac_policy_ops_v80 {
+ 	mpo_audit_check_postselect_t *mpo_audit_check_postselect; /* 0: mpo_audit_check_postselect */
+ 	mpo_audit_check_preselect_t *mpo_audit_check_preselect; /* 1: mpo_audit_check_preselect */
+@@ -335,7 +342,7 @@
+ 	uintptr_t unsupported_slot_197; /* 197: mpo_proc_check_settid */
+ 	mpo_proc_check_memorystatus_control_t *mpo_proc_check_memorystatus_control; /* 198: mpo_proc_check_memorystatus_control */
+ 	uintptr_t unsupported_slot_199; /* 199: mpo_reserved60 */
+-	uintptr_t unsupported_slot_200; /* 200: mpo_thread_telemetry */
++	mpo_thread_telemetry_t *mpo_thread_telemetry; /* 200: mpo_thread_telemetry */
+ 	mpo_iokit_check_open_service_t *mpo_iokit_check_open_service; /* 201: mpo_iokit_check_open_service */
+ 	mpo_system_check_acct_t *mpo_system_check_acct; /* 202: mpo_system_check_acct */
+ 	mpo_system_check_audit_t *mpo_system_check_audit; /* 203: mpo_system_check_audit */
+@@ -678,7 +685,7 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_197) == 197 * sizeof(void *), "v80 slot 197");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_memorystatus_control) == 198 * sizeof(void *), "v80 slot 198");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_199) == 199 * sizeof(void *), "v80 slot 199");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_200) == 200 * sizeof(void *), "v80 slot 200");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_thread_telemetry) == 200 * sizeof(void *), "v80 slot 200");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_iokit_check_open_service) == 201 * sizeof(void *), "v80 slot 201");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_acct) == 202 * sizeof(void *), "v80 slot 202");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_system_check_audit) == 203 * sizeof(void *), "v80 slot 203");
+@@ -881,7 +888,6 @@
+ 	if (modern->unsupported_slot_196 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_197 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_199 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_200 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_304 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_311 != 0) return ENOTSUP;
+ 	bzero(legacy, sizeof(*legacy));
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -334,6 +334,31 @@
+     } \
+ } while (0)
+ 
++
++#define MAC_PERFORM_V80_ONE(operation, args) do { \
++    if (mpc->mpc_runtime_flags & MPC_RUNTIME_FLAG_RAVYN_OPS_V80) { \
++        const struct mac_policy_ops_v80 *v80 = \
++            (const struct mac_policy_ops_v80 *)(const void *)mpc->mpc_ops; \
++        if (v80->mpo_ ## operation != NULL) v80->mpo_ ## operation args; \
++    } \
++} while (0)
++
++#define MAC_PERFORM_V80(operation, args) do { \
++    struct mac_policy_conf *mpc; \
++    u_int i; \
++    for (i = 0; i < mac_policy_list.staticmax; i++) { \
++        mpc = mac_policy_list.entries[i].mpc; \
++        if (mpc != NULL) MAC_PERFORM_V80_ONE(operation, args); \
++    } \
++    if (mac_policy_list_conditional_busy() != 0) { \
++        for (; i <= mac_policy_list.maxindex; i++) { \
++            mpc = mac_policy_list.entries[i].mpc; \
++            if (mpc != NULL) MAC_PERFORM_V80_ONE(operation, args); \
++        } \
++        mac_policy_list_unbusy(); \
++    } \
++} while (0)
++
+ #define MAC_CHECK(check, args...) do {                                  \
+ 	struct mac_policy_conf *mpc;                                    \
+ 	u_int i;                                                        \
+--- a/security/mac_mach.c
++++ b/security/mac_mach.c
+@@ -37,6 +37,7 @@
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <kern/task.h>
++#include <kern/telemetry.h>
+ 
+ #include <security/mac_framework.h>
+ #include <security/mac_internal.h>
+@@ -303,3 +304,20 @@
+ 
+ 	return error;
+ }
++
++/* Explicit modern MAC telemetry, preserving the legacy user-return hooks. */
++int
++mac_schedule_telemetry(void)
++{
++#if CONFIG_TELEMETRY
++    return telemetry_macf_mark_curthread();
++#else
++    return ENOTSUP;
++#endif
++}
++
++void
++mac_thread_telemetry(struct thread *thread, int error, const void *data, size_t length)
++{
++    MAC_PERFORM_V80(thread_telemetry, (thread, error, data, length));
++}
+--- a/security/mac_mach_internal.h
++++ b/security/mac_mach_internal.h
+@@ -67,6 +67,8 @@
+ 
+ int	mac_do_machexc(int64_t code, int64_t subcode, uint32_t flags __unused);
+ int	mac_schedule_userret(void);
++int mac_schedule_telemetry(void);
++void mac_thread_telemetry(struct thread *, int, const void *, size_t);
+ 
+ #if CONFIG_MACF
+ void mac_policy_init(void);
+--- a/osfmk/kern/ast.h
++++ b/osfmk/kern/ast.h
+@@ -131,6 +131,8 @@
+ #define AST_REBALANCE           0x100000 /* thread context switched due to rebalancing */
+ #define AST_UNQUIESCE           0x200000 /* catch unquiesced processor before returning to userspace */
+ 
++#define AST_TELEMETRY_MACF      0x1000000 /* pinned modern MACF sample request */
++
+ #define AST_NONE                0x00
+ #define AST_ALL                 (~AST_NONE)
+ 
+@@ -138,7 +140,7 @@
+ #define AST_PREEMPTION  (AST_PREEMPT | AST_QUANTUM | AST_URGENT)
+ 
+ #define AST_TELEMETRY_ALL (AST_TELEMETRY_USER | AST_TELEMETRY_KERNEL | \
+-	        AST_TELEMETRY_PMI | AST_TELEMETRY_IO)
++	        AST_TELEMETRY_PMI | AST_TELEMETRY_IO | AST_TELEMETRY_MACF)
+ 
+ /* Per-thread ASTs follow the thread at context-switch time. */
+ #define AST_PER_THREAD  (AST_APC | AST_BSD | AST_MACF | AST_RESET_PCS | \
+--- a/osfmk/kern/debug.h
++++ b/osfmk/kern/debug.h
+@@ -211,6 +211,7 @@
+ 	kUserMode               = 0x4, /* interrupted usermode, or armed by usermode */
+ 	kIORecord               = 0x8,
+ 	kPMIRecord              = 0x10,
++	kMACFRecord             = 0x20,
+ };
+ 
+ /*
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -1195,6 +1195,7 @@
+ extern void act_set_astledger(thread_t thread);
+ extern void act_set_astledger_async(thread_t thread);
+ extern void act_set_io_telemetry_ast(thread_t);
++extern void act_set_macf_telemetry_ast(thread_t);
+ 
+ extern uint32_t dtrace_get_thread_predcache(thread_t);
+ extern int64_t dtrace_get_thread_vtime(thread_t);
+--- a/osfmk/kern/thread_act.c
++++ b/osfmk/kern/thread_act.c
+@@ -1206,3 +1206,9 @@
+ {
+ 	act_set_ast(thread, AST_TELEMETRY_IO);
+ }
++
++void
++act_set_macf_telemetry_ast(thread_t thread)
++{
++	act_set_ast(thread, AST_TELEMETRY_MACF);
++}
+--- a/osfmk/kern/telemetry.h
++++ b/osfmk/kern/telemetry.h
+@@ -52,6 +52,7 @@
+ extern volatile boolean_t telemetry_needs_record;
+ 
+ extern void telemetry_init(void);
++extern int telemetry_macf_mark_curthread(void);
+ 
+ extern void compute_telemetry(void *);
+ 
+--- a/osfmk/kern/telemetry.c
++++ b/osfmk/kern/telemetry.c
+@@ -55,6 +55,8 @@
+ #include <kern/monotonic.h>
+ 
+ #include <sys/kdebug.h>
++#include <sys/errno.h>
++#include <security/mac_mach_internal.h>
+ #include <uuid/uuid.h>
+ #include <kdp/kdp_dyld.h>
+ 
+@@ -77,6 +79,7 @@
+ };
+ 
+ void telemetry_take_sample(thread_t thread, uint8_t microsnapshot_flags, struct micro_snapshot_buffer * current_buffer);
++static void telemetry_take_sample_internal(thread_t, uint8_t, struct micro_snapshot_buffer *, bool);
+ int telemetry_buffer_gather(user_addr_t buffer, uint32_t *length, boolean_t mark, struct micro_snapshot_buffer * current_buffer);
+ 
+ #define TELEMETRY_DEFAULT_SAMPLE_RATE (1) /* 1 sample every 1 second */
+@@ -119,6 +122,8 @@
+ lck_grp_t telemetry_lck_grp;
+ lck_mtx_t telemetry_mtx;
+ lck_mtx_t telemetry_pmi_mtx;
++static lck_mtx_t telemetry_macf_mtx;
++static struct micro_snapshot_buffer telemetry_macf_buffer;
+ 
+ #define TELEMETRY_LOCK() do { lck_mtx_lock(&telemetry_mtx); } while (0)
+ #define TELEMETRY_TRY_SPIN_LOCK() lck_mtx_try_lock_spin(&telemetry_mtx)
+@@ -127,6 +132,44 @@
+ #define TELEMETRY_PMI_LOCK() do { lck_mtx_lock(&telemetry_pmi_mtx); } while (0)
+ #define TELEMETRY_PMI_UNLOCK() do { lck_mtx_unlock(&telemetry_pmi_mtx); } while (0)
+ 
++
++static void
++telemetry_macf_error(thread_t thread, bool macf, int error)
++{
++#if CONFIG_MACF
++    if (macf) mac_thread_telemetry(thread, error, NULL, 0);
++#else
++    (void)thread; (void)macf; (void)error;
++#endif
++}
++
++int
++telemetry_macf_mark_curthread(void)
++{
++#if CONFIG_MACF
++    thread_t thread = current_thread();
++    if (thread->task == kernel_task) return EINVAL;
++    lck_mtx_lock(&telemetry_macf_mtx);
++    if (telemetry_macf_buffer.buffer == 0) {
++        vm_offset_t address = 0;
++        kern_return_t kr = kmem_alloc(kernel_map, &address,
++            TELEMETRY_DEFAULT_BUFFER_SIZE, VM_KERN_MEMORY_SECURITY);
++        if (kr != KERN_SUCCESS) {
++            lck_mtx_unlock(&telemetry_macf_mtx);
++            return ENOMEM;
++        }
++        bzero((void *)address, TELEMETRY_DEFAULT_BUFFER_SIZE);
++        telemetry_macf_buffer.buffer = address;
++        telemetry_macf_buffer.size = TELEMETRY_DEFAULT_BUFFER_SIZE;
++    }
++    lck_mtx_unlock(&telemetry_macf_mtx);
++    act_set_macf_telemetry_ast(thread);
++    return 0;
++#else
++    return ENOTSUP;
++#endif
++}
++
+ void
+ telemetry_init(void)
+ {
+@@ -136,6 +179,7 @@
+ 	lck_grp_init(&telemetry_lck_grp, "telemetry group", LCK_GRP_ATTR_NULL);
+ 	lck_mtx_init(&telemetry_mtx, &telemetry_lck_grp, LCK_ATTR_NULL);
+ 	lck_mtx_init(&telemetry_pmi_mtx, &telemetry_lck_grp, LCK_ATTR_NULL);
++	lck_mtx_init(&telemetry_macf_mtx, &telemetry_lck_grp, LCK_ATTR_NULL);
+ 
+ 	if (!PE_parse_boot_argn("telemetry_buffer_size", &telemetry_buffer.size, sizeof(telemetry_buffer.size))) {
+ 		telemetry_buffer.size = TELEMETRY_DEFAULT_BUFFER_SIZE;
+@@ -443,11 +487,27 @@
+ 
+ 	uint8_t microsnapshot_flags = record_type | user_telemetry;
+ 
+-	telemetry_take_sample(thread, microsnapshot_flags, &telemetry_buffer);
++#if CONFIG_MACF
++    if (reasons & AST_TELEMETRY_MACF) {
++        telemetry_take_sample_internal(thread, microsnapshot_flags | kMACFRecord,
++            &telemetry_macf_buffer, true);
++    }
++#endif
++    if (reasons & (AST_TELEMETRY_IO | AST_TELEMETRY_USER |
++        AST_TELEMETRY_KERNEL | AST_TELEMETRY_PMI)) {
++        telemetry_take_sample(thread, microsnapshot_flags, &telemetry_buffer);
++    }
+ }
+ 
+ void
+-telemetry_take_sample(thread_t thread, uint8_t microsnapshot_flags, struct micro_snapshot_buffer * current_buffer)
++telemetry_take_sample(thread_t thread, uint8_t microsnapshot_flags, struct micro_snapshot_buffer *current_buffer)
++{
++    telemetry_take_sample_internal(thread, microsnapshot_flags, current_buffer, false);
++}
++
++static void
++telemetry_take_sample_internal(thread_t thread, uint8_t microsnapshot_flags,
++    struct micro_snapshot_buffer *current_buffer, bool macf)
+ {
+ 	task_t task;
+ 	void *p;
+@@ -461,6 +521,7 @@
+ 	uint32_t current_record_start;
+ 	uint32_t tmp = 0;
+ 	boolean_t notify = FALSE;
++	bool record_complete = false;
+ 
+ 	if (thread == THREAD_NULL) {
+ 		return;
+@@ -468,6 +529,7 @@
+ 
+ 	task = thread->task;
+ 	if ((task == TASK_NULL) || (task == kernel_task) || task_did_exec(task) || task_is_exec_copy(task)) {
++		telemetry_macf_error(thread, macf, EBUSY);
+ 		return;
+ 	}
+ 
+@@ -484,12 +546,30 @@
+ 	 * copies from userland here, before taking the lock.
+ 	 */
+ 
+-	uintptr_t frames[128];
++	uintptr_t frames_stack[128];
++	uintptr_t *frames = frames_stack;
++	size_t frame_capacity = 128;
++	bool frames_allocated = false, truncated = false;
+ 	bool user64_regs = false;
+ 	int bterror = 0;
+-	btcount = backtrace_user(frames,
+-	    sizeof(frames) / sizeof(frames[0]), &bterror, &user64_regs, NULL);
++	btcount = backtrace_user(frames, frame_capacity, &bterror,
++	    &user64_regs, macf ? &truncated : NULL);
++	/* The old walker has no continuation address. Rewalk the stable current
++	 * user stack with a larger bounded buffer, rather than dropping tail frames. */
++	while (macf && truncated && bterror == 0 && frame_capacity < 1280) {
++		if (frames_allocated) kfree(frames, frame_capacity * sizeof(*frames));
++		frame_capacity += 128;
++		frames = kalloc(frame_capacity * sizeof(*frames));
++		frames_allocated = frames != NULL;
++		if (frames == NULL) { bterror = ENOMEM; break; }
++		truncated = false;
++		btcount = backtrace_user(frames, frame_capacity, &bterror,
++		    &user64_regs, &truncated);
++	}
++	if (macf && truncated && bterror == 0) bterror = EOVERFLOW;
+ 	if (bterror != 0) {
++		if (frames_allocated) kfree(frames, frame_capacity * sizeof(*frames));
++		telemetry_macf_error(thread, macf, bterror);
+ 		return;
+ 	}
+ 	bool user64_va = task_has_64Bit_addr(task);
+@@ -566,6 +646,8 @@
+ 
+ 	if (uuid_info_count > 0) {
+ 		if ((uuid_info_array = (char *)kalloc(uuid_info_array_size)) == NULL) {
++			if (frames_allocated) kfree(frames, frame_capacity * sizeof(*frames));
++			telemetry_macf_error(thread, macf, ENOMEM);
+ 			return;
+ 		}
+ 
+@@ -601,7 +683,7 @@
+ 
+ 	clock_get_calendar_microtime(&secs, &usecs);
+ 
+-	TELEMETRY_LOCK();
++	if (macf) lck_mtx_lock(&telemetry_macf_mtx); else TELEMETRY_LOCK();
+ 
+ 	/*
+ 	 * If our buffer is not backed by anything,
+@@ -858,8 +940,20 @@
+ 		}
+ 	}
+ 
++	record_complete = true;
+ cancel_sample:
+-	TELEMETRY_UNLOCK();
++#if CONFIG_MACF
++	if (macf) {
++		if (record_complete) {
++			mac_thread_telemetry(thread, 0,
++			    (const void *)(current_buffer->buffer + current_record_start),
++			    current_buffer->current_position - current_record_start);
++		} else {
++			mac_thread_telemetry(thread, ENOSPC, NULL, 0);
++		}
++	}
++#endif
++	if (macf) lck_mtx_unlock(&telemetry_macf_mtx); else TELEMETRY_UNLOCK();
+ 
+ 	KDBG(MACHDBG_CODE(DBG_MACH_STACKSHOT, MICROSTACKSHOT_RECORD) | DBG_FUNC_END,
+ 	    notify, telemetry_bytes_since_last_mark,
+@@ -872,6 +966,7 @@
+ 	if (uuid_info_array != NULL) {
+ 		kfree(uuid_info_array, uuid_info_array_size);
+ 	}
++	if (frames_allocated) kfree(frames, frame_capacity * sizeof(*frames));
+ }
+ 
+ #if TELEMETRY_DEBUG
+--- a/config/MACFramework.exports
++++ b/config/MACFramework.exports
+@@ -1,5 +1,6 @@
+ _mac_policy_register
+ _mac_policy_register_v80
++_mac_schedule_telemetry
+ _mac_policy_unregister
+ _mac_vnop_getxattr
+ _mac_vnop_setxattr

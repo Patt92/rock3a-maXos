@@ -1,0 +1,172 @@
+--- kcdata.py.original
++++ kcdata.py.python314
+@@ -1,9 +1,11 @@
+ #!/usr/bin/env python
+ import sys
++long = int
++xrange = range
++basestring = (str, bytes)
+ import struct
+ import mmap
+ import json
+-import cgitb
+ import copy
+ import re
+ import base64
+@@ -149,7 +151,7 @@
+     'KCDATA_BUFFER_BEGIN_OS_REASON':       0x53A20900,
+     'KCDATA_BUFFER_BEGIN_XNUPOST_CONFIG':  0x1E21C09F
+ }
+-kcdata_type_def_rev = dict((v, k) for k, v in kcdata_type_def.iteritems())
++kcdata_type_def_rev = dict((v, k) for k, v in kcdata_type_def.items())
+ 
+ KNOWN_TYPES_COLLECTION = {}
+ 
+@@ -203,7 +205,7 @@
+     @staticmethod
+     def FromBinaryTypeData(byte_data):
+         (st_flag, st_type, st_offset, st_size, st_name) = struct.unpack_from('=BBHI32s', byte_data)
+-        st_name = st_name.rstrip('\x00')
++        st_name = st_name.rstrip(b'\x00').decode('utf-8', 'replace')
+         return KCSubTypeElement(st_name, st_type, st_size, st_offset, st_flag)
+ 
+     @staticmethod
+@@ -231,14 +233,15 @@
+         return self.totalsize
+ 
+     def GetValueAsString(self, base_data, array_pos=0):
+-        return str(self.GetValue(base_data, array_pos))
++        value = self.GetValue(base_data, array_pos)
++        return value.decode('utf-8', 'replace') if isinstance(value, bytes) else str(value)
+ 
+     def GetValue(self, base_data, array_pos=0):
+         return struct.unpack_from(self.unpack_fmt, base_data[self.offset + (array_pos * self.size):])[0]
+ 
+     @staticmethod
+     def _get_naked_element_value(elementValue, elementName):
+-        return json.dumps(elementValue)
++        return json.dumps(elementValue.decode('utf-8', 'replace') if isinstance(elementValue, bytes) else elementValue)
+ 
+     def __str__(self):
+         if self.is_array_type:
+@@ -267,8 +270,8 @@
+             return json.dumps(''.join(str_arr))
+ 
+         count = self.count
+-        if count > len(base_data)/self.size:
+-            count = len(base_data)/self.size
++        if count > len(base_data)//self.size:
++            count = len(base_data)//self.size
+ 
+         o = '[' + ','.join([self.GetValueAsString(base_data, i) for i in range(count)]) + ']'
+ 
+@@ -372,7 +375,7 @@
+     return ret
+ 
+ 
+-LEGAL_OLD_STYLE_ARRAY_TYPES = map(GetTypeForName, LEGAL_OLD_STYLE_ARRAY_TYPE_NAMES)
++LEGAL_OLD_STYLE_ARRAY_TYPES = tuple(map(GetTypeForName, LEGAL_OLD_STYLE_ARRAY_TYPE_NAMES))
+ 
+ kcdata_type_def_rev[GetTypeForName('KCDATA_BUFFER_BEGIN_STACKSHOT')] = 'kcdata_stackshot'
+ kcdata_type_def_rev[GetTypeForName('KCDATA_BUFFER_BEGIN_DELTA_STACKSHOT')] = 'kcdata_delta_stackshot'
+@@ -491,21 +494,21 @@
+         elif self.i_type == GetTypeForName('KCDATA_TYPE_UINT32_DESC'):
+             self.is_naked_type = True
+             u_d = struct.unpack_from('32sI', self.i_data)
+-            self.i_name = u_d[0].strip(chr(0))
++            self.i_name = u_d[0].strip(b'\x00').decode('utf-8', 'replace')
+             self.obj = u_d[1]
+             logging.info("0x%08x: %s%s" % (self.offset, INDENT(), self.i_name))
+ 
+         elif self.i_type == GetTypeForName('KCDATA_TYPE_UINT64_DESC'):
+             self.is_naked_type = True
+             u_d = struct.unpack_from('32sQ', self.i_data)
+-            self.i_name = u_d[0].strip(chr(0))
++            self.i_name = u_d[0].strip(b'\x00').decode('utf-8', 'replace')
+             self.obj = u_d[1]
+             logging.info("0x%08x: %s%s" % (self.offset, INDENT(), self.i_name))
+ 
+         elif self.i_type == GetTypeForName('KCDATA_TYPE_TYPEDEFINITION'):
+             self.is_naked_type = True
+             u_d = struct.unpack_from('II32s', self.i_data)
+-            self.obj['name'] = u_d[2].split(chr(0))[0]
++            self.obj['name'] = u_d[2].split(b'\x00')[0].decode('utf-8', 'replace')
+             self.i_name = "typedef[%s]" % self.obj['name']
+             self.obj['typeID'] = u_d[0]
+             self.obj['numOfFields'] = u_d[1]
+@@ -543,7 +546,7 @@
+             self.is_array_type = True
+             e_t = (self.i_flags >> 32) & 0xffffffff
+             e_c = self.i_flags & 0xffffffff
+-            e_s = (self.i_size - (self.i_type & 0xf)) / e_c if e_c != 0 else None
++            e_s = (self.i_size - (self.i_type & 0xf)) // e_c if e_c != 0 else None
+             self.obj['typeID'] = e_t
+             self.i_name = GetTypeNameForKey(e_t)
+             self.i_type = e_t
+@@ -560,7 +563,7 @@
+             logging.info("0x%08x: %sNESTED_KCDATA" % (self.offset, INDENT()))
+             with INDENT.indent():
+                 nested_iterator = kcdata_item_iterator(self.i_data[:self.i_size])
+-                nested_buffer = KCObject.FromKCItem(nested_iterator.next())
++                nested_buffer = KCObject.FromKCItem(next(nested_iterator))
+                 if not isinstance(nested_buffer, KCBufferObject):
+                     raise Exception("nested buffer isn't a KCBufferObject")
+                 nested_buffer.ReadItems(nested_iterator)
+@@ -707,7 +710,7 @@
+ def _get_data_element(elementValues):
+     return json.dumps(elementValues[-1])
+ 
+-KNOWN_TOPLEVEL_CONTAINER_TYPES = map(GetTypeForName, ('KCDATA_BUFFER_BEGIN_CRASHINFO', 'KCDATA_BUFFER_BEGIN_STACKSHOT', 'KCDATA_BUFFER_BEGIN_DELTA_STACKSHOT', 'KCDATA_BUFFER_BEGIN_OS_REASON','KCDATA_BUFFER_BEGIN_XNUPOST_CONFIG'))
++KNOWN_TOPLEVEL_CONTAINER_TYPES = tuple(map(GetTypeForName, ('KCDATA_BUFFER_BEGIN_CRASHINFO', 'KCDATA_BUFFER_BEGIN_STACKSHOT', 'KCDATA_BUFFER_BEGIN_DELTA_STACKSHOT', 'KCDATA_BUFFER_BEGIN_OS_REASON','KCDATA_BUFFER_BEGIN_XNUPOST_CONFIG')))
+ 
+ KNOWN_TYPES_COLLECTION[GetTypeForName('KCDATA_TYPE_UINT32_DESC')] = KCTypeDescription(GetTypeForName('KCDATA_TYPE_UINT32_DESC'), (
+     KCSubTypeElement('desc', KCSUBTYPE_TYPE.KC_ST_CHAR, KCSubTypeElement.GetSizeForArray(32, 1), 0, 1),
+@@ -1503,7 +1506,7 @@
+         kl_infos = ssplist["0"].get("dyld_load_info", [])
+         for dlinfo in kl_infos:
+             kern_load_info.append([format_uuid(dlinfo['imageUUID']), dlinfo['imageLoadAddress'], "K"])
+-    for pid,piddata in ssplist.iteritems():
++    for pid,piddata in ssplist.items():
+         processByPid[str(pid)] = {}
+         tsnap = processByPid[str(pid)]
+         pr_lib_dsc = dsc_common
+@@ -1559,7 +1562,7 @@
+         tsnap["threadById"] = {}
+         threadByID = tsnap["threadById"]
+         thlist = piddata.get('thread_snapshots', {})
+-        for tid,thdata in thlist.iteritems():
++        for tid,thdata in thlist.items():
+             threadByID[str(tid)] = {}
+             thsnap = threadByID[str(tid)]
+             if "thread_snapshot" not in thdata:
+@@ -1680,10 +1683,10 @@
+ def iterate_kcdatas(kcdata_file):
+     with data_from_stream(kcdata_file) as data:
+         iterator = kcdata_item_iterator(data)
+-        kcdata_buffer = KCObject.FromKCItem(iterator.next())
++        kcdata_buffer = KCObject.FromKCItem(next(iterator))
+         if not isinstance(kcdata_buffer, KCBufferObject):
+             iterator = kcdata_item_iterator(data[16:])
+-            kcdata_buffer = KCObject.FromKCItem(iterator.next())
++            kcdata_buffer = KCObject.FromKCItem(next(iterator))
+         if not isinstance(kcdata_buffer, KCBufferObject):
+             try:
+                 decoded = base64.b64decode(data)
+@@ -1691,7 +1694,7 @@
+                 pass
+             else:
+                 iterator = kcdata_item_iterator(decoded)
+-                kcdata_buffer = KCObject.FromKCItem(iterator.next())
++                kcdata_buffer = KCObject.FromKCItem(next(iterator))
+         if not isinstance(kcdata_buffer, KCBufferObject):
+             import gzip
+             from io import BytesIO
+@@ -1701,7 +1704,7 @@
+                 pass
+             else:
+                 iterator = kcdata_item_iterator(decompressed)
+-                kcdata_buffer = KCObject.FromKCItem(iterator.next())
++                kcdata_buffer = KCObject.FromKCItem(next(iterator))
+         if not isinstance(kcdata_buffer, KCBufferObject):
+             raise Exception("unknown file type")
+ 

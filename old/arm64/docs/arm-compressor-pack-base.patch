@@ -1,0 +1,22 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/vm_compressor-before-arm-pack-base.c	2026-10-18 04:03:40.926457473 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/vm/vm_compressor.c	2026-10-28 15:49:23.996435818 -0500
+@@ -185,8 +185,17 @@
+ 
+ 
+ 
+-#define C_SLOT_PACK_PTR(ptr)            (((uintptr_t)ptr - (uintptr_t) KERNEL_PMAP_HEAP_RANGE_START) >> 2)
+-#define C_SLOT_UNPACK_PTR(cslot)        ((uintptr_t)(cslot->c_packed_ptr << 2) + (uintptr_t) KERNEL_PMAP_HEAP_RANGE_START)
++/* BCM2837 uses 4 KiB bootstrap tables with a 16 KiB VM page size.
++ * Its zone map starts at VM_MIN_KERNEL_ADDRESS, below low globals. Use
++ * the actual zone-map base for this zone-only offset encoding. The existing
++ * startup round-trip checks validate both ends of the representable range. */
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++#define C_SLOT_POINTER_BASE ((uintptr_t)zone_map_min_address)
++#else
++#define C_SLOT_POINTER_BASE ((uintptr_t)KERNEL_PMAP_HEAP_RANGE_START)
++#endif
++#define C_SLOT_PACK_PTR(ptr)            (((uintptr_t)ptr - C_SLOT_POINTER_BASE) >> 2)
++#define C_SLOT_UNPACK_PTR(cslot)        ((uintptr_t)(cslot->c_packed_ptr << 2) + C_SLOT_POINTER_BASE)
+ 
+ 
+ uint32_t        c_segment_count = 0;

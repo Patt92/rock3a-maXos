@@ -1,0 +1,147 @@
+--- a/Kernel/xnu/bsd/kern/kern_ravyn_rootless.c
++++ b/Kernel/xnu/bsd/kern/kern_ravyn_rootless.c
+@@ -1,8 +1,9 @@
+ /*
+  * Narrow, opt-in compatibility for Big Sur's rootless task-access query.
+  * This is not a replacement for Apple's Sandbox policy. It implements only
+- * the file-write-data denial query used by rootless_check_trusted_fd(), and
+- * backs a positive answer with vnode write denial for SF_RESTRICTED files.
++ * the file-write-data denial query used by rootless_check_trusted_fd(), backed
++ * by vnode write denial for SF_RESTRICTED files, and root-only process-info
++ * inspection used by launchd. Every other Sandbox operation stays unsupported.
+  */
+ 
+ #include <sys/param.h>
+@@ -10,11 +11,14 @@
+ #include <sys/errno.h>
+ #include <sys/file_internal.h>
+ #include <sys/proc.h>
++#include <sys/proc_info.h>
++#include <sys/kauth.h>
+ #include <sys/stat.h>
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/csr.h>
+ #include <security/mac_policy.h>
++#include <security/mac_framework.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/section_keywords.h>
+ 
+@@ -23,6 +27,7 @@
+ #define RAVYN_ROOTLESS_QUERY_SELECTOR 2
+ #define RAVYN_ROOTLESS_QUERY_FILTER   0xf0ULL
+ #define RAVYN_ROOTLESS_QUERY_FLAGS    0x20000005ULL
++#define RAVYN_AUDIT_QUERY_FLAGS       0x40000000ULL
+ 
+ /* Layout recovered from Big Sur 11.6's rootless_check_trusted_fd helper. */
+ struct ravyn_rootless_query {
+@@ -66,6 +71,60 @@
+ 	return 0;
+ }
+ 
++/*
++ * Big Sur's audit-token query carries a subject PID plus its exec generation.
++ * A process may ask about itself; only launchd may broker a query for another
++ * subject. Evaluate kernel credentials and MAC proc-info policy, never claimed
++ * audit-token UIDs or an executable name. This limited policy grants only root
++ * read-only process inspection; it does not load or claim Sandbox profiles.
++ */
++static int
++ravyn_process_info_query(struct proc *p, struct ravyn_rootless_query *query)
++{
++	proc_t subject;
++	kauth_cred_t cred;
++	uint64_t denied = 1;
++	unsigned int i;
++	int error = 0;
++
++	if (query->filter != 0 || query->fd != 0 ||
++	    query->flags != RAVYN_AUDIT_QUERY_FLAGS) {
++		return ENOPOLICY;
++	}
++	if (query->pid == 0 || query->pid > INT_MAX ||
++	    query->reserved[0] == 0 || query->reserved[0] > UINT32_MAX) {
++		return EINVAL;
++	}
++	for (i = 1; i < sizeof(query->reserved) / sizeof(query->reserved[0]); i++) {
++		if (query->reserved[i] != 0) {
++			return ENOPOLICY;
++		}
++	}
++	if (query->pid != (uint64_t)proc_pid(p) && proc_pid(p) != 1) {
++		return EPERM;
++	}
++	subject = proc_find((int)query->pid);
++	if (subject == PROC_NULL) {
++		return ESRCH;
++	}
++	if ((uint32_t)proc_pidversion(subject) != (uint32_t)query->reserved[0]) {
++		proc_rele(subject);
++		return ESRCH;
++	}
++	cred = kauth_cred_proc_ref(subject);
++	if (kauth_cred_issuser(cred)) {
++		/* Preserve the existing MAC authorization for inspecting the broker. */
++		error = mac_proc_check_proc_info(subject, p,
++		    PROC_INFO_CALL_PIDINFO, PROC_PIDTBSDINFO);
++		if (error == 0) {
++			denied = 0;
++		}
++	}
++	kauth_cred_unref(&cred);
++	proc_rele(subject);
++	return copyout(&denied, (user_addr_t)query->result, sizeof(denied));
++}
++
+ static int
+ ravyn_rootless_policy_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -93,6 +152,18 @@
+ 	if (p == NULL) {
+ 		return ENOPOLICY;
+ 	}
++	if (query.result == 0 || query.operation == 0) {
++		return EINVAL;
++	}
++	error = copyinstr((user_addr_t)query.operation, operation,
++	    sizeof(operation), &copied);
++	if (error != 0) {
++		return error;
++	}
++	if (copied == sizeof("process-info-pidinfo") &&
++	    strcmp(operation, "process-info-pidinfo") == 0) {
++		return ravyn_process_info_query(p, &query);
++	}
+ 	if (query.pid != 1 || query.filter != RAVYN_ROOTLESS_QUERY_FILTER ||
+ 	    query.flags != RAVYN_ROOTLESS_QUERY_FLAGS) {
+ 		return ENOPOLICY;
+@@ -105,11 +176,6 @@
+ 			return ENOPOLICY;
+ 		}
+ 	}
+-	error = copyinstr((user_addr_t)query.operation, operation,
+-	    sizeof(operation), &copied);
+-	if (error != 0) {
+-		return error;
+-	}
+ 	if (copied != sizeof("file-write-data") ||
+ 	    strcmp(operation, "file-write-data") != 0) {
+ 		return ENOPOLICY;
+@@ -165,7 +231,7 @@
+ 
+ static SECURITY_READ_ONLY_LATE(struct mac_policy_conf) ravyn_rootless_conf = {
+ 	.mpc_name = "Sandbox",
+-	.mpc_fullname = "RavynOS rootless write-data compatibility",
++	.mpc_fullname = "RavynOS restricted-file and root process-info compatibility",
+ 	.mpc_field_off = NULL,
+ 	.mpc_labelnames = NULL,
+ 	.mpc_labelname_count = 0,
+@@ -191,7 +257,7 @@
+ 		printf("ravyn_rootless_compat: Sandbox policy registration failed (%d)\n", error);
+ 		return;
+ 	}
+-	printf("ravyn_rootless_compat: registered Sandbox file-write-data compatibility policy\n");
++	printf("ravyn_rootless_compat: registered Sandbox restricted-file and root process-info compatibility policy\n");
+ }
+ 
+ #endif /* CONFIG_MACF */

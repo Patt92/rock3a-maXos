@@ -1,0 +1,236 @@
+diff --git a/Kernel/xnu/bsd/dev/arm/munge.c b/Kernel/xnu/bsd/dev/arm/munge.c
+index 094970e28..f7c8f7ad1 100644
+--- a/Kernel/xnu/bsd/dev/arm/munge.c
++++ b/Kernel/xnu/bsd/dev/arm/munge.c
+@@ -508,6 +508,23 @@ munge_wwwwwl(const void *regs, void *args)
+ 	}
+ }
+ 
++int
++munge_wwwwllww(const void *regs, void *args)
++{
++	if (REGS_TO_STYLE(regs) == kDirect) {
++		return marshal_no_pad(regs, args, 10);
++	} else {
++		DECLARE_AND_CAST(regs, args, ss, uu_args);
++		int error = munge_wwwwl(regs, args); // wwwwl
++		if (error) {
++			return error;
++		}
++		return copyin(ss->sp + ARG_SP_BYTE_OFFSET, // lww
++		           uu_args + 6, 4 * sizeof(uint32_t));
++	}
++}
++
++
+ int
+ munge_wwwwwlww(const void *regs, void *args)
+ {
+diff --git a/Kernel/xnu/bsd/dev/munge.c b/Kernel/xnu/bsd/dev/munge.c
+index 7d2433cd1..0734733cc 100644
+--- a/Kernel/xnu/bsd/dev/munge.c
++++ b/Kernel/xnu/bsd/dev/munge.c
+@@ -353,6 +353,23 @@ munge_wwwwwl(void *args)
+ 	out_args[0] = in_args[0];
+ }
+ 
++void
++munge_wwwwllww(void *args)
++{
++	volatile uint64_t *out_args = (volatile uint64_t*)args;
++	volatile uint32_t *in_args = (volatile uint32_t*)args;
++
++	out_args[7] = in_args[9];
++	out_args[6] = in_args[8];
++	out_args[5] = *(volatile uint64_t*)&in_args[6];
++	out_args[4] = *(volatile uint64_t*)&in_args[4];
++	out_args[3] = in_args[3];
++	out_args[2] = in_args[2];
++	out_args[1] = in_args[1];
++	out_args[0] = in_args[0];
++}
++
++
+ void
+ munge_wwwwwlww(void *args)
+ {
+diff --git a/Kernel/xnu/bsd/kern/proc_info.c b/Kernel/xnu/bsd/kern/proc_info.c
+index d4bc5e794..123d3488e 100644
+--- a/Kernel/xnu/bsd/kern/proc_info.c
++++ b/Kernel/xnu/bsd/kern/proc_info.c
+@@ -109,6 +109,8 @@ uint64_t get_dispatchqueue_serialno_offset_from_proc(void *);
+ uint64_t get_dispatchqueue_label_offset_from_proc(void *p);
+ uint64_t get_return_to_kernel_offset_from_proc(void *p);
+ int proc_info_internal(int callnum, int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t * retval);
++static int proc_info_internal_extended(int callnum, int pid, uint32_t flags, uint64_t ext_id, int flavor, uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t *retval);
++static int proc_pidinfo_extended(int pid, uint32_t flags, uint64_t ext_id, int flavor, uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t *retval);
+ 
+ /*
+  * TODO: Replace the noinline attribute below.  Currently, it serves
+@@ -262,14 +264,32 @@ proc_info(__unused struct proc *p, struct proc_info_args * uap, int32_t *retval)
+ 
+ 
+ int
+-proc_info_internal(int callnum, int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  buffersize, int32_t * retval)
++proc_info_extended_id(__unused struct proc *p, struct proc_info_extended_id_args *uap, int32_t *retval)
++{
++	if ((uap->flags & (PIF_COMPARE_IDVERSION | PIF_COMPARE_UNIQUEID)) ==
++	    (PIF_COMPARE_IDVERSION | PIF_COMPARE_UNIQUEID)) {
++		return EINVAL;
++	}
++	return proc_info_internal_extended(uap->callnum, uap->pid, uap->flags,
++	           uap->ext_id, uap->flavor, uap->arg, uap->buffer, uap->buffersize, retval);
++}
++
++int
++proc_info_internal(int callnum, int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t *retval)
++{
++	return proc_info_internal_extended(callnum, pid, 0, 0, flavor, arg, buffer, buffersize, retval);
++}
++
++static int
++proc_info_internal_extended(int callnum, int pid, uint32_t flags, uint64_t ext_id,
++    int flavor, uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t *retval)
+ {
+ 	switch (callnum) {
+ 	case PROC_INFO_CALL_LISTPIDS:
+ 		/* pid contains type and flavor contains typeinfo */
+ 		return proc_listpids(pid, flavor, buffer, buffersize, retval);
+ 	case PROC_INFO_CALL_PIDINFO:
+-		return proc_pidinfo(pid, flavor, arg, buffer, buffersize, retval);
++		return proc_pidinfo_extended(pid, flags, ext_id, flavor, arg, buffer, buffersize, retval);
+ 	case PROC_INFO_CALL_PIDFDINFO:
+ 		return proc_pidfdinfo(pid, flavor, (int)arg, buffer, buffersize, retval);
+ 	case PROC_INFO_CALL_KERNMSGBUF:
+@@ -1379,6 +1399,7 @@ proc_piduniqidentifierinfo(proc_t p, struct proc_uniqidentifierinfo *p_uniqidinf
+ 	p_uniqidinfo->p_uniqueid = proc_uniqueid(p);
+ 	proc_getexecutableuuid(p, (unsigned char *)&p_uniqidinfo->p_uuid, sizeof(p_uniqidinfo->p_uuid));
+ 	p_uniqidinfo->p_puniqueid = proc_puniqueid(p);
++	p_uniqidinfo->p_idversion = proc_pidversion(p);
+ 	p_uniqidinfo->p_reserve2 = 0;
+ 	p_uniqidinfo->p_reserve3 = 0;
+ 	p_uniqidinfo->p_reserve4 = 0;
+@@ -1841,7 +1862,14 @@ out:
+ 
+ 
+ int
+-proc_pidinfo(int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  buffersize, int32_t * retval)
++proc_pidinfo(int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t *retval)
++{
++	return proc_pidinfo_extended(pid, 0, 0, flavor, arg, buffer, buffersize, retval);
++}
++
++static int
++proc_pidinfo_extended(int pid, uint32_t flags, uint64_t ext_id, int flavor,
++    uint64_t arg, user_addr_t buffer, uint32_t buffersize, int32_t *retval)
+ {
+ 	struct proc * p = PROC_NULL;
+ 	int error = ENOTSUP;
+@@ -2009,6 +2037,16 @@ proc_pidinfo(int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  bu
+ 		gotref = 1;
+ 	}
+ 
++	/* Check identity while holding the same proc reference used by the query. */
++	if ((flags & PIF_COMPARE_IDVERSION) && ext_id != (uint64_t)proc_pidversion(p)) {
++		error = ESRCH;
++		goto out;
++	}
++	if ((flags & PIF_COMPARE_UNIQUEID) && ext_id != proc_uniqueid(p)) {
++		error = ESRCH;
++		goto out;
++	}
++
+ 	/* Certain operations don't require privileges */
+ 	switch (flavor) {
+ 	case PROC_PIDT_SHORTBSDINFO:
+diff --git a/Kernel/xnu/bsd/kern/subr_xxx.c b/Kernel/xnu/bsd/kern/subr_xxx.c
+index c3f69f22f..b0863e4f2 100644
+--- a/Kernel/xnu/bsd/kern/subr_xxx.c
++++ b/Kernel/xnu/bsd/kern/subr_xxx.c
+@@ -72,6 +72,10 @@
+ 
+ #include <sys/signalvar.h>              /* for psignal() */
+ #include <kern/debug.h>
++#include <kern/thread.h>
++#include <sys/user.h>
++#include <sys/bsdtask_info.h>
++#include <libkern/OSAtomic.h>
+ 
+ #if DEVELOPMENT || DEBUG
+ bool send_sigsys = true;
+@@ -182,6 +186,11 @@ nullsys(void)
+ int
+ nosys(__unused struct proc *p, __unused struct nosys_args *args, __unused int32_t *retval)
+ {
++	static volatile int32_t diagnostic_count;
++	if (OSIncrementAtomic(&diagnostic_count) < 64) {
++		struct uthread *ut = get_bsdthread_info(current_thread());
++		printf("RAVYN-NOSYS pid=%d name=%s syscall=%u\n", p->p_pid, p->p_comm, ut->syscall_code);
++	}
+ 	if (send_sigsys) {
+ 		psignal_uthread(current_thread(), SIGSYS);
+ 	}
+diff --git a/Kernel/xnu/bsd/kern/syscalls.master b/Kernel/xnu/bsd/kern/syscalls.master
+index 240bae020..c560a7edf 100644
+--- a/Kernel/xnu/bsd/kern/syscalls.master
++++ b/Kernel/xnu/bsd/kern/syscalls.master
+@@ -850,3 +850,15 @@
+ #endif // CONFIG_COALITIONS
+ 533     AUE_NULL        ALL     { int log_data(unsigned int tag, unsigned int flags, void *buffer, unsigned int size) NO_SYSCALL_STUB; }
+ 534 AUE_NULL	ALL	{ uint64_t memorystatus_available_memory(void) NO_SYSCALL_STUB; }
++535 AUE_NULL ALL { int enosys(void); }
++536 AUE_NULL ALL { int shared_region_map_and_slide_2_np(uint32_t files_count, const struct shared_file_np *files, uint32_t mappings_count, const struct shared_file_mapping_slide_np *mappings) NO_SYSCALL_STUB; }
++
++537 AUE_NULL ALL { int nosys(void); }
++538 AUE_NULL ALL { int nosys(void); }
++539 AUE_NULL ALL { int nosys(void); }
++540 AUE_NULL ALL { int nosys(void); }
++541 AUE_NULL ALL { int nosys(void); }
++542 AUE_NULL ALL { int nosys(void); }
++543 AUE_NULL ALL { int nosys(void); }
++544 AUE_NULL ALL { int nosys(void); }
++545 AUE_PROCINFO ALL { int proc_info_extended_id(int32_t callnum, int32_t pid, uint32_t flavor, uint32_t flags, uint64_t ext_id, uint64_t arg, user_addr_t buffer, int32_t buffersize) NO_SYSCALL_STUB; }
+diff --git a/Kernel/xnu/bsd/sys/munge.h b/Kernel/xnu/bsd/sys/munge.h
+index 5ad78a7c1..a158a7dea 100644
+--- a/Kernel/xnu/bsd/sys/munge.h
++++ b/Kernel/xnu/bsd/sys/munge.h
+@@ -102,6 +102,7 @@ int munge_wwwl(const void *regs, void *args);
+ int munge_wwwwlw(const void *regs, void *args);
+ int munge_wwwwl(const void *regs, void *args);
+ int munge_wwwwwl(const void *regs, void *args);
++int munge_wwwwllww(const void *regs, void *args);
+ int munge_wwwwwlww(const void *regs, void *args);
+ int munge_wwwwwllw(const void *regs, void *args);
+ int munge_wwwwwlll(const void *regs, void *args);
+@@ -152,6 +153,7 @@ void munge_wwwl(void *args);
+ void munge_wwwwlw(void *args);
+ void munge_wwwwl(void *args);
+ void munge_wwwwwl(void *args);
++void munge_wwwwllww(void *args);
+ void munge_wwwwwlww(void *args);
+ void munge_wwwwwllw(void *args);
+ void munge_wwwwwlll(void *args);
+diff --git a/Kernel/xnu/bsd/sys/proc_info.h b/Kernel/xnu/bsd/sys/proc_info.h
+index 086ad7842..6e4f563d7 100644
+--- a/Kernel/xnu/bsd/sys/proc_info.h
++++ b/Kernel/xnu/bsd/sys/proc_info.h
+@@ -108,7 +108,8 @@ struct proc_uniqidentifierinfo {
+ 	uint8_t                 p_uuid[16];             /* UUID of the main executable */
+ 	uint64_t                p_uniqueid;             /* 64 bit unique identifier for process */
+ 	uint64_t                p_puniqueid;            /* unique identifier for process's parent */
+-	uint64_t                p_reserve2;             /* reserved for future use */
++	int32_t                 p_idversion;            /* pid version */
++	uint32_t                p_reserve2;             /* reserved for future use */
+ 	uint64_t                p_reserve3;             /* reserved for future use */
+ 	uint64_t                p_reserve4;             /* reserved for future use */
+ };
+@@ -770,6 +771,9 @@ struct proc_fileportinfo {
+ #define PROC_PID_RUSAGE_SIZE            0
+ 
+ #ifdef  PRIVATE
++#define PIF_COMPARE_IDVERSION 0x01
++#define PIF_COMPARE_UNIQUEID  0x02
++
+ #define PROC_PIDUNIQIDENTIFIERINFO      17
+ #define PROC_PIDUNIQIDENTIFIERINFO_SIZE \
+ 	                                (sizeof(struct proc_uniqidentifierinfo))

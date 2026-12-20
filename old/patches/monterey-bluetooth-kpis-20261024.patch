@@ -1,0 +1,83 @@
+--- a/Kernel/xnu/iokit/IOKit/IOService.h
++++ b/Kernel/xnu/iokit/IOKit/IOService.h
+@@ -341,6 +341,9 @@
+ class IOService : public IORegistryEntry
+ {
+ 	OSDeclareDefaultStructorsWithDispatch(IOService);
++public:
++	static void *operator new(size_t size);
++	static void operator delete(void *memory, size_t size);
+ 
+ #if XNU_KERNEL_PRIVATE
+ public:
+--- a/Kernel/xnu/iokit/Kernel/IOService.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOService.cpp
+@@ -86,6 +86,20 @@
+ #define super IORegistryEntry
+ 
+ OSDefineMetaClassAndStructors(IOService, IORegistryEntry)
++
++/* Class-specific ABI added by Monterey. Use this kernel's native zeroed,
++ * tagged OSObject allocation and matching sized deallocation. */
++void *
++IOService::operator new(size_t size)
++{
++	return OSObject::operator new(size);
++}
++
++void
++IOService::operator delete(void *memory, size_t size)
++{
++	OSObject::operator delete(memory, size);
++}
+ 
+ OSDefineMetaClassAndStructors(_IOServiceNotifier, IONotifier)
+ OSDefineMetaClassAndStructors(_IOServiceNullNotifier, IONotifier)
+--- a/Kernel/xnu/libkern/c++/OSString.cpp
++++ b/Kernel/xnu/libkern/c++/OSString.cpp
+@@ -31,6 +31,7 @@
+ #include <string.h>
+ 
+ #include <libkern/c++/OSString.h>
++#include <libkern/c++/OSSharedPtr.h>
+ #include <libkern/c++/OSSerialize.h>
+ #include <libkern/c++/OSLib.h>
+ #include <libkern/c++/OSData.h>
+@@ -182,6 +183,19 @@
+ 	}
+ 
+ 	return me;
++}
++
++/* Monterey's bounded factory clamps at an earlier NUL. The legacy explicit-
++ * length initializer instead rejects early NUL, so bound before calling it.
++ * OSSharedPtr is trivial_abi: the owning result remains in RAX on x86_64. */
++OSSharedPtr<OSString>
++OSString::withCString(const char *cString, size_t maxLength)
++{
++	if (cString == NULL || maxLength >= kMaxStringLength) {
++		return nullptr;
++	}
++	return OSSharedPtr<OSString>(withStringOfLength(cString,
++	           strnlen(cString, maxLength)), OSNoRetain);
+ }
+ 
+ OSString *
+--- a/Kernel/xnu/libkern/libkern/c++/OSString.h
++++ b/Kernel/xnu/libkern/libkern/c++/OSString.h
+@@ -32,6 +32,7 @@
+ #define _OS_OSSTRING_H
+ 
+ #include <libkern/c++/OSObject.h>
++#include <libkern/c++/OSSharedPtr.h>
+ #include <libkern/c++/OSPtr.h>
+ 
+ class OSData;
+@@ -168,6 +169,7 @@
+  * <code>NULL</code> on failure.
+  */
+ 	static OSStringPtr withCString(const char * cString);
++	static OSSharedPtr<OSString> withCString(const char *cString, size_t maxLength);
+ 
+ 
+ /*!

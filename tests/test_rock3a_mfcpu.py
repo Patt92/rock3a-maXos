@@ -1,0 +1,78 @@
+"""The ROCK 3A CPU shader back end (malum-metal/rock3a/cpu/mfcpu_*.c) on the Linux host.
+
+Runs the tools scripts/build-rock3a-mfcpu.py builds against real macOS 27.2.1 shaders
+(build/mfcpu/air, extracted from the IPSW's metallibs):
+  - mfcpu_render_test: RenderBox and SkyLight pipelines drawn through mfrp_* and checked per pixel
+    (opaque, blended, 4x MSAA with resolve, textured with a vertex descriptor), plus every RenderBox
+    fragment function drawn once;
+  - mfcpu_survey: every AIR function translated, compiled and run once.
+Skipped when the host build or the extracted shaders are missing (they need the IPSW and LLVM).
+"""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT/'build/mfcpu/host/bin'
+AIR = ROOT/'build/mfcpu/air'
+
+
+@unittest.skipUnless((BIN/'mfcpu_render_test').exists() and (AIR/'renderbox').is_dir(),
+                     'mfcpu host build or extracted shaders missing (scripts/build-rock3a-mfcpu.py)')
+class TestRock3aMfcpu(unittest.TestCase):
+    def test_render_path_pixels(self):
+        r = subprocess.run([BIN/'mfcpu_render_test', AIR/'renderbox', '--all'], capture_output=True, text=True,
+                           timeout=600, env={'MFCPU_LOG': ''})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ALL PASS', r.stdout)
+        self.assertNotIn('FAIL ', r.stdout)
+
+    def test_every_shader_runs(self):
+        out = ROOT/'build/mfcpu/survey/mfcpu_survey.txt'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        dirs = sorted(str(d) for d in AIR.iterdir() if d.is_dir())
+        r = subprocess.run([BIN/'mfcpu_survey', out, *dirs], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        last = r.stdout.strip().splitlines()[-1]
+        translated, compiled, ran = (int(w) for w in last.replace(',', '').split() if w.isdigit())
+        self.assertGreater(translated, 300, last)
+        self.assertEqual((compiled, ran), (translated, translated), last)
+
+
+@unittest.skipUnless(shutil.which('cc'), 'no host C compiler')
+class TestRock3aCpuBufferRequests(unittest.TestCase):
+    def test_cpu_bo(self):
+        """rock3a/cpu/cpu_bo.c answers the plug-in's V3D buffer requests with registered host memory."""
+        cpu = ROOT/'malum-metal/rock3a/cpu'
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/'cpu_bo_test'
+            subprocess.run(['cc', '-std=gnu17', '-Wall', '-Wextra', '-Werror', '-O1', '-I', cpu, '-o', exe,
+                            ROOT/'tests/mfcpu/cpu_bo_test.c', cpu/'cpu_bo.c', cpu/'mfcpu_mem.c', '-lpthread'],
+                           check=True, capture_output=True, text=True)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ALL PASS', r.stdout)
+
+
+class TestRock3aMfcpuSources(unittest.TestCase):
+    def test_files_stay_small(self):
+        cpu = ROOT/'malum-metal/rock3a/cpu'
+        for f in sorted([*cpu.glob('mfcpu*.[ch]'), *cpu.glob('cpu_bo.[ch]'), cpu/'CpuDevice.m']):
+            self.assertLess(len(f.read_text().splitlines()), 1000, f.name)
+
+    def test_cpu_path_is_named(self):
+        """Logs and errors of the back end say CPU (AGENTS.md: CPU and GPU paths stay identifiable)."""
+        api = (ROOT/'malum-metal/rock3a/cpu/mfcpu_api.c').read_text()
+        self.assertIn('"CPU: Metal compute and render on the CPU back end', api)
+
+    def test_function_constant_limit(self):
+        h = (ROOT/'malum-air2v3d/runtime/air2nir.h').read_text()
+        m = (ROOT/'malum-air2v3d/runtime/mfcs.h').read_text()
+        self.assertIn('#define MF_AIR_MAX_FUNCTION_CONSTANTS 256', h)
+        self.assertIn('#define MFCS_MAX_FUNCTION_CONSTANTS 256', m)
+
+
+if __name__ == '__main__':
+    unittest.main()

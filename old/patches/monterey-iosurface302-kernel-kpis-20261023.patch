@@ -1,0 +1,1980 @@
+--- a/Kernel/xnu/config/IOKit.exports
++++ b/Kernel/xnu/config/IOKit.exports
+@@ -1735,3 +1735,9 @@
+ 
+ __ZN18IOMemoryDescriptor20CreateMapping_InvokeE5IORPCP15OSMetaClassBasePFiS2_yyyyyPP11IOMemoryMapE
+ _IOMallocPageableZero
++
++_IOMallocZeroData
++__ZN18IOMemoryDescriptor15getDMAMapLengthEPy
++__ZN18IOMemoryDescriptor15getDescriptorIDEv
++__ZN18IOMemoryDescriptor26ktraceEmitPhysicalSegmentsEv
++__ZNK15IORegistryEntry14propertyExistsEPKcPK15IORegistryPlanej
+--- a/Kernel/xnu/config/Libkern.exports
++++ b/Kernel/xnu/config/Libkern.exports
+@@ -805,3 +805,6 @@
+ __ZN8OSAction6CreateEP8OSObjectyymPPS_
+ _OSObject_typed_operator_new
+ _OSObject_typed_operator_delete
++
++__ZN11OSMetaClassC2EPKcPKS_jPP4zoneS1_19zone_create_flags_t
++__ZN5OSSet9setObjectERK11OSSharedPtrIK15OSMetaClassBaseE
+--- a/Kernel/xnu/config/Private.exports
++++ b/Kernel/xnu/config/Private.exports
+@@ -832,3 +832,8 @@
+ _proc_fdlist
+ _proc_parent_audit_token
+ _proc_starttime
++
++__ZN12IOUserClient27copyObjectForPortNameInTaskEP4taskjR11OSSharedPtrI8OSObjectE
++_kern_os_zfree
++_task_id_token_port_name_to_task
++_zalloc_flags
+--- a/Kernel/xnu/iokit/IOKit/IOLib.h
++++ b/Kernel/xnu/iokit/IOKit/IOLib.h
+@@ -89,6 +89,7 @@
+ struct kalloc_type_var_view;
+ typedef struct kalloc_type_view *kalloc_type_view_t;
+ typedef struct kalloc_type_var_view *kalloc_type_var_view_t;
++void *IOMallocZeroData(vm_size_t size);
+ void *IOMallocData(vm_size_t size);
+ void IOFreeData(void *address, vm_size_t size);
+ void *IOMallocTypeImpl(kalloc_type_view_t view);
+--- a/Kernel/xnu/iokit/IOKit/IOMemoryDescriptor.h
++++ b/Kernel/xnu/iokit/IOKit/IOMemoryDescriptor.h
+@@ -408,6 +408,10 @@
+ 
+ 	virtual uint64_t getPreparationID( void );
+ 	void             setPreparationID( void );
++	uint64_t getDescriptorID(void);
++	void setDescriptorID(void);
++	uint64_t getDMAMapLength(uint64_t *offset);
++	IOReturn ktraceEmitPhysicalSegments(void);
+ 
+ 	void     setVMTags(uint32_t kernelTag, uint32_t userTag);
+ 	uint32_t getVMTag(vm_map_t map);
+@@ -1089,6 +1093,7 @@
+ 		task_t newOwner,
+ 		int newLedgerTag,
+ 		IOOptionBits newLedgerOptions);
++	static uint64_t memoryReferenceGetDMAMapLength(IOMemoryReference *, uint64_t *);
+ 	static IOReturn memoryReferenceGetPageCounts(
+ 		IOMemoryReference * ref,
+ 		IOByteCount       * residentPageCount,
+--- a/Kernel/xnu/iokit/IOKit/IORegistryEntry.h
++++ b/Kernel/xnu/iokit/IOKit/IORegistryEntry.h
+@@ -590,6 +590,8 @@
+  *   @result The maximum number of entries between the entry and the root. Zero is returned if the entry is not attached in the plane. */
+ 
+ 	virtual unsigned int getDepth( const IORegistryPlane * plane ) const;
++	bool propertyExists(const char *key, const IORegistryPlane *plane,
++	    unsigned int options) const;
+ 
+ /* Attach / detach */
+ 
+--- a/Kernel/xnu/iokit/IOKit/IOTimeStamp.h
++++ b/Kernel/xnu/iokit/IOKit/IOTimeStamp.h
+@@ -208,3 +208,11 @@
+ #define IOREGISTRYENTRY_NAME                     2      /* 0x05090008 */
+ 
+ #endif /* ! IOKIT_IOTIMESTAMP_H */
++
++#ifndef IODBG_IOMDPA
++#define IODBG_IOMDPA(code) KDBG_CODE(DBG_IOKIT, DBG_IOMDPA, code)
++#define IOMDPA_MAPPED 1
++#define IOMDPA_UNMAPPED 2
++#define IOMDPA_SEGMENTS_PAGE 3
++#define IOMDPA_SEGMENTS_LONG 4
++#endif
+--- a/Kernel/xnu/iokit/IOKit/IOUserClient.h
++++ b/Kernel/xnu/iokit/IOKit/IOUserClient.h
+@@ -57,6 +57,7 @@
+ struct IOUCFilterPolicy;
+ 
+ #ifdef XNU_KERNEL_PRIVATE
++template <typename T> class OSSharedPtr;
+ class IOUserClient;
+ typedef uintptr_t io_filter_policy_t;
+ enum io_filter_type_t {
+@@ -445,6 +446,8 @@
+  *   @result A return code.
+  */
+ 	static IOReturn copyObjectForPortNameInTask(task_t task, mach_port_name_t port_name,
++	    OSSharedPtr<OSObject>& object);
++	static IOReturn copyObjectForPortNameInTask(task_t task, mach_port_name_t port_name,
+ 	    OSObject **object);
+ 
+ /*!
+--- a/Kernel/xnu/iokit/Kernel/IOKitKernelInternal.h
++++ b/Kernel/xnu/iokit/Kernel/IOKitKernelInternal.h
+@@ -168,6 +168,7 @@
+ 	vm_tag_t                      kernelTag;
+ 	vm_tag_t                      userTag;
+ 	task_t                        creator;
++	volatile uint64_t             descriptorID;
+ };
+ 
+ struct iopa_t {
+--- a/Kernel/xnu/iokit/Kernel/IOLib.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOLib.cpp
+@@ -1484,3 +1484,9 @@
+ {
+     IOFreeTypeImpl(view, address);
+ }
++
++void *
++IOMallocZeroData(vm_size_t size)
++{
++    return ravyn_kalloc_data(size, TRUE);
++}
+--- a/Kernel/xnu/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -54,6 +54,8 @@
+ #include <os/overflow.h>
+ 
+ #include <sys/uio.h>
++#include <sys/kdebug_kernel.h>
++#include <IOKit/IOTimeStamp.h>
+ 
+ __BEGIN_DECLS
+ #include <vm/pmap.h>
+@@ -2109,7 +2111,10 @@
+ IOMemoryDescriptor::getKernelReserved( void )
+ {
+ 	if (!reserved) {
+-		reserved = IONewZero(IOMemoryDescriptorReserved, 1);
++		IOMemoryDescriptorReserved *created = IONewZero(IOMemoryDescriptorReserved, 1);
++		if (created && !OSCompareAndSwapPtr(NULL, created, &reserved)) {
++			IODelete(created, IOMemoryDescriptorReserved, 1);
++		}
+ 	}
+ 	return reserved;
+ }
+@@ -5169,3 +5174,239 @@
+ {
+ 	return getPhysicalSegment( 0, NULL );
+ }
++
++static const uint64_t kIODescriptorIDInvalid = 0;
++static volatile SInt64 gIOMDDescriptorID __attribute__((aligned(8))) = 0;
++void
++IOMemoryDescriptor::setDescriptorID( void )
++{
++	if (getKernelReserved() && (kIODescriptorIDInvalid == reserved->descriptorID)) {
++		SInt64 newID = OSIncrementAtomic64(&gIOMDDescriptorID);
++		OSCompareAndSwap64(kIODescriptorIDInvalid, newID, &reserved->descriptorID);
++	}
++}
++
++uint64_t
++IOMemoryDescriptor::getDescriptorID( void )
++{
++	setDescriptorID();
++
++	if (reserved) {
++		return reserved->descriptorID;
++	} else {
++		return kIODescriptorIDInvalid;
++	}
++}
++
++IOReturn
++IOMemoryDescriptor::ktraceEmitPhysicalSegments( void )
++{
++	if (!kdebug_debugid_explicitly_enabled(IODBG_IOMDPA(IOMDPA_MAPPED))) {
++		return kIOReturnSuccess;
++	}
++
++	assert(getPreparationID() >= kIOPreparationIDAlwaysPrepared);
++	if (getPreparationID() < kIOPreparationIDAlwaysPrepared) {
++		return kIOReturnBadArgument;
++	}
++
++	uint64_t descriptorID = getDescriptorID();
++	assert(descriptorID != kIODescriptorIDInvalid);
++	if (getDescriptorID() == kIODescriptorIDInvalid) {
++		return kIOReturnBadArgument;
++	}
++
++	IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_MAPPED), descriptorID, VM_KERNEL_ADDRHIDE(this), getLength());
++
++#if __LP64__
++	static const uint8_t num_segments_page = 8;
++#else
++	static const uint8_t num_segments_page = 4;
++#endif
++	static const uint8_t num_segments_long = 2;
++
++	IOPhysicalAddress segments_page[num_segments_page];
++	IOPhysicalRange   segments_long[num_segments_long];
++	memset(segments_page, UINT32_MAX, sizeof(segments_page));
++	memset(segments_long, 0, sizeof(segments_long));
++
++	uint8_t segment_page_idx = 0;
++	uint8_t segment_long_idx = 0;
++
++	IOPhysicalRange physical_segment;
++	for (IOByteCount offset = 0; offset < getLength(); offset += physical_segment.length) {
++		physical_segment.address = getPhysicalSegment(offset, &physical_segment.length);
++
++		if (physical_segment.length == 0) {
++			break;
++		}
++
++		/**
++		 * Most IOMemoryDescriptors are made up of many individual physically discontiguous pages.  To optimize for trace
++		 * buffer memory, pack segment events according to the following.
++		 *
++		 * Mappings must be emitted in ascending order starting from offset 0.  Mappings can be associated with the previous
++		 * IOMDPA_MAPPED event emitted on by the current thread_id.
++		 *
++		 * IOMDPA_SEGMENTS_PAGE        = up to 8 virtually contiguous page aligned mappings of PAGE_SIZE length
++		 * - (ppn_0 << 32 | ppn_1), ..., (ppn_6 << 32 | ppn_7)
++		 * - unmapped pages will have a ppn of MAX_INT_32
++		 * IOMDPA_SEGMENTS_LONG	= up to 2 virtually contiguous mappings of variable length
++		 * - address_0, length_0, address_0, length_1
++		 * - unmapped pages will have an address of 0
++		 *
++		 * During each iteration do the following depending on the length of the mapping:
++		 * 1. add the current segment to the appropriate queue of pending segments
++		 * 1. check if we are operating on the same type of segment (PAGE/LONG) as the previous pass
++		 * 1a. if FALSE emit and reset all events in the previous queue
++		 * 2. check if we have filled up the current queue of pending events
++		 * 2a. if TRUE emit and reset all events in the pending queue
++		 * 3. after completing all iterations emit events in the current queue
++		 */
++
++		bool emit_page = false;
++		bool emit_long = false;
++		if ((physical_segment.address & PAGE_MASK) == 0 && physical_segment.length == PAGE_SIZE) {
++			segments_page[segment_page_idx] = physical_segment.address;
++			segment_page_idx++;
++
++			emit_long = segment_long_idx != 0;
++			emit_page = segment_page_idx == num_segments_page;
++
++			if (__improbable(emit_long)) {
++				IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_LONG),
++				    segments_long[0].address, segments_long[0].length,
++				    segments_long[1].address, segments_long[1].length);
++			}
++
++			if (__improbable(emit_page)) {
++#if __LP64__
++				IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_PAGE),
++				    ((uintptr_t) atop_64(segments_page[0]) << 32) | (ppnum_t) atop_64(segments_page[1]),
++				    ((uintptr_t) atop_64(segments_page[2]) << 32) | (ppnum_t) atop_64(segments_page[3]),
++				    ((uintptr_t) atop_64(segments_page[4]) << 32) | (ppnum_t) atop_64(segments_page[5]),
++				    ((uintptr_t) atop_64(segments_page[6]) << 32) | (ppnum_t) atop_64(segments_page[7]));
++#else
++				IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_PAGE),
++				    (ppnum_t) atop_32(segments_page[1]),
++				    (ppnum_t) atop_32(segments_page[2]),
++				    (ppnum_t) atop_32(segments_page[3]),
++				    (ppnum_t) atop_32(segments_page[4]));
++#endif
++			}
++		} else {
++			segments_long[segment_long_idx] = physical_segment;
++			segment_long_idx++;
++
++			emit_page = segment_page_idx != 0;
++			emit_long = segment_long_idx == num_segments_long;
++
++			if (__improbable(emit_page)) {
++#if __LP64__
++				IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_PAGE),
++				    ((uintptr_t) atop_64(segments_page[0]) << 32) | (ppnum_t) atop_64(segments_page[1]),
++				    ((uintptr_t) atop_64(segments_page[2]) << 32) | (ppnum_t) atop_64(segments_page[3]),
++				    ((uintptr_t) atop_64(segments_page[4]) << 32) | (ppnum_t) atop_64(segments_page[5]),
++				    ((uintptr_t) atop_64(segments_page[6]) << 32) | (ppnum_t) atop_64(segments_page[7]));
++#else
++				IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_PAGE),
++				    (ppnum_t) atop_32(segments_page[1]),
++				    (ppnum_t) atop_32(segments_page[2]),
++				    (ppnum_t) atop_32(segments_page[3]),
++				    (ppnum_t) atop_32(segments_page[4]));
++#endif
++			}
++
++			if (emit_long) {
++				IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_LONG),
++				    segments_long[0].address, segments_long[0].length,
++				    segments_long[1].address, segments_long[1].length);
++			}
++		}
++
++		if (__improbable(emit_page)) {
++			memset(segments_page, UINT32_MAX, sizeof(segments_page));
++			segment_page_idx = 0;
++		}
++
++		if (__improbable(emit_long)) {
++			memset(segments_long, 0, sizeof(segments_long));
++			segment_long_idx = 0;
++		}
++	}
++
++	if (segment_page_idx != 0) {
++		assert(segment_long_idx == 0);
++#if __LP64__
++		IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_PAGE),
++		    ((uintptr_t) atop_64(segments_page[0]) << 32) | (ppnum_t) atop_64(segments_page[1]),
++		    ((uintptr_t) atop_64(segments_page[2]) << 32) | (ppnum_t) atop_64(segments_page[3]),
++		    ((uintptr_t) atop_64(segments_page[4]) << 32) | (ppnum_t) atop_64(segments_page[5]),
++		    ((uintptr_t) atop_64(segments_page[6]) << 32) | (ppnum_t) atop_64(segments_page[7]));
++#else
++		IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_PAGE),
++		    (ppnum_t) atop_32(segments_page[1]),
++		    (ppnum_t) atop_32(segments_page[2]),
++		    (ppnum_t) atop_32(segments_page[3]),
++		    (ppnum_t) atop_32(segments_page[4]));
++#endif
++	} else if (segment_long_idx != 0) {
++		assert(segment_page_idx == 0);
++		IOTimeStampConstant(IODBG_IOMDPA(IOMDPA_SEGMENTS_LONG),
++		    segments_long[0].address, segments_long[0].length,
++		    segments_long[1].address, segments_long[1].length);
++	}
++
++	return kIOReturnSuccess;
++}
++
++uint64_t
++IOGeneralMemoryDescriptor::memoryReferenceGetDMAMapLength(
++    IOMemoryReference *ref, uint64_t *offset)
++{
++    if (offset) *offset = 0;
++    uint64_t total = 0;
++    for (uint32_t idx = 0; idx < ref->count; ++idx) {
++        vm_object_offset_t dataOffset = 0;
++        kern_return_t kr = mach_memory_entry_phys_page_offset(
++            ref->entries[idx].entry, &dataOffset);
++        if (kr != KERN_SUCCESS) return 0;
++        if (!idx && offset) *offset = dataOffset;
++        uint64_t span = round_page_64(dataOffset + ref->entries[idx].size);
++        if (span < dataOffset || total > UINT64_MAX - span) return 0;
++        total += span;
++    }
++    return total;
++}
++
++uint64_t
++IOMemoryDescriptor::getDMAMapLength(uint64_t * offset)
++{
++	uint64_t length;
++
++	if (_memRef) {
++		length = IOGeneralMemoryDescriptor::memoryReferenceGetDMAMapLength(_memRef, offset);
++	} else {
++		IOByteCount       iterate, segLen;
++		IOPhysicalAddress sourceAddr, sourceAlign;
++
++		if (kIOMemoryThreadSafe & _flags) {
++			LOCK;
++		}
++		length = 0;
++		iterate = 0;
++		while ((sourceAddr = getPhysicalSegment(iterate, &segLen, _kIOMemorySourceSegment))) {
++			sourceAlign = (sourceAddr & page_mask);
++			if (offset && !iterate) {
++				*offset = sourceAlign;
++			}
++			length += round_page(sourceAddr + segLen) - trunc_page(sourceAddr);
++			iterate += segLen;
++		}
++		if (kIOMemoryThreadSafe & _flags) {
++			UNLOCK;
++		}
++	}
++
++	return length;
++}
+--- a/Kernel/xnu/iokit/Kernel/IORegistryEntry.cpp
++++ b/Kernel/xnu/iokit/Kernel/IORegistryEntry.cpp
+@@ -2435,3 +2435,10 @@
+ {
+ 	return fPropertyTable;
+ }
++
++bool
++IORegistryEntry::propertyExists(const char *key, const IORegistryPlane *plane,
++    unsigned int options) const
++{
++    return getProperty(key, plane, options) != NULL;
++}
+--- a/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
++++ b/Kernel/xnu/iokit/Kernel/IOUserClient.cpp
+@@ -31,6 +31,7 @@
+ #include <IOKit/IOKitServer.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSSharedPtr.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IORegistryEntry.h>
+ #include <IOKit/IOCatalogue.h>
+@@ -6360,3 +6361,13 @@
+ OSMetaClassDefineReservedUnused(IOUserClient, 13);
+ OSMetaClassDefineReservedUnused(IOUserClient, 14);
+ OSMetaClassDefineReservedUnused(IOUserClient, 15);
++
++IOReturn
++IOUserClient::copyObjectForPortNameInTask(task_t task, mach_port_name_t name,
++    OSSharedPtr<OSObject>& object)
++{
++    OSObject *raw = NULL;
++    IOReturn result = copyObjectForPortNameInTask(task, name, &raw);
++    object.reset(raw, OSNoRetain); /* raw lookup transfers an existing +1 */
++    return result;
++}
+--- a/Kernel/xnu/libkern/c++/OSMetaClass.cpp
++++ b/Kernel/xnu/libkern/c++/OSMetaClass.cpp
+@@ -629,6 +629,22 @@
+ 
+ /*********************************************************************
+ *********************************************************************/
++OSMetaClass::OSMetaClass(
++	const char        * inClassName,
++	const OSMetaClass * inSuperClass,
++	unsigned int        inClassSize,
++	zone_t            * inZone,
++	const char        * zone_name,
++	zone_create_flags_t zflags) : OSMetaClass(inClassName, inSuperClass,
++	    inClassSize)
++{
++	if (!(kIOTracking & gIOKitDebug)) {
++		*inZone  = zone_create(zone_name, inClassSize,
++		    (zone_create_flags_t) (ZC_ZFREE_CLEARMEM | zflags));
++	}
++}
++
++
+ OSMetaClass::~OSMetaClass()
+ {
+ 	OSKext * myKext = reserved ? reserved->kext : NULL; // do not release
+--- a/Kernel/xnu/libkern/c++/OSSet.cpp
++++ b/Kernel/xnu/libkern/c++/OSSet.cpp
+@@ -31,6 +31,7 @@
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSSerialize.h>
+ #include <libkern/c++/OSSet.h>
++#include <libkern/c++/OSSharedPtr.h>
+ 
+ #define super OSCollection
+ 
+@@ -469,3 +470,9 @@
+ 
+ 	return ret;
+ }
++
++bool
++OSSet::setObject(const OSSharedPtr<const OSMetaClassBase>& object)
++{
++    return setObject(object.get());
++}
+--- a/Kernel/xnu/libkern/libkern/c++/Makefile
++++ b/Kernel/xnu/libkern/libkern/c++/Makefile
+@@ -24,6 +24,8 @@
+           OSObject.h \
+           OSOrderedSet.h \
+           OSPtr.h \
++          OSSharedPtr.h \
++          intrusive_shared_ptr.h \
+           OSSerialize.h \
+           OSSet.h \
+           OSString.h \
+--- a/Kernel/xnu/libkern/libkern/c++/OSMetaClass.h
++++ b/Kernel/xnu/libkern/libkern/c++/OSMetaClass.h
+@@ -32,6 +32,9 @@
+ 
+ #include <libkern/OSReturn.h>
+ #include <kern/debug.h>
++#if KERNEL_PRIVATE
++#include <kern/zalloc.h>
++#endif
+ #include <ptrauth.h>
+ 
+ /*
+@@ -1255,6 +1258,12 @@
+ 	    const OSMetaClass  * superclass,
+ 	    unsigned int         classSize);
+ 
++#if KERNEL_PRIVATE
++	OSMetaClass(const char *className, const OSMetaClass *superclass,
++	    unsigned int classSize, zone_t *zone, const char *zoneName,
++	    zone_create_flags_t flags);
++#endif
++
+ 
+ /*!
+  * @function ~OSMetaClass
+--- a/Kernel/xnu/libkern/libkern/c++/OSSet.h
++++ b/Kernel/xnu/libkern/libkern/c++/OSSet.h
+@@ -34,6 +34,7 @@
+ #include <libkern/c++/OSCollection.h>
+ #include <libkern/c++/OSPtr.h>
+ 
++template <typename T> class OSSharedPtr;
+ class OSArray;
+ class OSSet;
+ 
+@@ -542,6 +543,7 @@
+  * <code>@link containsObject containsObject@/link</code>.
+  */
+ 	virtual bool setObject(const OSMetaClassBase * anObject);
++	bool setObject(const OSSharedPtr<const OSMetaClassBase>& anObject);
+ 
+ 
+ /*!
+--- a/Kernel/xnu/libkern/libkern/c++/OSSharedPtr.h
++++ b/Kernel/xnu/libkern/libkern/c++/OSSharedPtr.h
+@@ -0,0 +1,153 @@
++//
++// Copyright (c) 2019 Apple, Inc. All rights reserved.
++//
++// @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++//
++// This file contains Original Code and/or Modifications of Original Code
++// as defined in and that are subject to the Apple Public Source License
++// Version 2.0 (the 'License'). You may not use this file except in
++// compliance with the License. The rights granted to you under the License
++// may not be used to create, or enable the creation or redistribution of,
++// unlawful or unlicensed copies of an Apple operating system, or to
++// circumvent, violate, or enable the circumvention or violation of, any
++// terms of an Apple operating system software license agreement.
++//
++// Please obtain a copy of the License at
++// http://www.opensource.apple.com/apsl/ and read it before using this file.
++//
++// The Original Code and all software distributed under the License are
++// distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++// EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++// INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++// Please see the License for the specific language governing rights and
++// limitations under the License.
++//
++// @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++//
++
++#ifndef XNU_LIBKERN_LIBKERN_CXX_OS_SHARED_PTR_H
++#define XNU_LIBKERN_LIBKERN_CXX_OS_SHARED_PTR_H
++
++#include <libkern/c++/intrusive_shared_ptr.h>
++#include <libkern/c++/OSMetaClass.h>
++
++struct intrusive_osobject_retainer {
++	static void
++	retain(OSMetaClassBase const& obj)
++	{
++		obj.retain();
++	}
++	static void
++	release(OSMetaClassBase const& obj)
++	{
++		obj.release();
++	}
++};
++
++template <typename Tag>
++struct intrusive_tagged_osobject_retainer {
++	static void
++	retain(OSMetaClassBase const& obj)
++	{
++		obj.taggedRetain(OSTypeID(Tag));
++	}
++	static void
++	release(OSMetaClassBase const& obj)
++	{
++		obj.taggedRelease(OSTypeID(Tag));
++	}
++};
++
++inline constexpr auto OSNoRetain = libkern::no_retain;
++inline constexpr auto OSRetain = libkern::retain;
++
++template <typename T>
++class __attribute__((trivial_abi)) OSSharedPtr: public libkern::intrusive_shared_ptr<T, intrusive_osobject_retainer> {
++	using libkern::intrusive_shared_ptr<T, intrusive_osobject_retainer>::intrusive_shared_ptr;
++};
++
++template <typename T, typename Tag>
++class __attribute__((trivial_abi)) OSTaggedSharedPtr: public libkern::intrusive_shared_ptr<T, intrusive_tagged_osobject_retainer<Tag> > {
++	using libkern::intrusive_shared_ptr<T, intrusive_tagged_osobject_retainer<Tag> >::intrusive_shared_ptr;
++};
++
++template <typename T>
++OSSharedPtr<T>
++OSMakeShared()
++{
++	T* memory = OSTypeAlloc(T);
++	// OSTypeAlloc returns an object with a refcount of 1, so we must not
++	// retain when constructing the shared pointer.
++	return OSSharedPtr<T>(memory, OSNoRetain);
++}
++
++template <typename Destination, typename Source>
++OSSharedPtr<Destination>
++OSDynamicPtrCast(OSSharedPtr<Source> const& source)
++{
++	Destination* raw = OSDynamicCast(Destination, source.get());
++	if (raw == nullptr) {
++		return nullptr;
++	} else {
++		OSSharedPtr<Destination> dest(raw, OSRetain);
++		return dest;
++	}
++}
++
++template <typename Destination, typename Source>
++OSSharedPtr<Destination>
++OSDynamicPtrCast(OSSharedPtr<Source> && source)
++{
++	Destination* raw = OSDynamicCast(Destination, source.get());
++	if (raw == nullptr) {
++		return nullptr;
++	} else {
++		OSSharedPtr<Destination> dest(raw, OSNoRetain);
++		source.detach(); // we stole the retain!
++		return dest;
++	}
++}
++
++template <typename Destination, typename Tag, typename Source>
++OSTaggedSharedPtr<Destination, Tag>
++OSDynamicPtrCast(OSTaggedSharedPtr<Source, Tag> const& source)
++{
++	Destination* raw = OSDynamicCast(Destination, source.get());
++	if (raw == nullptr) {
++		return nullptr;
++	} else {
++		OSTaggedSharedPtr<Destination, Tag> dest(raw, OSRetain);
++		return dest;
++	}
++}
++
++template <typename To, typename From>
++OSSharedPtr<To>
++OSStaticPtrCast(OSSharedPtr<From> const& ptr) noexcept
++{
++	return OSSharedPtr<To>(static_cast<To*>(ptr.get()), OSRetain);
++}
++
++template <typename To, typename From>
++OSSharedPtr<To>
++OSStaticPtrCast(OSSharedPtr<From>&& ptr) noexcept
++{
++	return OSSharedPtr<To>(static_cast<To*>(ptr.detach()), OSNoRetain);
++}
++
++template <typename To, typename From>
++OSSharedPtr<To>
++OSConstPtrCast(OSSharedPtr<From> const& ptr) noexcept
++{
++	return OSSharedPtr<To>(const_cast<To*>(ptr.get()), OSRetain);
++}
++
++template <typename To, typename From>
++OSSharedPtr<To>
++OSConstPtrCast(OSSharedPtr<From>&& ptr) noexcept
++{
++	return OSSharedPtr<To>(const_cast<To*>(ptr.detach()), OSNoRetain);
++}
++
++#endif // !XNU_LIBKERN_LIBKERN_CXX_OS_SHARED_PTR_H
+--- a/Kernel/xnu/libkern/libkern/c++/intrusive_shared_ptr.h
++++ b/Kernel/xnu/libkern/libkern/c++/intrusive_shared_ptr.h
+@@ -0,0 +1,619 @@
++//
++// Copyright (c) 2019 Apple, Inc. All rights reserved.
++//
++// @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++//
++// This file contains Original Code and/or Modifications of Original Code
++// as defined in and that are subject to the Apple Public Source License
++// Version 2.0 (the 'License'). You may not use this file except in
++// compliance with the License. The rights granted to you under the License
++// may not be used to create, or enable the creation or redistribution of,
++// unlawful or unlicensed copies of an Apple operating system, or to
++// circumvent, violate, or enable the circumvention or violation of, any
++// terms of an Apple operating system software license agreement.
++//
++// Please obtain a copy of the License at
++// http://www.opensource.apple.com/apsl/ and read it before using this file.
++//
++// The Original Code and all software distributed under the License are
++// distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++// EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++// INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++// Please see the License for the specific language governing rights and
++// limitations under the License.
++//
++// @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++//
++
++#ifndef XNU_LIBKERN_LIBKERN_CXX_INTRUSIVE_SHARED_PTR_H
++#define XNU_LIBKERN_LIBKERN_CXX_INTRUSIVE_SHARED_PTR_H
++
++namespace libkern {
++namespace isp_detail {
++// TODO: Consolidate these utilities with the ones used in other similar places.
++using nullptr_t = decltype(nullptr);
++
++template <typename T> T && declval() noexcept;
++
++template <typename ...> using void_t = void;
++
++template <typename T> struct is_lvalue_reference { static constexpr bool value = false; };
++template <typename T> struct is_lvalue_reference<T&> { static constexpr bool value = true; };
++template <typename T> constexpr bool is_lvalue_reference_v = is_lvalue_reference<T>::value;
++
++template <typename T> constexpr bool is_empty_v = __is_empty(T);
++
++template <typename T> struct remove_reference { using type = T; };
++template <typename T> struct remove_reference<T&> { using type = T; };
++template <typename T> struct remove_reference<T &&> { using type = T; };
++template <typename T> using remove_reference_t = typename remove_reference<T>::type;
++
++template <bool Cond, typename T = void> struct enable_if;
++template <typename T> struct enable_if<true, T> { using type = T; };
++template <bool Cond, typename T = void> using enable_if_t = typename enable_if<Cond, T>::type;
++
++template <typename From, typename To> constexpr bool is_convertible_v = __is_convertible_to(From, To);
++
++template <typename T>
++constexpr T && forward(remove_reference_t<T>&t) noexcept {
++	return static_cast<T &&>(t);
++}
++
++template <typename T>
++constexpr T && forward(remove_reference_t<T>&& t) noexcept {
++	static_assert(!is_lvalue_reference_v<T>,
++	    "can not forward an rvalue as an lvalue");
++	return static_cast<T &&>(t);
++}
++
++template <typename T>
++constexpr remove_reference_t<T>&& move(T && t) noexcept {
++	using RvalueRef = remove_reference_t<T>&&;
++	return static_cast<RvalueRef>(t);
++}
++
++template <typename T, typename U>
++using WhenComparable = void_t<
++	decltype(declval<T>() == declval<U>()),
++	decltype(declval<T>() != declval<U>())
++	>;
++} // end namespace isp_detail
++
++struct no_retain_t {
++	explicit constexpr no_retain_t()
++	{
++	}
++};
++struct retain_t {
++	explicit constexpr retain_t()
++	{
++	}
++};
++inline constexpr no_retain_t no_retain{};
++inline constexpr retain_t retain{};
++
++// Smart pointer representing a shared resource.
++//
++// This shared pointer class implements a refcounted resource that uses
++// a policy to manage the refcount. This allows various refcount
++// implementations, notably ones where the refcount is contained
++// in the pointed-to object.
++//
++// The refcounting policy must consist of the following two static functions:
++//
++//      static void RefcountPolicy::retain(T&);
++//      static void RefcountPolicy::release(T&);
++//
++// The `retain` function is called whenever a new reference to the pointed-to
++// object is created, and should increase the refcount. The `release` function
++// is called whenever a reference to the pointed-to object is removed, and
++// should decrease the refcount. These functions are always called with a
++// reference to a valid object, i.e. there is no need to check whether the
++// reference is null in `retain()` and `release()` (since this is already
++// handled by the shared pointer).
++//
++// One notable difference between this shared pointer and most other shared
++// pointer classes is that this shared pointer never destroys the pointed-to
++// object. It relies on the `release()` function to do it whenever the refcount
++// hits 0.
++//
++// Since this class represents a pointer to an object (as opposed to a range
++// of objects), pointer arithmetic is not allowed on `intrusive_shared_ptr`s.
++template <typename T, typename RefcountPolicy>
++struct __attribute__((trivial_abi)) intrusive_shared_ptr {
++	static_assert(isp_detail::is_empty_v<RefcountPolicy>,
++	    "intrusive_shared_ptr only allows a stateless RefcountPolicy "
++	    "because it must be ABI compatible with raw pointers.");
++
++	// TODO: Add a check that `T` can be used with the `RefcountPolicy`
++
++	using pointer = T *;
++	using element_type = T;
++
++	// Constructs a null shared pointer.
++	//
++	// A null shared pointer can't be dereferenced, but it can be checked
++	// for nullness, assigned to, reset, etc.
++	constexpr intrusive_shared_ptr() noexcept : ptr_(nullptr) {
++	}
++	constexpr intrusive_shared_ptr(isp_detail::nullptr_t) noexcept : ptr_(nullptr) {
++	}
++
++	// Constructs a shared pointer to the given object, incrementing the
++	// refcount for that object.
++	//
++	// This constructor is adequate when transforming a raw pointer with
++	// shared ownership into a shared pointer, when the raw pointer is at
++	// +1. This can be done by replacing the raw pointer and the manual call
++	// to `retain()` by a shared pointer constructed with this constructor,
++	// which will retain the pointed-to object.
++	//
++	// If the original code did not contain a manual retain and you use this
++	// constructor, you will create a leak.
++	explicit
++	intrusive_shared_ptr(pointer p, retain_t) noexcept : ptr_(p) {
++		if (ptr_ != nullptr) {
++			RefcountPolicy::retain(*ptr_);
++		}
++	}
++
++	// Constructs a shared pointer to the given object, without incrementing
++	// the refcount for that object.
++	//
++	// This constructor is adequate when transforming a raw pointer with
++	// shared ownership into a shared pointer, when the raw pointer is at
++	// +0. This can be done by replacing the raw pointer by a shared
++	// pointer constructed with this constructor, which does not retain
++	// the pointed-to object.
++	//
++	// If the original code contained a manual retain that you removed and
++	// you use this constructor, you will cause a use-after-free bug.
++	explicit constexpr
++	intrusive_shared_ptr(pointer p, no_retain_t) noexcept : ptr_(p) {
++	}
++
++	// Makes a copy of a shared pointer, incrementing the refcount.
++	//
++	// Since this creates a new reference to the pointed-to object, the
++	// refcount is increased. Unlike for move operations, the source
++	// pointer is left untouched.
++	intrusive_shared_ptr(intrusive_shared_ptr const & other) : ptr_(other.ptr_) {
++		if (ptr_ != nullptr) {
++			RefcountPolicy::retain(*ptr_);
++		}
++	}
++
++	// Makes a copy of a shared pointer from another compatible shared pointer,
++	// increasing the refcount.
++	//
++	// This converting constructor is enabled whenever `U*` is implicitly
++	// convertible to `T*`. This allows the usual implicit conversions
++	// between base-and-derived types.
++	//
++	// Since this creates a new reference to the pointed-to object, the
++	// refcount is increased. Unlike for move operations, the source
++	// pointer is left untouched.
++	template <typename U, typename = isp_detail::enable_if_t<isp_detail::is_convertible_v<U*, T*> > >
++	intrusive_shared_ptr(intrusive_shared_ptr<U, RefcountPolicy> const & other) : ptr_(other.ptr_) {
++		if (ptr_ != nullptr) {
++			RefcountPolicy::retain(*ptr_);
++		}
++	}
++
++	// Moves a shared pointer into another one, nulling the source.
++	//
++	// Since this moves the ownership from one pointer to another, no
++	// refcount increment or decrement is required. The moved-from pointer
++	// becomes a null pointer, as if it had been default-constructed.
++	constexpr intrusive_shared_ptr(intrusive_shared_ptr && other) noexcept : ptr_(other.ptr_) {
++		other.ptr_ = nullptr;
++	}
++
++	// Moves a shared pointer to a type `U` into a shared pointer
++	// to a type `T`.
++	//
++	// This converting constructor is enabled whenever `U*` is implicitly
++	// convertible to `T*`. This allows the usual implicit conversions
++	// between base-and-derived types.
++	//
++	// Since this moves the ownership from one pointer to another, no
++	// refcount increment or decrement is required. The moved-from pointer
++	// becomes a null pointer, as if it had been default-constructed.
++	template <typename U, typename = isp_detail::enable_if_t<isp_detail::is_convertible_v<U*, T*> > >
++	constexpr intrusive_shared_ptr(intrusive_shared_ptr<U, RefcountPolicy>&& other) noexcept : ptr_(other.ptr_) {
++		other.ptr_ = nullptr;
++	}
++
++	// Destroys a shared pointer.
++	//
++	// The destruction of the shared pointer implies that one fewer reference
++	// to the pointed-to object exist, which means that the refcount of the
++	// pointed-to object is decremented.
++	//
++	// If that decrement causes the refcount to reach 0, the refcounting
++	// policy must destroy the pointed-to object and perform any cleanup
++	// associated to it (such as freeing the allocated memory).
++	~intrusive_shared_ptr() {
++		reset();
++	}
++
++	// Copy-assigns a shared pointer.
++	//
++	// Since this creates a new reference to the pointed-to object, the
++	// refcount is increased. Unlike for move operations, the source
++	// pointer is left untouched.
++	//
++	// If the destination shared pointer is pointing to an object before
++	// the assignment, the refcount is decremented on that object after
++	// the assignment is performed.
++	intrusive_shared_ptr&
++	operator=(intrusive_shared_ptr const& other)
++	{
++		reset(other.get(), retain);
++		return *this;
++	}
++
++	// Copy-assigns a shared pointer, enabling implicit conversions.
++	//
++	// This converting copy-assignment is enabled whenever `U*` is implicitly
++	// convertible to `T*`. This allows the usual implicit conversions
++	// between base-and-derived types.
++	//
++	// Since this creates a new reference to the pointed-to object, the
++	// refcount is increased. Unlike for move operations, the source
++	// pointer is left untouched.
++	//
++	// If the destination shared pointer is pointing to an object before
++	// the assignment, the refcount is decremented on that object after
++	// the assignment is performed.
++	template <typename U, typename = isp_detail::enable_if_t<isp_detail::is_convertible_v<U*, T*> > >
++	intrusive_shared_ptr&
++	operator=(intrusive_shared_ptr<U, RefcountPolicy> const& other)
++	{
++		reset(other.get(), retain);
++		return *this;
++	}
++
++	// Move-assigns a shared pointer.
++	//
++	// Since this moves the ownership from one pointer to another, no
++	// refcount increment or decrement is required. The moved-from pointer
++	// becomes a null pointer, as if it had been default-constructed.
++	//
++	// If the destination shared pointer is pointing to an object before
++	// the assignment, the refcount is decremented on that object after
++	// the assignment is performed.
++	intrusive_shared_ptr&
++	operator=(intrusive_shared_ptr&& other)
++	{
++		reset(other.get(), no_retain);
++		other.ptr_ = nullptr;
++		return *this;
++	}
++
++	// Move-assigns a shared pointer, enabling implicit conversions.
++	//
++	// This converting move-assignment is enabled whenever `U*` is implicitly
++	// convertible to `T*`. This allows the usual implicit conversions
++	// between base-and-derived types.
++	//
++	// Since this moves the ownership from one pointer to another, no
++	// refcount increment or decrement is required. The moved-from pointer
++	// becomes a null pointer, as if it had been default-constructed.
++	//
++	// If the destination shared pointer is pointing to an object before
++	// the assignment, the refcount is decremented on that object after
++	// the assignment is performed.
++	template <typename U, typename = isp_detail::enable_if_t<isp_detail::is_convertible_v<U*, T*> > >
++	intrusive_shared_ptr&
++	operator=(intrusive_shared_ptr<U, RefcountPolicy>&& other)
++	{
++		reset(other.get(), no_retain);
++		other.ptr_ = nullptr;
++		return *this;
++	}
++
++	// Resets a shared pointer to a null pointer, as if calling `reset()`.
++	//
++	// If the destination shared pointer is pointing to an object before
++	// the assignment, the refcount is decremented on that object after
++	// the assignment is performed.
++	intrusive_shared_ptr&
++	operator=(isp_detail::nullptr_t) noexcept
++	{
++		reset();
++		return *this;
++	}
++
++	// Returns a reference to the object pointed-to by the shared pointer.
++	constexpr T&
++	operator*() const noexcept
++	{
++		return *ptr_;
++	}
++	constexpr pointer
++	operator->() const noexcept
++	{
++		return ptr_;
++	}
++
++	// Implicit conversion to bool, returning whether the shared pointer is null.
++	explicit constexpr
++	operator bool() const noexcept
++	{
++		return ptr_ != nullptr;
++	}
++
++	// Sets a shared pointer to null.
++	//
++	// If the shared pointer is pointing to an object, the refcount is
++	// decremented on that object.
++	intrusive_shared_ptr&
++	reset() noexcept
++	{
++		if (ptr_ != nullptr) {
++			RefcountPolicy::release(*ptr_);
++		}
++		ptr_ = nullptr;
++		return *this;
++	}
++
++	// Sets the object pointed-to by the shared pointer to the given object.
++	//
++	// This variant of `reset()` does not increment the refcount on the object
++	// assigned to the shared pointer.
++	//
++	// If the shared pointer is pointing to an object before calling `reset`,
++	// the refcount is decremented on that object.
++	intrusive_shared_ptr&
++	reset(pointer p, no_retain_t) noexcept
++	{
++		if (ptr_ != nullptr) {
++			RefcountPolicy::release(*ptr_);
++		}
++		ptr_ = p;
++		return *this;
++	}
++
++	// Sets the object pointed-to by the shared pointer to the given object.
++	//
++	// This variant of `reset()` increments the refcount on the object
++	// assigned to the shared pointer.
++	//
++	// If the shared pointer is pointing to an object before calling `reset`,
++	// the refcount is decremented on that object.
++	intrusive_shared_ptr&
++	reset(pointer p, retain_t) noexcept
++	{
++		// Make sure we don't release-before-we-retain in case of self-reset
++		pointer old = ptr_;
++		ptr_ = p;
++		if (ptr_ != nullptr) {
++			RefcountPolicy::retain(*ptr_);
++		}
++		if (old != nullptr) {
++			RefcountPolicy::release(*old);
++		}
++		return *this;
++	}
++
++	// Retrieves the raw pointer held by a shared pointer.
++	//
++	// The primary intended usage of this function is to aid bridging between
++	// code that uses shared pointers and code that does not, or simply to
++	// obtain a non-owning reference to the object managed by the shared pointer.
++	//
++	// After this operation, the shared pointer still manages the object it
++	// points to (unlike for `detach()`).
++	//
++	// One must not hold on to the pointer returned by `.get()` after the
++	// last shared pointer pointing to that object goes out of scope, since
++	// it will then be a dangling pointer. To try and catch frequent cases of
++	// misuse, calling `.get()` on a temporary shared pointer is not allowed.
++	constexpr pointer
++	get() const & noexcept
++	{
++		return ptr_;
++	}
++
++	constexpr pointer
++	    get() const&& noexcept = delete;
++
++	// Returns the raw pointer contained in a shared pointer, detaching
++	// ownership management from the shared pointer.
++	//
++	// This operation returns a pointer to the object pointed-to by the
++	// shared pointer, and severes the link between the shared pointer and
++	// that object. After this operation, the shared pointer is no longer
++	// responsible for managing the object, and instead whoever called
++	// `detach()` has that responsibility.
++	//
++	// `detach()` does _not_ decrement the refcount of the pointee, since
++	// the caller of `detach()` is responsible for managing the lifetime of
++	// that object.
++	//
++	// After a call to `detach()`, the shared pointer is null since it has
++	// no more object to manage.
++	constexpr pointer
++	detach() noexcept
++	{
++		pointer tmp = ptr_;
++		ptr_ = nullptr;
++		return tmp;
++	}
++
++private:
++	friend constexpr void
++	swap(intrusive_shared_ptr& a, intrusive_shared_ptr& b) noexcept
++	{
++		pointer tmp = a.ptr_;
++		a.ptr_ = b.ptr_;
++		b.ptr_ = tmp;
++	}
++
++	// For access to other.ptr_ in converting operations
++	template <typename U, typename Policy>
++	friend struct intrusive_shared_ptr;
++
++	pointer ptr_;
++};
++
++// Casts a shared pointer to a type `T` to a shared pointer to a type `U`
++// using `static_cast` on the underlying pointer type.
++//
++// The version of this function that takes a const reference to the source
++// shared pointer makes a copy, and as such it increments the refcount of the
++// pointed-to object (since a new reference is created). It leaves the source
++// shared pointer untouched.
++//
++// The version of this function that takes a rvalue-reference moves the
++// ownership from the source shared pointer to the destination shared pointer.
++// It does not increment the refcount, and the source shared pointer is in a
++// moved-from state (i.e. null).
++template <typename To, typename From, typename R>
++intrusive_shared_ptr<To, R>
++static_pointer_cast(intrusive_shared_ptr<From, R> const& ptr)
++{
++	return intrusive_shared_ptr<To, R>(static_cast<To*>(ptr.get()), retain);
++}
++template <typename To, typename From, typename R>
++intrusive_shared_ptr<To, R>
++static_pointer_cast(intrusive_shared_ptr<From, R>&& ptr)
++{
++	return intrusive_shared_ptr<To, R>(static_cast<To*>(ptr.detach()), no_retain);
++}
++
++// Const-casts a shared pointer to a type `cv-T` to a shared pointer to a
++// type `T` (without cv-qualifiers) using `const_cast` on the underlying
++// pointer type.
++//
++// The version of this function that takes a const reference to the source
++// shared pointer makes a copy, and as such it increments the refcount of the
++// pointed-to object (since a new reference is created). It leaves the source
++// shared pointer untouched.
++//
++// The version of this function that takes a rvalue-reference moves the
++// ownership from the source shared pointer to the destination shared pointer.
++// It does not increment the refcount, and the source shared pointer is in a
++// moved-from state (i.e. null).
++template <typename To, typename From, typename R>
++intrusive_shared_ptr<To, R>
++const_pointer_cast(intrusive_shared_ptr<From, R> const& ptr) noexcept
++{
++	return intrusive_shared_ptr<To, R>(const_cast<To*>(ptr.get()), retain);
++}
++template <typename To, typename From, typename R>
++intrusive_shared_ptr<To, R>
++const_pointer_cast(intrusive_shared_ptr<From, R>&& ptr) noexcept
++{
++	return intrusive_shared_ptr<To, R>(const_cast<To*>(ptr.detach()), no_retain);
++}
++
++// Casts a shared pointer to a type `T` to a shared pointer to a type `U`
++// using `reinterpret_cast` on the underlying pointer type.
++//
++// The version of this function that takes a const reference to the source
++// shared pointer makes a copy, and as such it increments the refcount of the
++// pointed-to object (since a new reference is created). It leaves the source
++// shared pointer untouched.
++//
++// The version of this function that takes a rvalue-reference moves the
++// ownership from the source shared pointer to the destination shared pointer.
++// It does not increment the refcount, and the source shared pointer is in a
++// moved-from state (i.e. null).
++//
++// WARNING:
++// This function makes it possible to cast pointers between unrelated types.
++// This rarely makes sense, and when it does, it can often point to a design
++// problem. You should have red lights turning on when you're about to use
++// this function.
++template<typename To, typename From, typename R>
++intrusive_shared_ptr<To, R>
++reinterpret_pointer_cast(intrusive_shared_ptr<From, R> const& ptr) noexcept
++{
++	return intrusive_shared_ptr<To, R>(reinterpret_cast<To*>(ptr.get()), retain);
++}
++template<typename To, typename From, typename R>
++intrusive_shared_ptr<To, R>
++reinterpret_pointer_cast(intrusive_shared_ptr<From, R>&& ptr) noexcept
++{
++	return intrusive_shared_ptr<To, R>(reinterpret_cast<To*>(ptr.detach()), no_retain);
++}
++
++// Comparison operations between:
++// - two shared pointers
++// - a shared pointer and nullptr_t
++// - a shared pointer and a raw pointer
++template <typename T, typename U, typename R, typename = isp_detail::WhenComparable<T*, U*> >
++bool
++operator==(intrusive_shared_ptr<T, R> const& x, intrusive_shared_ptr<U, R> const& y)
++{
++	return x.get() == y.get();
++}
++
++template <typename T, typename U, typename R, typename = isp_detail::WhenComparable<T*, U*> >
++bool
++operator!=(intrusive_shared_ptr<T, R> const& x, intrusive_shared_ptr<U, R> const& y)
++{
++	return x.get() != y.get();
++}
++
++template <typename T, typename U, typename R, typename = isp_detail::WhenComparable<T*, U*> >
++bool
++operator==(intrusive_shared_ptr<T, R> const& x, U* y)
++{
++	return x.get() == y;
++}
++
++template <typename T, typename U, typename R, typename = isp_detail::WhenComparable<T*, U*> >
++bool
++operator!=(intrusive_shared_ptr<T, R> const& x, U* y)
++{
++	return x.get() != y;
++}
++
++template <typename T, typename U, typename R, typename = isp_detail::WhenComparable<T*, U*> >
++bool
++operator==(T* x, intrusive_shared_ptr<U, R> const& y)
++{
++	return x == y.get();
++}
++
++template <typename T, typename U, typename R, typename = isp_detail::WhenComparable<T*, U*> >
++bool
++operator!=(T* x, intrusive_shared_ptr<U, R> const& y)
++{
++	return x != y.get();
++}
++
++template <typename T, typename R>
++bool
++operator==(intrusive_shared_ptr<T, R> const& x, isp_detail::nullptr_t) noexcept
++{
++	return x.get() == nullptr;
++}
++
++template <typename T, typename R>
++bool
++operator==(isp_detail::nullptr_t, intrusive_shared_ptr<T, R> const& x) noexcept
++{
++	return nullptr == x.get();
++}
++
++template <typename T, typename R>
++bool
++operator!=(intrusive_shared_ptr<T, R> const& x, isp_detail::nullptr_t) noexcept
++{
++	return x.get() != nullptr;
++}
++
++template <typename T, typename R>
++bool
++operator!=(isp_detail::nullptr_t, intrusive_shared_ptr<T, R> const& x) noexcept
++{
++	return nullptr != x.get();
++}
++} // end namespace libkern
++
++#endif // !XNU_LIBKERN_LIBKERN_CXX_INTRUSIVE_SHARED_PTR_H
+--- a/Kernel/xnu/osfmk/conf/files
++++ b/Kernel/xnu/osfmk/conf/files
+@@ -202,6 +202,7 @@
+ osfmk/kern/memset_s.c		standard
+ osfmk/kern/copyout_shim.c	optional copyout_shim
+ osfmk/kern/suid_cred.c		standard
++osfmk/kern/task_ident.c		standard
+ 
+ ./mach/clock_server.c			standard
+ ./mach/clock_priv_server.c		standard
+--- a/Kernel/xnu/osfmk/kern/Makefile
++++ b/Kernel/xnu/osfmk/kern/Makefile
+@@ -70,6 +70,7 @@
+ 	simple_lock.h \
+ 	startup.h \
+ 	task.h \
++	task_ident.h \
+ 	telemetry.h \
+ 	thread.h \
+ 	thread_call.h \
+--- a/Kernel/xnu/osfmk/kern/ipc_kobject.c
++++ b/Kernel/xnu/osfmk/kern/ipc_kobject.c
+@@ -145,6 +145,7 @@
+ #include <kern/counters.h>
+ #include <kern/work_interval.h>
+ #include <kern/suid_cred.h>
++#include <kern/task_ident.h>
+ 
+ #include <vm/vm_protos.h>
+ 
+@@ -1066,6 +1067,10 @@
+ 			work_interval_port_notify(request_header);
+ 			return TRUE;
+ 
++		case IKOT_TASK_ID_TOKEN:
++			task_id_token_notify(request_header);
++			return TRUE;
++
+ 		case IKOT_SUID_CRED:
+ 			suid_cred_notify(request_header);
+ 			return TRUE;
+--- a/Kernel/xnu/osfmk/kern/ipc_kobject.h
++++ b/Kernel/xnu/osfmk/kern/ipc_kobject.h
+@@ -141,7 +141,9 @@
+  * Add new entries here and adjust IKOT_UNKNOWN.
+  * Please keep ipc/ipc_object.c:ikot_print_array up to date.
+  */
+-#define IKOT_UNKNOWN                    49      /* magic catchall       */
++/* 49 reserved for modern TASK_INSPECT; do not reuse it for tokens. */
++#define IKOT_TASK_ID_TOKEN              50
++#define IKOT_UNKNOWN                    51      /* magic catchall       */
+ #define IKOT_MAX_TYPE   (IKOT_UNKNOWN+1)        /* # of IKOT_ types	*/
+ 
+ #ifdef MACH_KERNEL_PRIVATE
+--- a/Kernel/xnu/osfmk/kern/ipc_tt.h
++++ b/Kernel/xnu/osfmk/kern/ipc_tt.h
+@@ -197,3 +197,5 @@
+ 	ipc_space_inspect_t     space);
+ 
+ #endif  /* _KERN_IPC_TT_H_ */
++
++#include <kern/task_ident.h>
+--- a/Kernel/xnu/osfmk/kern/task_ident.c
++++ b/Kernel/xnu/osfmk/kern/task_ident.c
+@@ -0,0 +1,228 @@
++/*
++ * Copyright (c) 2020 Apple Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted and modified from Apple XNU (xnu-8020.140.41) for
++ * ravynOS Darwin 19.6 compatibility (2026-10-24 to 2026-11-15).
++ * Included in support of clause 2.2(b) of the Apple Public Source
++ * License, Version 2.0.
++ */
++
++
++#include <os/refcnt.h>
++#include <kern/task_ident.h>
++#include <kern/task.h>
++#include <kern/ipc_tt.h>
++#include <kern/ipc_kobject.h>
++#include <kern/kalloc.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_space.h>
++#include <mach/notify.h>
++#include <mach/task.h>
++
++/* Keep the exact BSD proc_ident layout without importing BSD internals into
++ * osfmk. proc_find_ident validates PID, uniqueid and exec identity version. */
++struct proc_ident { uint64_t p_uniqueid; int p_pid; int p_idversion; };
++struct proc;
++struct ucred;
++extern struct proc *proc_find(int);
++extern struct proc *proc_find_ident(const struct proc_ident *);
++extern struct proc_ident proc_ident(struct proc *);
++extern int proc_rele(struct proc *);
++extern task_t proc_task(struct proc *);
++extern kern_return_t task_conversion_eval(task_t, task_t);
++#if CONFIG_MACF
++extern int mac_proc_check_task_id_token_get_task(struct proc *, unsigned int);
++#endif
++
++struct task_id_token {
++    struct proc_ident ident;
++    ipc_port_t port;
++    os_refcnt_t refs;
++};
++
++void
++task_id_token_release(task_id_token_t token)
++{
++    if (!token || os_ref_release(&token->refs) != 0) return;
++    ipc_port_t port = token->port;
++    if (IP_VALID(port)) {
++        /* Serialize the last release with converter try-retains. A converter
++         * must neither resurrect the object nor dereference a freed token. */
++        ip_lock(port);
++        assert(ip_get_kobject(port) == (ipc_kobject_t)token);
++        ipc_kobject_set_atomically(port, IKO_NULL, IKOT_NONE);
++        ip_unlock(port);
++        ipc_port_dealloc_kernel(port);
++    }
++    bzero(token, sizeof(*token));
++    kfree(token, sizeof(*token));
++}
++
++task_id_token_t
++convert_port_to_task_id_token(ipc_port_t port)
++{
++    task_id_token_t token = TASK_ID_TOKEN_NULL;
++    if (!IP_VALID(port)) return token;
++    ip_lock(port);
++    if (ip_active(port) && ip_kotype(port) == IKOT_TASK_ID_TOKEN) {
++        task_id_token_t candidate = (task_id_token_t)ip_get_kobject(port);
++        if (candidate && os_ref_retain_try(&candidate->refs)) token = candidate;
++    }
++    ip_unlock(port);
++    return token;
++}
++
++ipc_port_t
++convert_task_id_token_to_port(task_id_token_t token)
++{
++    if (!token) return IP_NULL;
++    boolean_t donated = ipc_kobject_make_send_lazy_alloc_port(&token->port,
++        (ipc_kobject_t)token, IKOT_TASK_ID_TOKEN);
++    ipc_port_t port = token->port;
++    if (!donated) task_id_token_release(token);
++    return port;
++}
++
++void
++task_id_token_notify(mach_msg_header_t *message)
++{
++    /* Called only after ipc_kobject_notify verifies the kernel audit/security
++     * trailer. A stale no-senders notification still owns its donated ref. */
++    ipc_port_t port = message->msgh_remote_port;
++    ip_lock(port);
++    task_id_token_t token = (task_id_token_t)ip_get_kobject(port);
++    assert(ip_active(port) && ip_kotype(port) == IKOT_TASK_ID_TOKEN && token);
++    ip_unlock(port);
++    task_id_token_release(token);
++}
++
++kern_return_t
++task_create_identity_token(task_t task, task_id_token_t *out)
++{
++    if (!out) return KERN_INVALID_ARGUMENT;
++    *out = TASK_ID_TOKEN_NULL;
++    if (task == TASK_NULL || task == kernel_task) return KERN_INVALID_ARGUMENT;
++    /* Darwin 19 has no lookup-by-corpse-uniqueid lifetime protocol. */
++    if (is_corpsetask(task)) return KERN_NOT_SUPPORTED;
++    if (!task->active) return KERN_INVALID_ARGUMENT;
++    struct proc *p = proc_find(task_pid(task));
++    if (!p) return KERN_NOT_FOUND;
++    struct proc_ident identity = proc_ident(p);
++    if (proc_task(p) != task) {
++        proc_rele(p);
++        return KERN_NOT_FOUND;
++    }
++    proc_rele(p);
++    task_id_token_t token = kalloc(sizeof(*token));
++    if (!token) return KERN_RESOURCE_SHORTAGE;
++    bzero(token, sizeof(*token));
++    token->ident = identity;
++    os_ref_init_count(&token->refs, NULL, 1);
++    *out = token;
++    return KERN_SUCCESS;
++}
++
++static kern_return_t
++task_identity_token_resolve(task_id_token_t token, task_t *out)
++{
++    *out = TASK_NULL;
++    if (!token) return KERN_INVALID_ARGUMENT;
++    struct proc *p = proc_find_ident(&token->ident);
++    if (!p) return KERN_NOT_FOUND;
++    task_t task = proc_task(p);
++    if (task == TASK_NULL || task == kernel_task || !task->active) {
++        proc_rele(p);
++        return KERN_NOT_FOUND;
++    }
++    task_reference(task);
++    proc_rele(p);
++    *out = task;
++    return KERN_SUCCESS;
++}
++
++kern_return_t
++task_id_token_port_name_to_task(mach_port_name_t name, task_t *out)
++{
++    if (!out) return KERN_INVALID_ARGUMENT;
++    *out = TASK_NULL;
++    if (!MACH_PORT_VALID(name)) return KERN_INVALID_ARGUMENT;
++    ipc_port_t port;
++    kern_return_t kr = ipc_port_translate_send(current_space(), name, &port);
++    if (kr != KERN_SUCCESS) return KERN_INVALID_ARGUMENT;
++    task_id_token_t token = TASK_ID_TOKEN_NULL;
++    if (ip_kotype(port) == IKOT_TASK_ID_TOKEN) {
++        task_id_token_t candidate = (task_id_token_t)ip_get_kobject(port);
++        if (candidate && os_ref_retain_try(&candidate->refs)) token = candidate;
++    }
++    ip_unlock(port);
++    kr = task_identity_token_resolve(token, out);
++    task_id_token_release(token);
++    return kr;
++}
++
++kern_return_t
++task_identity_token_get_task_port(task_id_token_t token, task_flavor_t flavor,
++    mach_port_t *out)
++{
++    if (!out) return KERN_INVALID_ARGUMENT;
++    *out = IP_NULL;
++    if (flavor > TASK_FLAVOR_NAME) return KERN_INVALID_ARGUMENT;
++    /* Do not substitute a control port for an unsupported inspect flavor. */
++    if (flavor == TASK_FLAVOR_INSPECT) return KERN_NOT_SUPPORTED;
++    task_t task;
++    kern_return_t kr = task_identity_token_resolve(token, &task);
++    if (kr != KERN_SUCCESS) return kr;
++    if (flavor != TASK_FLAVOR_NAME && task_conversion_eval(current_task(), task)) {
++        task_deallocate(task);
++        return KERN_INVALID_ARGUMENT;
++    }
++#if CONFIG_MACF
++    if (task != current_task()) {
++        struct proc *p = proc_find_ident(&token->ident);
++        if (!p || proc_task(p) != task) {
++            if (p) proc_rele(p);
++            task_deallocate(task);
++            return KERN_NOT_FOUND;
++        }
++        int denied = mac_proc_check_task_id_token_get_task(p, flavor);
++        proc_rele(p);
++        if (denied) {
++            task_deallocate(task);
++            return KERN_DENIED;
++        }
++    }
++#endif
++    /* Each real converter consumes the referenced task. */
++    switch (flavor) {
++    case TASK_FLAVOR_CONTROL: *out = convert_task_to_port(task); break;
++    case TASK_FLAVOR_READ: *out = convert_task_read_to_port(task); break;
++    case TASK_FLAVOR_NAME: *out = convert_task_name_to_port(task); break;
++    default: task_deallocate(task); return KERN_INVALID_ARGUMENT;
++    }
++    return IP_VALID(*out) ? KERN_SUCCESS : KERN_FAILURE;
++}
+--- a/Kernel/xnu/osfmk/kern/task_ident.h
++++ b/Kernel/xnu/osfmk/kern/task_ident.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (c) 2020 Apple Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ *
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * NOTICE: Adapted and modified from Apple XNU (xnu-8020.140.41) for
++ * ravynOS Darwin 19.6 compatibility (2026-10-24 to 2026-11-15).
++ * Included in support of clause 2.2(b) of the Apple Public Source
++ * License, Version 2.0.
++ */
++
++
++#ifndef _KERN_TASK_IDENT_H
++#define _KERN_TASK_IDENT_H
++#include <kern/kern_types.h>
++#include <mach/mach_types.h>
++#include <mach/task_info.h>
++__BEGIN_DECLS
++typedef struct task_id_token *task_id_token_t;
++#define TASK_ID_TOKEN_NULL ((task_id_token_t)0)
++kern_return_t task_id_token_port_name_to_task(mach_port_name_t, task_t *);
++void task_id_token_release(task_id_token_t);
++ipc_port_t convert_task_id_token_to_port(task_id_token_t);
++task_id_token_t convert_port_to_task_id_token(ipc_port_t);
++void task_id_token_notify(mach_msg_header_t *);
++kern_return_t task_create_identity_token(task_t, task_id_token_t *);
++kern_return_t task_identity_token_get_task_port(task_id_token_t, task_flavor_t, mach_port_t *);
++__END_DECLS
++#endif
+--- a/Kernel/xnu/osfmk/kern/zalloc.c
++++ b/Kernel/xnu/osfmk/kern/zalloc.c
+@@ -2426,6 +2426,7 @@
+ 	z->zone_destruction = FALSE;
+ 	z->cpu_cache_enabled = FALSE;
+ 	z->clear_memory = FALSE;
++	z->zero_on_free = FALSE;
+ 
+ #if CONFIG_ZLEAKS
+ 	z->zleak_capture = 0;
+@@ -4218,6 +4219,9 @@
+ 	}
+ 
+ 	if (!gzfreed) {
++		if (zone->zero_on_free) {
++			bzero(addr, zone->elem_size);
++		}
+ 		poison = zfree_poison_element(zone, elem);
+ 	}
+ 
+@@ -5398,3 +5402,66 @@
+ }
+ 
+ #endif /* DEBUG || DEVELOPMENT */
++
++
++/* XNU 8020 allocation contracts on the native Darwin 19 zone allocator.
++ * Ordinary zones remain ordinary zone_t objects; never alias a modern view.
++ */
++zone_t
++zone_create(const char *name, vm_size_t size, zone_create_flags_t flags)
++{
++    const uint64_t supported = ZC_NOCACHING | ZC_ZFREE_CLEARMEM | ZC_NOGC |
++        ZC_NOENCRYPT | ZC_ALIGNMENT_REQUIRED | ZC_NOGZALLOC | ZC_NOCALLOUT;
++    if (!name || !size || ((uint64_t)flags & ~supported))
++        panic("zone_create: unsupported flags 0x%llx", (uint64_t)flags);
++    zone_t zone = zinit(size, 0, 0, name);
++    if (zone == ZONE_NULL) panic("zone_create: allocation failed");
++    /* Disable caching for these new zones: every free traverses the clearing
++     * path above, including on kernels built with CONFIG_ZCACHE enabled. */
++    zone_change(zone, Z_CACHING_ENABLED, FALSE);
++    zone->zero_on_free = (flags & ZC_ZFREE_CLEARMEM) != 0;
++    if (flags & ZC_NOGC) zone_change(zone, Z_COLLECT, FALSE);
++    if (flags & ZC_NOENCRYPT) zone_change(zone, Z_NOENCRYPT, TRUE);
++    if (flags & ZC_ALIGNMENT_REQUIRED) zone_change(zone, Z_ALIGNMENT_REQUIRED, TRUE);
++    if (flags & ZC_NOGZALLOC) zone_change(zone, Z_GZALLOC_EXEMPT, TRUE);
++    if (flags & ZC_NOCALLOUT) zone_change(zone, Z_NOCALLOUT, TRUE);
++    return zone;
++}
++
++void *
++zalloc_flags(zone_t zone, zalloc_flags_t flags)
++{
++    const zalloc_flags_t supported = Z_NOWAIT | Z_NOPAGEWAIT | Z_ZERO | Z_NOFAIL;
++    if (zone == ZONE_NULL || (flags & ~supported) ||
++        ((flags & Z_NOFAIL) && (flags & Z_NOWAIT)))
++        panic("zalloc_flags: invalid zone/flags 0x%x", flags);
++    void *address;
++    if (flags & Z_NOWAIT) address = zalloc_noblock(zone);
++    else if (flags & Z_NOPAGEWAIT) address = zalloc_nopagewait(zone);
++    else address = zalloc(zone);
++    if (!address && (flags & Z_NOFAIL)) panic("zalloc_flags: no-fail allocation failed");
++    if (address && (flags & Z_ZERO)) {
++        vm_size_t size = zone->elem_size;
++#if KASAN_ZALLOC
++        size -= 2 * zone->kasan_redzone;
++#endif
++        bzero(address, size);
++    }
++    return address;
++}
++
++void
++kern_os_zfree(zone_t zone, void *address, vm_size_t size)
++{
++    if (!address) return;
++    zone_t owner = ZONE_NULL;
++    vm_size_t element_size = zone_element_size(address, &owner);
++    if (zone != ZONE_NULL && element_size && owner == zone) {
++        if (size > element_size) panic("kern_os_zfree: size exceeds zone element");
++        zfree(zone, address);
++    } else {
++        /* OSObject::operator new in this tree uses kalloc_tag_bt. Subclasses
++         * that override allocation therefore keep its matching sized free. */
++        kfree(address, size);
++    }
++}
+--- a/Kernel/xnu/osfmk/kern/zalloc.h
++++ b/Kernel/xnu/osfmk/kern/zalloc.h
+@@ -76,10 +76,13 @@
+ typedef uint16_t zone_id_t;
+ typedef uint32_t zalloc_flags_t;
+ typedef uint32_t zro_atomic_op_t;
+-typedef uint64_t zone_create_flags_t;
+ typedef uint32_t zone_create_ro_id_t;
+-enum { ZC_READONLY=0x00800000, ZC_ZFREE_CLEARMEM=0x02000000,
+-       ZC_NOGC=0x04000000, ZC_NOCACHING=0x00000020 };
++__options_decl(zone_create_flags_t, uint64_t, {
++ ZC_NONE=0, ZC_NOCACHING=0x00000020, ZC_READONLY=0x00800000,
++ ZC_ZFREE_CLEARMEM=0x02000000, ZC_NOGC=0x04000000,
++ ZC_NOENCRYPT=0x08000000, ZC_ALIGNMENT_REQUIRED=0x10000000,
++ ZC_NOGZALLOC=0x20000000, ZC_NOCALLOUT=0x40000000
++});
+ enum { Z_WAITOK=0, Z_NOWAIT=0x0001, Z_NOPAGEWAIT=0x0002,
+        Z_ZERO=0x0004, Z_NOFAIL=0x8000 };
+ enum { ZC_RO_ID_SANDBOX=0, ZC_RO_ID_PROFILE=1, ZC_RO_ID_PROTOBOX=2,
+@@ -91,6 +94,12 @@
+  ZRO_ATOMIC_ADD_8=0x41,ZRO_ATOMIC_ADD_16=0x42,ZRO_ATOMIC_ADD_32=0x44,ZRO_ATOMIC_ADD_64=0x48,
+  ZRO_ATOMIC_XCHG_8=0x51,ZRO_ATOMIC_XCHG_16=0x52,ZRO_ATOMIC_XCHG_32=0x54,ZRO_ATOMIC_XCHG_64=0x58
+ };
++__BEGIN_DECLS
++extern zone_t zone_create(const char *, vm_size_t, zone_create_flags_t);
++extern void *zalloc_flags(zone_t, zalloc_flags_t);
++extern void kern_os_zfree(zone_t, void *, vm_size_t);
++__END_DECLS
++
+ extern zone_id_t zone_create_ro(const char *, vm_size_t, zone_create_flags_t, zone_create_ro_id_t);
+ extern void *zalloc_ro(zone_id_t, zalloc_flags_t);
+ extern void zalloc_ro_mut(zone_id_t, void *, vm_offset_t, const void *, vm_size_t);
+@@ -183,7 +192,8 @@
+ 	/* boolean_t */ cpu_cache_enabled  :1,
+ 	/* boolean_t */ clear_memory       :1,
+ 	/* boolean_t */ zone_destruction   :1,
+-	/* future    */ _reserved          :33;
++	/* boolean_t */ zero_on_free       :1,
++	/* future    */ _reserved          :32;
+ 
+ 	int             index;          /* index into zone_info arrays for this zone */
+ 	const char      *zone_name;     /* a name for the zone */
+--- a/Kernel/xnu/osfmk/mach/kern_return.h
++++ b/Kernel/xnu/osfmk/mach/kern_return.h
+@@ -323,6 +323,10 @@
+ /* The provided buffer is of insufficient size for the requested data.
+  */
+ 
++/* XNU 8020 task identity protocol return values. */
++#define KERN_DENIED 53
++#define KERN_NOT_FOUND 56
++
+ #define KERN_RETURN_MAX                 0x100
+ /* Maximum return value allowable
+  */
+--- a/Kernel/xnu/osfmk/mach/mach_types.defs
++++ b/Kernel/xnu/osfmk/mach/mach_types.defs
+@@ -174,6 +174,14 @@
+ 		destructor: thread_deallocate(thread_act_t)
+ #endif	/* KERNEL_SERVER */
+ 		;
++
++type task_id_token_t = mach_port_t
++#if KERNEL_SERVER
++        intran: task_id_token_t convert_port_to_task_id_token(mach_port_t)
++        outtran: mach_port_t convert_task_id_token_to_port(task_id_token_t)
++        destructor: task_id_token_release(task_id_token_t)
++#endif
++        ;
+ 
+ type suid_cred_path_t = c_string[*:1024];
+ type suid_cred_uid_t = uint32_t;
+--- a/Kernel/xnu/osfmk/mach/mach_types.h
++++ b/Kernel/xnu/osfmk/mach/mach_types.h
+@@ -135,6 +135,7 @@
+ typedef struct clock                    *clock_ctrl_t;
+ typedef struct arcade_register          *arcade_register_t;
+ typedef struct suid_cred               *suid_cred_t;
++typedef struct task_id_token           *task_id_token_t;
+ 
+ /*
+  * OBSOLETE: lock_set interfaces are obsolete.
+@@ -193,6 +194,7 @@
+ typedef mach_port_t             clock_ctrl_t;
+ typedef mach_port_t             arcade_register_t;
+ typedef mach_port_t             suid_cred_t;
++typedef mach_port_t             task_id_token_t;
+ 
+ #endif  /* KERNEL */
+ 
+--- a/Kernel/xnu/osfmk/mach/task.defs
++++ b/Kernel/xnu/osfmk/mach/task.defs
+@@ -518,5 +518,11 @@
+ 		uid		: suid_cred_uid_t;
+ 	out	delegation	: suid_cred_t);
+ 
++/* Wire slots 3455 (mach_task_is_self), 3456 (dyld notify register). */
++skip;
++skip;
++routine task_create_identity_token(task: task_t; out token: task_id_token_t);
++routine task_identity_token_get_task_port(token: task_id_token_t;
++    flavor: task_flavor_t; out task_port: mach_port_t);
++
+ /* vim: set ft=c : */
+-
+--- a/Kernel/xnu/osfmk/vm/vm_protos.h
++++ b/Kernel/xnu/osfmk/vm/vm_protos.h
+@@ -518,6 +518,8 @@
+ 	vm_purgable_t   control,
+ 	int             *state);
+ 
++extern kern_return_t mach_memory_entry_phys_page_offset(ipc_port_t, vm_object_offset_t *);
++
+ extern kern_return_t mach_memory_entry_get_page_counts(
+ 	ipc_port_t      entry_port,
+ 	unsigned int    *resident_page_count,
+--- a/Kernel/xnu/osfmk/vm/vm_user.c
++++ b/Kernel/xnu/osfmk/vm/vm_user.c
+@@ -4532,3 +4532,44 @@
+ }
+ 
+ #endif /* __x86_64__ */
++
++kern_return_t
++mach_memory_entry_phys_page_offset(
++	ipc_port_t              entry_port,
++	vm_object_offset_t      *offset_p)
++{
++	vm_named_entry_t        mem_entry;
++	vm_object_t             object;
++	vm_object_offset_t      offset;
++	vm_object_offset_t      data_offset;
++
++	if (!offset_p || !IP_VALID(entry_port) ||
++        ip_kotype(entry_port) != IKOT_NAMED_ENTRY) return KERN_INVALID_ARGUMENT;
++    mem_entry = (vm_named_entry_t)ip_get_kobject(entry_port);
++	if (mem_entry == NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	named_entry_lock(mem_entry);
++
++	if (mem_entry->is_sub_map ||
++	    mem_entry->is_copy) {
++		named_entry_unlock(mem_entry);
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	assert(mem_entry->is_object);
++	object = mem_entry->backing.object;
++	if (object == VM_OBJECT_NULL) {
++		named_entry_unlock(mem_entry);
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	offset = mem_entry->offset;
++	data_offset = mem_entry->data_offset;
++
++	named_entry_unlock(mem_entry);
++
++	*offset_p = offset - trunc_page_64(offset) + data_offset;
++	return KERN_SUCCESS;
++}
+--- a/Kernel/xnu/security/mac_framework.h
++++ b/Kernel/xnu/security/mac_framework.h
+@@ -372,6 +372,7 @@
+ int     mac_proc_check_get_task_name(kauth_cred_t cred, struct proc *p);
+ int     mac_proc_check_get_task(kauth_cred_t cred, struct proc *p);
+ int     mac_proc_check_get_task_v80(kauth_cred_t cred, struct proc *p, unsigned int flavor);
++int     mac_proc_check_task_id_token_get_task(struct proc *, unsigned int);
+ int     mac_proc_check_expose_task(kauth_cred_t cred, struct proc *p);
+ int     mac_proc_check_inherit_ipc_ports(struct proc *p, struct vnode *cur_vp, off_t cur_offset, struct vnode *img_vp, off_t img_offset, struct vnode *scriptvp);
+ int     mac_proc_check_getaudit(proc_t proc);
+--- a/Kernel/xnu/security/mac_policy_v80.h
++++ b/Kernel/xnu/security/mac_policy_v80.h
+@@ -127,6 +127,10 @@
+ 	struct proc_ident *pident,
+ 	mac_policy_task_flavor_v80_t flavor
+ 	);
++
++typedef int mpo_proc_check_task_id_token_get_task_t(
++    kauth_cred_t cred, struct proc_ident *identity,
++    mac_policy_task_flavor_v80_t flavor);
+ 
+ typedef int mpo_proc_check_get_task_with_flavor_t(
+ 	kauth_cred_t cred,
+@@ -241,7 +245,7 @@
+ 	mpo_mount_label_internalize_t *mpo_mount_label_internalize; /* 96: mpo_mount_label_internalize */
+ 	mpo_proc_check_expose_task_with_flavor_t *mpo_proc_check_expose_task_with_flavor; /* 97: mpo_proc_check_expose_task_with_flavor */
+ 	mpo_proc_check_get_task_with_flavor_t *mpo_proc_check_get_task_with_flavor; /* 98: mpo_proc_check_get_task_with_flavor */
+-	uintptr_t unsupported_slot_99; /* 99: mpo_proc_check_task_id_token_get_task */
++	mpo_proc_check_task_id_token_get_task_t *mpo_proc_check_task_id_token_get_task; /* 99 */
+ 	uintptr_t unsupported_slot_100; /* 100: mpo_pipe_check_ioctl */
+ 	mpo_pipe_check_kqfilter_t *mpo_pipe_check_kqfilter; /* 101: mpo_pipe_check_kqfilter */
+ 	uintptr_t unsupported_slot_102; /* 102: mpo_reserved41 */
+@@ -584,7 +588,7 @@
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_mount_label_internalize) == 96 * sizeof(void *), "v80 slot 96");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_expose_task_with_flavor) == 97 * sizeof(void *), "v80 slot 97");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_get_task_with_flavor) == 98 * sizeof(void *), "v80 slot 98");
+-MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_99) == 99 * sizeof(void *), "v80 slot 99");
++MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_proc_check_task_id_token_get_task) == 99 * sizeof(void *), "v80 slot 99");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_100) == 100 * sizeof(void *), "v80 slot 100");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, mpo_pipe_check_kqfilter) == 101 * sizeof(void *), "v80 slot 101");
+ MAC_V80_ASSERT(__builtin_offsetof(struct mac_policy_ops_v80, unsupported_slot_102) == 102 * sizeof(void *), "v80 slot 102");
+@@ -862,7 +866,6 @@
+ 	if (modern->unsupported_slot_79 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_80 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_81 != 0) return ENOTSUP;
+-	if (modern->unsupported_slot_99 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_100 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_102 != 0) return ENOTSUP;
+ 	if (modern->unsupported_slot_108 != 0) return ENOTSUP;
+--- a/Kernel/xnu/security/mac_process.c
++++ b/Kernel/xnu/security/mac_process.c
+@@ -789,3 +789,24 @@
+ 
+ 	return error;
+ }
++
++/* Token redemption has its own v80 hook; it is not get_task_with_flavor.
++ * Preserve conservative legacy authorization for policies using the old ABI. */
++int
++mac_proc_check_task_id_token_get_task(struct proc *target, unsigned int flavor)
++{
++    if (!target || flavor > TASK_FLAVOR_NAME) return EINVAL;
++    kauth_cred_t cred = kauth_cred_proc_ref(current_proc());
++    int error;
++    if (flavor == TASK_FLAVOR_NAME) {
++        MAC_CHECK(proc_check_get_task_name, cred, target);
++    } else {
++        MAC_CHECK(proc_check_get_task, cred, target);
++    }
++    if (!error) {
++        struct proc_ident identity = proc_ident(target);
++        MAC_CHECK_V80(proc_check_task_id_token_get_task, (cred, &identity, flavor));
++    }
++    kauth_cred_unref(&cred);
++    return error;
++}

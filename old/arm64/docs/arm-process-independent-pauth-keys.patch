@@ -1,0 +1,65 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/machine-task-before-shared-keys.c	2026-10-28 16:54:01.456243646 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/osfmk/arm64/machine_task.c	2026-10-28 17:08:49.289763829 -0500
+@@ -275,11 +275,61 @@
+     return (isar1 & 0xff0) != 0 && (isar1 & 0xff000000) != 0;
+ }
+ 
++/* arm64e uses process-independent IA/DA keys for shared-cache pointers.
++ * IB/DB/GA remain task-owned and are inherited across fork, renewed on exec. */
++static uint64_t ravyn_shared_pauth_keys[4];
++static int ravyn_shared_pauth_ready;
++static void ravyn_shared_pauth_initialize(void)
++{
++    int expected=0;
++    if (__atomic_compare_exchange_n(&ravyn_shared_pauth_ready,&expected,1,FALSE,
++            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++        read_random(ravyn_shared_pauth_keys,sizeof(ravyn_shared_pauth_keys));
++        __atomic_store_n(&ravyn_shared_pauth_ready,2,__ATOMIC_RELEASE);
++    } else {
++        while (__atomic_load_n(&ravyn_shared_pauth_ready,__ATOMIC_ACQUIRE)!=2)
++            __asm__ volatile("yield");
++    }
++}
++
++boolean_t
++ravyn_sign_shared_cache_ptr(uint64_t value, unsigned key, uint64_t modifier,
++    uint64_t *signed_value)
++{
++    if (!ravyn_arm64e_reference_enabled() || (key!=0 && key!=2))
++        return FALSE;
++    ravyn_shared_pauth_initialize();
++    boolean_t interrupts=ml_set_interrupts_enabled(FALSE);
++    uint64_t oldlo,oldhi,oldctl,ctl;
++    __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(oldctl));
++    ctl=oldctl | (1ULL<<31) | (1ULL<<27);
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(ctl) : "memory");
++    if (key==0) {
++        __asm__ volatile("mrs %0, S3_0_C2_C1_0\n\tmrs %1, S3_0_C2_C1_1" : "=r"(oldlo),"=r"(oldhi));
++        __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1" :: "r"(ravyn_shared_pauth_keys[0]),"r"(ravyn_shared_pauth_keys[1]) : "memory");
++        __asm__ volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(value) : "r"(modifier));
++        __asm__ volatile("msr S3_0_C2_C1_0, %0\n\tmsr S3_0_C2_C1_1, %1" :: "r"(oldlo),"r"(oldhi) : "memory");
++    } else {
++        __asm__ volatile("mrs %0, S3_0_C2_C2_0\n\tmrs %1, S3_0_C2_C2_1" : "=r"(oldlo),"=r"(oldhi));
++        __asm__ volatile("msr S3_0_C2_C2_0, %0\n\tmsr S3_0_C2_C2_1, %1" :: "r"(ravyn_shared_pauth_keys[2]),"r"(ravyn_shared_pauth_keys[3]) : "memory");
++        __asm__ volatile(".arch_extension pauth\n\tpacda %0, %1" : "+r"(value) : "r"(modifier));
++        __asm__ volatile("msr S3_0_C2_C2_0, %0\n\tmsr S3_0_C2_C2_1, %1" :: "r"(oldlo),"r"(oldhi) : "memory");
++    }
++    __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(oldctl) : "memory");
++    ml_set_interrupts_enabled(interrupts);
++    *signed_value=value;
++    return TRUE;
++}
++
+ void
+ ravyn_user_pauth_exec(task_t task)
+ {
+-    if (ravyn_arm64e_reference_enabled())
++    if (ravyn_arm64e_reference_enabled()) {
++        ravyn_shared_pauth_initialize();
+         read_random(task->ravyn_user_pauth_keys, sizeof(task->ravyn_user_pauth_keys));
++        memcpy(task->ravyn_user_pauth_keys,ravyn_shared_pauth_keys,2*sizeof(uint64_t));
++        memcpy(task->ravyn_user_pauth_keys+4,ravyn_shared_pauth_keys+2,2*sizeof(uint64_t));
++    }
+ }
+ 
+ /* Called with interrupts masked, immediately before EL0 register restoration.

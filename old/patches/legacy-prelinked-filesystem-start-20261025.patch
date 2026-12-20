@@ -1,0 +1,58 @@
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8356,6 +8356,55 @@
+ 	if (!published) {
+ 		printf("RAVYN-KEXT-LEGACY catalogue publication failed; startup pending, reboot required\n");
+ 		attemptedResult = kOSKextReturnInternalError;
++		return attemptedResult;
++	}
++	/* Pure VFS modules have no IOKit personalities to trigger their start.
++	 * Monterey's collection loader cannot activate them through this legacy
++	 * kernel. Start only executable, prelinked filesystem modules already
++	 * admitted by the boot cache. Do not accept new code or explicit-load
++	 * modules from the daemon's codeless records.
++	 */
++	OSDictionary * filesystemKexts = copyKexts();
++	OSCollectionIterator * filesystemIterator = filesystemKexts ?
++	    OSCollectionIterator::withCollection(filesystemKexts) : NULL;
++	if (!filesystemIterator) {
++		OSSafeReleaseNULL(filesystemKexts);
++		attemptedResult = kOSKextReturnNoMemory;
++		return attemptedResult;
++	}
++	OSString * filesystemID = NULL;
++	OSReturn filesystemResult = kOSReturnSuccess;
++	const char filesystemPrefix[] = "com.apple.filesystems.";
++	while ((filesystemID = OSDynamicCast(OSString,
++	    filesystemIterator->getNextObject()))) {
++		const char * identifier = filesystemID->getCStringNoCopy();
++		if (!identifier || strncmp(identifier, filesystemPrefix,
++		    sizeof(filesystemPrefix) - 1)) {
++			continue;
++		}
++		OSKext * filesystem = OSDynamicCast(OSKext,
++		    filesystemKexts->getObject(filesystemID));
++		if (!filesystem || !filesystem->isPrelinked() ||
++		    !filesystem->declaresExecutable() || filesystem->isDriverKit() ||
++		    filesystem->getPropertyForHostArch("OSBundleRequireExplicitLoad") == kOSBooleanTrue) {
++			continue;
++		}
++		OSObject * raw = filesystem->getPropertyForHostArch(kIOKitPersonalitiesKey);
++		OSDictionary * personalities = OSDynamicCast(OSDictionary, raw);
++		if (raw && (!personalities || personalities->getCount())) {
++			continue;
++		}
++		filesystemResult = loadKextWithIdentifier(identifier, /* allowDefer */ false);
++		printf("RAVYN-KEXT-LEGACY filesystem start bundle=%s result=%d\n",
++		    identifier, filesystemResult);
++		if (filesystemResult != kOSReturnSuccess) {
++			break;
++		}
++	}
++	filesystemIterator->release();
++	filesystemKexts->release();
++	if (filesystemResult != kOSReturnSuccess) {
++		attemptedResult = filesystemResult;
+ 		return attemptedResult;
+ 	}
+ 	setKextdActive();

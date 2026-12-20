@@ -1,0 +1,131 @@
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -380,6 +380,38 @@
+ 	return retval;
+ }
+ 
++/* Monterey process identities: callers snapshot current/referenced processes. */
++struct proc_ident
++proc_ident(proc_t p)
++{
++	struct proc_ident ident = {
++		.p_pid = proc_pid(p),
++		.p_uniqueid = proc_uniqueid(p),
++		.p_idversion = proc_pidversion(p),
++	};
++
++	return ident;
++}
++
++proc_t
++proc_find_ident(struct proc_ident const *ident)
++{
++	proc_t proc = PROC_NULL;
++
++	proc = proc_find(ident->p_pid);
++	if (proc == PROC_NULL) {
++		return PROC_NULL;
++	}
++
++	if (proc_uniqueid(proc) != ident->p_uniqueid ||
++	    proc_pidversion(proc) != ident->p_idversion) {
++		proc_rele(proc);
++		return PROC_NULL;
++	}
++
++	return proc;
++}
++
+ proc_t
+ proc_find(int pid)
+ {
+@@ -1196,6 +1228,15 @@
+ }
+ 
+ int
++proc_isinitproc(proc_t p)
++{
++	if (initproc == NULL) {
++		return 0;
++	}
++	return p == initproc;
++}
++
++int
+ proc_pidversion(proc_t p)
+ {
+ 	return p->p_idversion;
+@@ -2098,6 +2139,12 @@
+ 	pidlist_free(pl);
+ }
+ 
++boolean_t
++proc_is_translated(proc_t p __unused)
++{
++	return 0;
++}
++
+ int
+ proc_is_classic(proc_t p __unused)
+ {
+--- a/bsd/sys/proc.h
++++ b/bsd/sys/proc.h
+@@ -266,6 +266,9 @@
+ 
+ /* find a process with a given pid. This comes with a reference which needs to be dropped by proc_rele */
+ extern proc_t proc_find(int pid);
++struct proc_ident;
++/* Returns a referenced live process only if all identity fields still match. */
++extern proc_t proc_find_ident(struct proc_ident const *ident);
+ /* returns a handle to current process which is referenced. The reference needs to be dropped with proc_rele */
+ extern proc_t proc_self(void);
+ /* releases the held reference on the process */
+@@ -357,6 +360,8 @@
+ 
+ task_t proc_task(proc_t);
+ extern int proc_pidversion(proc_t);
++extern int proc_isinitproc(proc_t);
++extern boolean_t proc_is_translated(proc_t);
+ extern uint32_t proc_persona_id(proc_t);
+ extern uint32_t proc_getuid(proc_t);
+ extern uint32_t proc_getgid(proc_t);
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -102,6 +102,16 @@
+  */
+ struct label;
+ 
++/* Monterey stable process identity; not embedded into the legacy proc layout. */
++struct proc_ident {
++    uint64_t p_uniqueid;
++    pid_t p_pid;
++    int p_idversion;
++};
++
++/* Snapshot only the current process or a process with a held reference. */
++extern struct proc_ident proc_ident(proc_t p);
++
+ /*
+  * One structure allocated per session.
+  */
+--- a/config/BSDKernel.exports
++++ b/config/BSDKernel.exports
+@@ -477,6 +477,7 @@
+ _proc_chrooted
+ _proc_exiting
+ _proc_find
++_proc_find_ident
+ _proc_forcequota
+ _proc_is64bit
+ _proc_is64bit_data
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -520,6 +520,8 @@
+ _proc_selfcsflags
+ _proc_task
+ _proc_uniqueid
++_proc_isinitproc
++_proc_is_translated
+ _proc_puniqueid
+ _proc_gettty
+ _proc_gettty_dev

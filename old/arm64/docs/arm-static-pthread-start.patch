@@ -1,0 +1,23 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/bootstrap-before-static-pthread.cpp	2026-10-28 11:21:46.707342485 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/libsa/bootstrap.cpp	2026-10-28 15:23:21.463058593 -0500
+@@ -833,9 +833,20 @@
+ 
+ #define COM_APPLE_KEC  "com.apple.kec."
+ 
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++extern "C" int ravyn_pthread_component_start(void);
++#endif
++
+ void
+ KLDBootstrap::loadKernelExternalComponents(void)
+ {
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    /* This board links the actual pthread KEC into the kernel. Register it
++     * at the normal external-component phase, before BSD initialization. */
++    if (ravyn_pthread_component_start() != 0)
++        panic("Unable to initialize static ARM pthread component");
++#endif
++
+ 	OSDictionary         * extensionsDict = NULL;// must release
+ 	OSCollectionIterator * keyIterator    = NULL;// must release
+ 	OSString             * bundleID       = NULL;// don't release

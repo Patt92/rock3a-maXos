@@ -1,0 +1,17 @@
+--- /mnt/build/ravynOS/arm64/build/source-before/arm-platform-personality.cpp	2026-10-18 04:03:40.879932743 -0500
++++ /mnt/build/ravynOS/src/ravynos/Kernel/xnu/iokit/KernelConfigTables.cpp	2026-10-28 11:21:46.682309549 -0500
+@@ -34,6 +34,14 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++    "   {"
++    "     'IOClass'         = RavynBCMPlatform;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = bcm2837;"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"

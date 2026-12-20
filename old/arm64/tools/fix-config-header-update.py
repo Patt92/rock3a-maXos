@@ -1,0 +1,3 @@
+from pathlib import Path
+import shutil,subprocess
+r=Path('/mnt/build/ravynOS');a=r/'arm64';p=r/'src/ravynos/Kernel/xnu/SETUP/config/mkheaders.c';b=a/'build/source-before/mkheaders-before-list-fix.c';assert not b.exists();shutil.copy2(p,b);s=p.read_text();needle='\t\tfl->f_next = fl_head;\n\t}\n\t(void) fclose(inf);';assert s.count(needle)==1;s=s.replace(needle,'\t\tfl->f_next = fl_head;\n\t\tfl_head = fl;\n\t}\n\t(void) fclose(inf);');p.write_text(s);(a/'docs/config-header-update-list.patch').write_text(subprocess.run(['diff','-u',str(b),str(p)],capture_output=True,text=True).stdout)

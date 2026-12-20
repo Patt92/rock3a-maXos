@@ -1,0 +1,108 @@
+--- a/Kernel/xnu/osfmk/ipc/mach_port.c
++++ b/Kernel/xnu/osfmk/ipc/mach_port.c
+@@ -80,6 +80,8 @@
+ #include <mach/vm_prot.h>
+ #include <mach/vm_map.h>
+ #include <kern/task.h>
++#include <kern/policy_internal.h>
++#include <kern/work_interval.h>
+ #include <kern/counters.h>
+ #include <kern/thread.h>
+ #include <kern/kalloc.h>
+@@ -2533,7 +2535,22 @@
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 	if (options->flags & MPO_TG_BLOCK_TRACKING) {
++#if CONFIG_THREAD_GROUPS || !defined(__x86_64__)
++		/* The performance-controller callouts are not backported for ARM. */
+ 		return KERN_NOT_SUPPORTED;
++#else
++		/* Monterey also compiles thread-group performance callouts out on
++		 * Intel. Preserve its real authorization and typed work-interval
++		 * validation before creating the guarded message queue. */
++		if (proc_get_effective_task_policy(current_task(), TASK_POLICY_ROLE) !=
++		    TASK_GRAPHICS_SERVER) {
++			return KERN_DENIED;
++		}
++		if (!work_interval_port_type_render_server(options->work_interval_port)) {
++			return KERN_INVALID_ARGUMENT;
++		}
++		init_flags |= IPC_PORT_INIT_TG_BLOCK_TRACKING;
++#endif
+ 	}
+ 	is_service_port = (options->flags & MPO_SERVICE_PORT) != 0;
+ 
+--- a/Kernel/xnu/osfmk/ipc/ipc_port.c
++++ b/Kernel/xnu/osfmk/ipc/ipc_port.c
+@@ -813,6 +813,7 @@
+ 	port->ip_service_port = FALSE;
+ 	port->ip_service_port_pdnotification = FALSE;
+     port->ip_splabel = NULL;
++	port->ip_tg_block_tracking = (flags & IPC_PORT_INIT_TG_BLOCK_TRACKING) != 0;
+     if (flags & IPC_PORT_INIT_FILTER_MESSAGE) {
+         port->ip_object.io_bits |= IP_BIT_FILTER_MSG;
+     }
+--- a/Kernel/xnu/osfmk/ipc/ipc_port.h
++++ b/Kernel/xnu/osfmk/ipc/ipc_port.h
+@@ -183,6 +183,7 @@
+ #endif
+ 	/* Appended private Sandbox label state; preserve the legacy port-field offsets above. */
+ 	void            *ip_splabel;
++	boolean_t       ip_tg_block_tracking; /* Intel render-server port classification */
+ };
+ 
+ 
+@@ -492,6 +493,7 @@
+ 	IPC_PORT_INIT_MESSAGE_QUEUE   = 0x00000002,
+ 	IPC_PORT_INIT_SPECIAL_REPLY   = 0x00000004,
+ 	IPC_PORT_INIT_FILTER_MESSAGE  = 0x00000008,
++	IPC_PORT_INIT_TG_BLOCK_TRACKING = 0x00000010,
+ });
+ 
+ /* Initialize a newly-allocated port */
+--- a/Kernel/xnu/osfmk/kern/work_interval.c
++++ b/Kernel/xnu/osfmk/kern/work_interval.c
+@@ -183,6 +183,20 @@
+ 	return kr;
+ }
+ 
++
++/* Validate the actual work-interval kobject and render-server type. */
++boolean_t
++work_interval_port_type_render_server(mach_port_name_t name)
++{
++	struct work_interval *interval = NULL;
++	if (port_name_to_work_interval(name, &interval) != KERN_SUCCESS) {
++		return FALSE;
++	}
++	boolean_t render_server = (interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK) ==
++	    WORK_INTERVAL_TYPE_CA_RENDER_SERVER;
++	wi_release(interval);
++	return render_server;
++}
+ 
+ /*
+  * work_interval_port_notify
+--- a/Kernel/xnu/osfmk/kern/work_interval.h
++++ b/Kernel/xnu/osfmk/kern/work_interval.h
+@@ -64,6 +64,9 @@
+ extern kern_return_t
+ kern_work_interval_create(thread_t thread, struct kern_work_interval_create_args *create_params);
+ 
++extern boolean_t
++work_interval_port_type_render_server(mach_port_name_t name);
++
+ extern kern_return_t
+ kern_work_interval_destroy(thread_t thread, uint64_t work_interval_id);
+ extern kern_return_t
+--- a/Kernel/xnu/osfmk/mach/port.h
++++ b/Kernel/xnu/osfmk/mach/port.h
+@@ -410,7 +410,7 @@
+ #define MPO_DENAP_RECEIVER      0x40    /* Mark the port as App de-nap receiver */
+ #define MPO_IMMOVABLE_RECEIVE   0x80    /* Mark the port as immovable; protected by the guard context */
+ #define MPO_FILTER_MSG          0x100   /* Apply Sandbox message filtering to this port */
+-#define MPO_TG_BLOCK_TRACKING   0x200   /* Thread-group blocking tracking (not implemented here) */
++#define MPO_TG_BLOCK_TRACKING   0x200   /* Render-server blocking classification; performance callouts absent on Intel */
+ #define MPO_SERVICE_PORT        0x400   /* Create a launchd service port with Sandbox label */
+ #define MPO_CONNECTION_PORT     0x800   /* Derive a connection label from a service port */
+ 

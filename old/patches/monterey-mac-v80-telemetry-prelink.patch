@@ -1,0 +1,11 @@
+--- a/tools/prelink-drivers.py
++++ b/tools/prelink-drivers.py
+@@ -65,7 +65,7 @@
+         elif info["CFBundleIdentifier"] == "com.apple.kpi.bsd" and options.monterey_proc_ident:
+             names += ["_proc_find_ident"]
+         if info["CFBundleIdentifier"] == "com.apple.kpi.dsep" and options.mac_v80_probe:
+-            names += ["_mac_policy_register_v80"]
++            names += ["_mac_policy_register_v80", "_mac_schedule_telemetry"]
+         if names:
+             # These real x86 kernel implementations are absent from the demo's
+             # private-KPI whitelist. Extend only its undefined-symbol interface;

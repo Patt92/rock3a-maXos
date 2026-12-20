@@ -1,0 +1,89 @@
+--- a/osfmk/arm64/machine_task.c
++++ b/osfmk/arm64/machine_task.c
+@@ -321,13 +321,15 @@
+     return TRUE;
+ }
+ 
++extern boolean_t ravyn_task_uses_user_jop(task_t task);
++
+ /* Authenticate the ABI's process-independent function-pointer arguments.
+  * Preserve authentication failure poison; never strip an unverified pointer. */
+ uint64_t
+ ravyn_auth_user_function_ptr(task_t task, uint64_t value)
+ {
+-    if (!value)
+-        return 0;
++    if (!value || !ravyn_task_uses_user_jop(task))
++        return value;
+     boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+     uint64_t oldlo, oldhi, oldctl;
+     __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(oldctl));
+@@ -363,7 +365,7 @@
+ static boolean_t ravyn_kernel_pauth_ready;
+ 
+ static void
+-ravyn_pauth_install(const uint64_t *k)
++ravyn_pauth_install(const uint64_t *k, boolean_t enable_jop)
+ {
+ #define KEY(reg, index) __asm__ volatile("msr " reg ", %0" :: "r"(k[index]) : "memory")
+     KEY("S3_0_C2_C1_0",0); KEY("S3_0_C2_C1_1",1);
+@@ -375,6 +377,8 @@
+     uint64_t control;
+     __asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(control));
+     control |= RAVYN_PAUTH_CONTROL_BITS;
++    if (!enable_jop)
++        control &= ~((1ULL << 31) | (1ULL << 27) | (1ULL << 13));
+     __asm__ volatile("msr SCTLR_EL1, %0\n\tisb" :: "r"(control) : "memory");
+ }
+ 
+@@ -390,7 +394,7 @@
+ 
+     read_random(ravyn_kernel_pauth_keys, sizeof(ravyn_kernel_pauth_keys));
+     boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+-    ravyn_pauth_install(ravyn_kernel_pauth_keys);
++    ravyn_pauth_install(ravyn_kernel_pauth_keys, TRUE);
+     __atomic_store_n(&ravyn_kernel_pauth_ready, TRUE, __ATOMIC_RELEASE);
+     ml_set_interrupts_enabled(interrupts);
+ }
+@@ -400,7 +404,7 @@
+ ravyn_kernel_pauth_enter(void)
+ {
+     if (__atomic_load_n(&ravyn_kernel_pauth_ready, __ATOMIC_ACQUIRE)) {
+-        ravyn_pauth_install(ravyn_kernel_pauth_keys);
++        ravyn_pauth_install(ravyn_kernel_pauth_keys, TRUE);
+     }
+ }
+ 
+@@ -409,7 +413,8 @@
+ ravyn_user_pauth_restore(thread_t thread)
+ {
+     if (ravyn_arm64e_reference_enabled()) {
+-        ravyn_pauth_install(thread->task->ravyn_user_pauth_keys);
++        task_t task = thread->task;
++        ravyn_pauth_install(task->ravyn_user_pauth_keys, ravyn_task_uses_user_jop(task));
+     }
+ }
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6693,3 +6693,20 @@
+ 		}
+ 	}
+ }
++
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++/*
++ * Match the original ARM64 exec policy. A plain arm64 task uses unsigned
++ * code/data pointers even when it loads the arm64e system libraries.
++ */
++boolean_t
++ravyn_task_uses_user_jop(task_t task)
++{
++    proc_t process = get_bsdtask_info(task);
++    if (process == PROC_NULL || process->p_cputype != CPU_TYPE_ARM64)
++        return TRUE;
++    cpu_subtype_t subtype = process->p_cpusubtype;
++    return (subtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E &&
++        CPU_SUBTYPE_ARM64_PTR_AUTH_VERSION(subtype) == 0;
++}
++#endif

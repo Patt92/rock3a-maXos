@@ -1,0 +1,326 @@
+--- a/Kernel/Extensions/IOACPIFamily/ACPICPU.cpp
++++ b/Kernel/Extensions/IOACPIFamily/ACPICPU.cpp
+@@ -24,6 +24,8 @@
+ #include "ACPICPU.h"
+ #include "ACPIPlatformExpert.h"
+ 
++extern "C" uint32_t ml_get_apicid(uint32_t cpu);
++
+ #undef super
+ #define super IOCPU
+ 
+@@ -40,13 +42,15 @@
+ 
+         cpuIC = new ACPICPUInterruptController;
+ 	if (cpuIC == 0) return false;
+-	if (cpuIC->initCPUInterruptController(1) != kIOReturnSuccess) return false;
++	/* The source count seeds XNU's maximum CPU count. numCPUs remains one
++         * because each ACPI CPU owns a distinct interrupt controller object. */
++        if (ncpus == 0 || cpuIC->initCPUInterruptController(ncpus, 1) !=
++            kIOReturnSuccess) return false;
+ 
+ 	cpuIC->attach(this);
+         cpuIC->registerCPUInterruptController();
+ 
+ 	setCPUState(kIOCPUStateUninitalized);
+-	initCPU(true);
+ 	registerService();
+ 
+ 	startCommonCompleted = true;
+@@ -60,14 +64,37 @@
+         cpuNumSym->release();
+         if (cpuNum)
+             index = cpuNum->unsigned32BitValue();
++	const OSSymbol * apicIdSym = OSSymbol::withCStringNoCopy("apic-id");
++	OSNumber *apicIdNumber = OSDynamicCast(OSNumber, getProperty(apicIdSym));
++	if (apicIdSym) apicIdSym->release();
++	if (!apicIdNumber) {
++		IOLog("ACPICPU: missing MADT APIC ID\n");
++		return false;
++	}
++	apicId = apicIdNumber->unsigned32BitValue();
+ 
+-	if (!super::start(provider)) return false;
+-	return startCommon();
++	/* Controller initialization calls ml_init_max_cpus(), which releases
++	 * commpage initialization. The platform must register every machine
++	 * CPU before startCommon() publishes that discovery is complete. */
++	return super::start(provider);
+ }
+ 
+ void ACPICPU::initCPU(bool boot) {
++	(void)boot;
+ 	cpuIC->enableCPUInterrupt(this);
+-	setCPUState(kIOCPUStateRunning);
++	setCPUState(kIOCPUStateUninitalized);
++}
++
++bool ACPICPU::registerMachineCPU(bool start) {
++	const bool bootCPU = (apicId == ml_get_apicid(0));
++	kern_return_t result = ml_processor_register(
++	    (cpu_id_t)(uintptr_t)this, apicId, &machProcessor, bootCPU, start);
++	if (result != KERN_SUCCESS) {
++		IOLog("ACPICPU: XNU %s failed for APIC ID %u (result %d)\n",
++		    start ? "startup" : "registration", apicId, result);
++		return false;
++	}
++	return true;
+ }
+ 
+ void ACPICPU::quiesceCPU() {
+--- a/Kernel/Extensions/IOACPIFamily/ACPICPU.h
++++ b/Kernel/Extensions/IOACPIFamily/ACPICPU.h
+@@ -34,6 +34,7 @@
+ 
+ private:
+         uint32_t index;
++	uint32_t apicId;
+ 
+ 	IOCPUInterruptController *cpuIC;
+ 	bool startCommonCompleted;
+@@ -47,6 +48,10 @@
+ 	virtual void haltCPU(void) APPLE_KEXT_OVERRIDE;
+ 	virtual const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
+ 	bool startCommon(void);
++	uint32_t getAPICID(void) const { return apicId; }
++	void assignLogicalNumber(uint32_t number) { setCPUNumber(number); }
++	void markMachineRunning(void) { setCPUState(kIOCPUStateRunning); }
++	bool registerMachineCPU(bool start);
+ };
+ 
+ class ACPICPUInterruptController : public IOCPUInterruptController {
+--- a/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
++++ b/Kernel/Extensions/IOACPIFamily/ACPIPlatformExpert.cpp
+@@ -53,6 +53,12 @@
+ const OSSymbol *        gIOACPIDeviceStatusKey = 0;
+ #endif
+ 
++extern "C" {
++uint32_t ml_get_apicid(uint32_t cpu);
++kern_return_t ml_processor_register(cpu_id_t cpu_id, uint32_t lapic_id,
++    processor_t *processor_out, boolean_t boot_cpu, boolean_t start);
++}
++
+ extern "C" void lapic_end_of_interrupt( void );
+ 
+ static IOLock *ResourceLock;
+@@ -185,19 +191,136 @@
+     PE_halt_restart = handlePEHaltRestart;
+     registerService();
+ 
+-    /* Start all the cpus */
++    /*
++     * Register the complete ACPI CPU set with XNU before starting any AP.
++     * IOCPU objects alone are not machine-layer processors: without this
++     * two-phase registration XNU's LAPIC map and scheduler remain single-CPU.
++     */
++    const unsigned int cpuCount = cpuArray ? cpuArray->getCount() : 0;
++    if (cpuCount == 0) {
++        IOLog("ACPIPlatformExpert: MADT contains no usable CPUs\n");
++        return false;
++    }
++
++    ACPICPU *bootCPU = NULL;
+     OSIterator * iter = OSCollectionIterator::withCollection(cpuArray);
+-    if (iter) {
+-        OSObject * obj = NULL;
++    if (!iter) return false;
++    OSObject * obj = NULL;
++    while ((obj = iter->getNextObject())) {
++        ACPICPU *cpu = OSDynamicCast(ACPICPU, obj);
++        if (!cpu || !cpu->start(this)) {
++            iter->release();
++            return false;
++        }
++        cpu->assignLogicalNumber(0xFFFFFFFFu);
++        if (cpu->getAPICID() == ml_get_apicid(0)) bootCPU = cpu;
++    }
++    iter->release();
++    IOLog("ACPIPlatformExpert: prepared %u CPU services, BSP APIC ID %u\n",
++        cpuCount, ml_get_apicid(0));
++    if (!bootCPU) {
++        IOLog("ACPIPlatformExpert: MADT does not describe BSP APIC ID %u\n",
++            ml_get_apicid(0));
++        return false;
++    }
++
++    /* XNU requires the bootstrap processor to occupy registration slot zero. */
++    IOLog("ACPIPlatformExpert: registering BSP APIC ID %u\n",
++        bootCPU->getAPICID());
++    if (!bootCPU->registerMachineCPU(false)) return false;
++    iter = OSCollectionIterator::withCollection(cpuArray);
++    if (!iter) return false;
++    while ((obj = iter->getNextObject())) {
++        ACPICPU *cpu = OSDynamicCast(ACPICPU, obj);
++        if (cpu != bootCPU && !cpu->registerMachineCPU(false)) {
++            iter->release();
++            return false;
++        }
++    }
++    iter->release();
++    IOLog("ACPIPlatformExpert: registered all %u CPU(s) with XNU\n",
++        cpuCount);
++
++    /* Initializing a CPU interrupt controller releases ml_get_max_cpus().
++     * Only do this after registration has populated logical/physical_cpu_max;
++     * otherwise commpage publishes one CPU and libdispatch allocates a single
++     * per-CPU magazine while the scheduler later runs threads on the APs.
++     */
++    iter = OSCollectionIterator::withCollection(cpuArray);
++    if (!iter) return false;
++    while ((obj = iter->getNextObject())) {
++        ACPICPU *cpu = OSDynamicCast(ACPICPU, obj);
++        if (!cpu || !cpu->startCommon()) {
++            iter->release();
++            return false;
++        }
++    }
++    iter->release();
++
++    /* Match XNU's topology order: BSP first, then APIC ID ascending. */
++    bootCPU->assignLogicalNumber(0);
++    for (uint32_t logical = 1; logical < cpuCount; ++logical) {
++        ACPICPU *next = NULL;
++        uint32_t lowestAPIC = 0xFFFFFFFFu;
++        iter = OSCollectionIterator::withCollection(cpuArray);
++        if (!iter) return false;
+         while ((obj = iter->getNextObject())) {
+-
+             ACPICPU *cpu = OSDynamicCast(ACPICPU, obj);
+-            if (!cpu)
+-                return false;
+-            cpu->start(this);
++            if (cpu && cpu != bootCPU &&
++                cpu->getCPUNumber() == 0xFFFFFFFFu &&
++                cpu->getAPICID() < lowestAPIC) {
++                next = cpu;
++                lowestAPIC = cpu->getAPICID();
++            }
+         }
+         iter->release();
+-    }
++        if (!next) {
++            IOLog("ACPIPlatformExpert: could not order CPU %u of %u\n",
++                logical, cpuCount);
++            return false;
++        }
++        next->assignLogicalNumber(logical);
++    }
++
++    /* Install per-CPU interrupt callbacks once logical CPU numbers are known. */
++    iter = OSCollectionIterator::withCollection(cpuArray);
++    if (!iter) return false;
++    while ((obj = iter->getNextObject())) {
++        ACPICPU *cpu = OSDynamicCast(ACPICPU, obj);
++        if (!cpu) {
++            iter->release();
++            return false;
++        }
++        cpu->initCPU(cpu == bootCPU);
++    }
++    iter->release();
++
++    /* XNU entered on the BSP already; only APs go through processor_start(). */
++    bootCPU->markMachineRunning();
++    IOLog("ACPIPlatformExpert: BSP APIC ID %u remains on boot context\n",
++        bootCPU->getAPICID());
++    for (uint32_t logical = 1; logical < cpuCount; ++logical) {
++        ACPICPU *next = NULL;
++        iter = OSCollectionIterator::withCollection(cpuArray);
++        if (!iter) return false;
++        while ((obj = iter->getNextObject())) {
++            ACPICPU *cpu = OSDynamicCast(ACPICPU, obj);
++            if (cpu && cpu->getCPUNumber() == logical) {
++                next = cpu;
++                break;
++            }
++        }
++        iter->release();
++        if (!next) return false;
++        IOLog("ACPIPlatformExpert: starting logical CPU %u APIC ID %u\n",
++            logical, next->getAPICID());
++        if (!next->registerMachineCPU(true)) return false;
++        next->markMachineRunning();
++        IOLog("ACPIPlatformExpert: logical CPU %u APIC ID %u is running\n",
++            logical, next->getAPICID());
++    }
++    IOLog("ACPIPlatformExpert: XNU registered and started %u CPU(s)\n",
++        cpuCount);
+ 
+     struct nubEntry_t {
+         const char *name;
+--- a/Kernel/Extensions/IOACPIFamily/util.cpp
++++ b/Kernel/Extensions/IOACPIFamily/util.cpp
+@@ -134,9 +134,12 @@
+     for (MADT_Record * scan = madt->records;
+          (uint64_t)scan < ((uint64_t)madt + madt->length) && scan->length != 0;
+          scan = (MADT_Record *) ((uint64_t)scan + scan->length)) {
+-        if (scan->type == 0) {
+-            haveLegacyLapics = true;
+-            break;
++        if (scan->type == 0 && scan->length >= sizeof(LAPIC_RECORD)) {
++            const LAPIC_RECORD *legacy = (const LAPIC_RECORD *)scan;
++            if (legacy->flags & 1u) {
++                haveLegacyLapics = true;
++                break;
++            }
+         }
+     }
+ 
+@@ -152,6 +155,13 @@
+ 
+                 if (rec->type == 0) {
+                     struct LAPIC_RECORD * lr = (struct LAPIC_RECORD *) rec;
++                    if (rec->length < sizeof(*lr)) {
++                        PE_Log("Malformed MADT LAPIC record, length %d", rec->length);
++                        break;
++                    }
++                    if (!(lr->flags & 1u)) {
++                        break; /* disabled CPUs are not startable by this driver */
++                    }
+                     apic_id = lr->lapic_id;
+                     proc_id = lr->proc_id;
+                 } else {
+@@ -173,7 +183,21 @@
+                     proc_id = xr->acpi_uid;
+                 }
+ 
+-                ncpus++;
++                bool duplicateAPICID = false;
++                for (unsigned int i = 0; i < cpuArray->getCount(); ++i) {
++                    IOService *existing = OSDynamicCast(IOService, cpuArray->getObject(i));
++                    OSNumber *existingID = existing ? OSDynamicCast(OSNumber,
++                        existing->getProperty("apic-id")) : NULL;
++                    if (existingID && existingID->unsigned32BitValue() == apic_id) {
++                        duplicateAPICID = true;
++                        break;
++                    }
++                }
++                if (duplicateAPICID) {
++                    PE_Log("Ignoring duplicate MADT APIC ID %u", apic_id);
++                    break;
++                }
++
+                 OSDictionary * dict = OSDictionary::withCapacity(7);
+ 
+                 dict->setObject("device_type", OSString::withCString("processor"));
+@@ -191,6 +215,7 @@
+                     aNub->attach(nub);
+                     aNub->registerService();
+                     aNub->release();
++                    ncpus++;
+                 }
+                 dict->release();
+                 break;
+--- a/Kernel/xnu/osfmk/x86_64/start.s
++++ b/Kernel/xnu/osfmk/x86_64/start.s
+@@ -286,6 +286,9 @@
+ 
+ 	xor 	%edi, %edi		/* AP, no "kernbootstruct" */
+ 
++	/* EFI enters the BSP in long mode, but INIT/SIPI enters APs through
++	 * the 32-bit trampoline. Transition before the common 64-bit path. */
++	SWITCH_TO_64BIT_MODE
+ 	jmp	L_pstart_common		/* hop a ride to vstart() */
+ 
+ 
