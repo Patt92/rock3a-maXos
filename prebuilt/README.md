@@ -10,10 +10,11 @@ no local build exists under `build/rock3a-metal*/`. It adds the CDHashes from
 
 | | |
 |---|---|
-| Build | mali36, 2026-12-21, `python3 scripts/build-rock3a-metal-bundle.py` on Linux |
-| Executable SHA-256 | `ca11c141268737cd80186f1b9baad3c3ace57cdb1d40208783d80a9c73a1bd84` |
-| CDHashes | arm64 `ed5309cd6af2faaf7dbdb7e9627cf857891d79fe`, arm64e `f408fee2dfd6abbcc2270fa6c19e8ddca45615e9` |
-| Verified | installed on the ROCK 3A, WindowServer renders on the Mali-G52 (BOOT mali53, 27.2.1) |
+| Build | mali37, 2026-12-21, `python3 scripts/build-rock3a-metal-bundle.py` on Linux (`e51ab73`) |
+| Executable SHA-256 | `ac921203aaf90adc39e759b22115cb6f36fdfc83e57936465f004e5086c222da` |
+| CDHashes | arm64 `6306af7920c6cc4dccbd8ef25f58d8c0c1454b72`, arm64e `e4662409a439a20eeb706c0a6c6aac409ad77e4c` |
+| Verified | installed on the ROCK 3A with macOS 27.3: login window, 30 min logged in without a hang, load back to idle |
+| Change from mali36 | `iconservicesagent` gets no Metal device (icon cache on Apple's CPU renderer; load ~300 → idle in 30 min instead of ~340 for 20+ min) |
 
 The bundle carries no sealed resources: the signature is the linker's ad-hoc CodeDirectory, and trust
 comes from the boot trust cache. Do not re-sign it with `codesign`. Re-signing changes the CDHashes, and
