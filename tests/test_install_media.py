@@ -156,5 +156,42 @@ class TestPins(unittest.TestCase):
         self.assertTrue(all(len(v) == 64 for v in media.DTBS.values()))
 
 
+class TestExtractUnpinned(unittest.TestCase):
+    """26C62: OS and SystemOS are .dmg.aea members without a plaintext pin; they must be decrypted."""
+
+    def test_encrypted_member_without_pin_is_decrypted(self) -> None:
+        plain_os = b"decrypted OS image"
+        app = b"plain AppOS image"
+        release = {"version": "27.3", "images": {"OS": ("os.dmg", None), "Cryptex1,AppOS": ("app.dmg", None)}}
+        manifest = {"OS": {"Info": {"Path": "os.dmg.aea"}, "Digest": hashlib.sha384(plain_os).digest()},
+                    "Cryptex1,AppOS": {"Info": {"Path": "app.dmg"}, "Digest": hashlib.sha384(app).digest()}}
+        calls = []
+
+        def fake_decrypt(src, total, key, out, label, also=None):
+            calls.append((label, key, src.read()))
+            out.write(plain_os)
+            return ("sha256:" + hashlib.sha256(plain_os).hexdigest(),
+                    "sha384:" + hashlib.sha384(plain_os).hexdigest())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ipsw = Path(tmp, "x.ipsw")
+            with zipfile.ZipFile(ipsw, "w") as archive:
+                archive.writestr("os.dmg.aea", b"AEA1 ciphertext")
+                archive.writestr("app.dmg", app)
+            out = Path(tmp, "images")
+            with mock.patch.object(media, "manifest_identity", return_value=manifest), \
+                    mock.patch.object(media, "aea_key", return_value=b"k") as key, \
+                    mock.patch.object(media, "decrypt", side_effect=fake_decrypt), \
+                    mock.patch("builtins.print") as printed:
+                result = media.extract_images(ipsw, out, release)
+            self.assertEqual([(c[0], c[1], c[2]) for c in calls], [("os.dmg", b"k", b"AEA1 ciphertext")])
+            key.assert_called_once()
+            self.assertEqual((out / "os.dmg").read_bytes(), plain_os)
+            self.assertEqual((out / "app.dmg").read_bytes(), app)
+            self.assertEqual(result["os.dmg"], "sha256:" + hashlib.sha256(plain_os).hexdigest())
+            self.assertEqual(result["app.dmg"], "sha384:" + hashlib.sha384(app).hexdigest())
+            self.assertIn("matches the BuildManifest", " ".join(str(c) for c in printed.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()

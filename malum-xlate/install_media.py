@@ -386,15 +386,19 @@ def aea_key(header: bytes) -> bytes:
     return hpke_unwrap(wkms.fetch_fcs_key(url), enc, wrapped)
 
 
-def decrypt(src, total: int, key: bytes, out, label: str) -> str:
-    """Stream an AEA archive through /usr/bin/aea into out; returns the plaintext's SHA-256."""
+def decrypt(src, total: int, key: bytes, out, label: str, also: str | None = None):
+    """Stream an AEA archive through /usr/bin/aea into out; returns the plaintext's SHA-256, or
+    (sha256, <also>) digests when `also` names a second hashlib algorithm."""
     proc = subprocess.Popen(["/usr/bin/aea", "decrypt", "-key-value", "base64:" + base64.b64encode(key).decode()],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     plain = hashlib.sha256()
+    extra = hashlib.new(also) if also else None
 
     def drain() -> None:
         for chunk in iter(lambda: proc.stdout.read(CHUNK), b""):
             plain.update(chunk)
+            if extra:
+                extra.update(chunk)
             out.write(chunk)
 
     reader = threading.Thread(target=drain)
@@ -409,6 +413,8 @@ def decrypt(src, total: int, key: bytes, out, label: str) -> str:
         reader.join()
     if code:
         raise MediaError(f"aea decrypt failed for {label} (exit {code}). Run again; the IPSW is kept")
+    if extra:
+        return "sha256:" + plain.hexdigest(), f"{also}:" + extra.hexdigest()
     return "sha256:" + plain.hexdigest()
 
 
@@ -421,7 +427,9 @@ def extract_images(ipsw: Path, images: Path, release: dict | None = None) -> dic
         manifest = manifest_identity(archive, r)
         for key, (name, pinned) in r["images"].items():
             info = archive.getinfo(manifest[key]["Info"]["Path"])
-            encrypted = name.endswith(".aea")
+            # The member name says whether it is AEA-encrypted (26C62: OS and SystemOS are .dmg.aea);
+            # `name` is the decrypted file build_nvme_image.py reads.
+            encrypted = info.filename.endswith(".aea")
             if pinned:
                 want = pinned
             elif not encrypted:
@@ -439,12 +447,19 @@ def extract_images(ipsw: Path, images: Path, release: dict | None = None) -> dic
             if free < info.file_size * 1.1:
                 raise MediaError(f"{name} needs {info.file_size / 1e9:.1f} GB in {images}; "
                                  f"{free / 1e9:.1f} GB is free", events.PREFLIGHT)
+            note = ""
             with part.open("wb") as dst:
-                if pinned:
+                if encrypted:
                     with archive.open(info) as src:
                         key_bytes = aea_key(src.read(1 << 16))
                     with archive.open(info) as src:
-                        got = decrypt(src, info.file_size, key_bytes, dst, name)
+                        if pinned:
+                            got = decrypt(src, info.file_size, key_bytes, dst, name)
+                        else:
+                            got, sha384 = decrypt(src, info.file_size, key_bytes, dst, name, also="sha384")
+                            manifest_digest = "sha384:" + manifest[key]["Digest"].hex()
+                            note = (" (matches the BuildManifest SHA-384)" if sha384 == manifest_digest
+                                    else f" (plaintext {sha384}; BuildManifest lists {manifest_digest})")
                 else:
                     with archive.open(info) as src:
                         got = digest_stream(src, info.file_size, f"Extracting {name}", "sha384", dst.write)
@@ -454,7 +469,7 @@ def extract_images(ipsw: Path, images: Path, release: dict | None = None) -> dic
             publish(part, out, want or got)
             if want is None:
                 print(f"[WARN] {name}: no plaintext digest pinned for macOS {r['version']}; "
-                      f"the AEA archive was authenticated, recorded {got}", flush=True)
+                      f"the AEA archive was authenticated, recorded {got}{note}", flush=True)
             result[name] = want or got
     return result
 
