@@ -3,8 +3,7 @@
 **Supported: macOS 27.3 (26C62, the default for new images) and 27.2.1 (26B131).** Each kernel is
 recognised by its `__TEXT_EXEC` layout; every patch site is stored with the instruction it expects, so a
 wrong kernel is refused instead of modified. **27.2.1 is the version that runs on the ROCK** (see
-[docs/ROCK3A.md](docs/ROCK3A.md#status-2026-12-21)). The 27.3 path is built on the host up to the BOOT
-files but has **not been started on the ROCK yet**. Profiles and log fetching work independently of the
+[docs/ROCK3A.md](docs/ROCK3A.md#status-2026-12-21)). 27.3 boots on the ROCK to the login window (2026-12-21). Profiles and log fetching work independently of the
 image build. The complete Mac flow from `git clone` to `dd` is in
 [Mac: from git clone to a flashed SSD](#mac-from-git-clone-to-a-flashed-ssd); it has not been run end to end
 on a Mac yet. `check` is **not a go-ahead to flash**.
@@ -107,9 +106,7 @@ extract the IPSW.
 
 The whole flow on an Apple silicon Mac. It produces `images/rock3a.img` with the defaults above
 (macOS 27.3, user `user` / password `Test`, root SSH with the project keys, Metal and the Mali-G52
-path, 1080p50, OTG host). Each step uses only the project folder and the target SSD. **Not yet run end
-to end on a Mac, and 27.3 has not booted on the ROCK yet**; for the version that runs on the board, see
-step 3.
+path, 1080p50, OTG host). Each step uses only the project folder and the target SSD. **27.3 was first built this way on 2026-12-21 and boots to the login window.**
 
 **Before you start:**
 - An Apple silicon Mac with about 120 GB free: the IPSW (26 GB), 40 GB of intermediate data and the
@@ -265,7 +262,7 @@ Profile, translator, EL1 shim, driver injection, packer and BOOT files support 2
   before patching.
 - **EL1 shim and EL2 stub:** the XNU addresses they call or read (`phystokv`, `rtclock_intr`,
   `gInterruptController`, kernel entry, SMP hand-off data) come from `kernel_builds.py` per build and are
-  checked against the kernel. Until 2026-12-22 they were fixed to 26B131, so a 27.3 BOOT entered the
+  checked against the kernel. Until 2026-12-21 they were fixed to 26B131, so a 27.3 BOOT entered the
   kernel at the wrong address.
 - **Kernel patches:** the same integrity and bring-up patches as 26B131: corecrypto FIPS HMAC (3 sites),
   FairPlayIOKit::start, SIP/CSR, APFS, AppleImage4, AppleKeyStore/xART, GICv2/GICv3 and the driver hook.
@@ -275,7 +272,8 @@ Profile, translator, EL1 shim, driver injection, packer and BOOT files support 2
 - **FIPS self-test (deliberate):** as for 26B131, the image builder replaces `/usr/libexec/cc_fips_test`
   with `/usr/bin/true` and keeps the original as `cc_fips_test.orig`. This is part of the port, not a
   limitation: the self-test checks the code bytes Malum changed, and launchd would restart after it fails.
-- **Not tested:** booting on the ROCK, HDMI, login, the Metal bundle on 27.3.
+- **On the ROCK:** boots to the login window on HDMI with the Metal bundle (2026-12-21). Login and the
+  Mali path are not verified yet. Adding a further release: [docs/NEW-MACOS-RELEASE.md](docs/NEW-MACOS-RELEASE.md).
 - **Mac image:** `build_nvme_image.py --build 26C62` uses the 27.3 image files. Plaintext pins for the
   decrypted images are still missing; the AEA files are verified through the manifest and `/usr/bin/aea`,
   and the result is logged and stamped.

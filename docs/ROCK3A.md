@@ -1900,6 +1900,9 @@ Still open:
 
 ## macOS 27.3 (26C62)
 
+**Boots on the ROCK to the login window (2026-12-21).** What a further release needs:
+[NEW-MACOS-RELEASE.md](NEW-MACOS-RELEASE.md).
+
 The kernel-side toolchain supports 26C62 alongside 26B131. Everything version-specific lives in
 [`malum-xlate/kernel_builds.py`](../malum-xlate/kernel_builds.py); each entry carries the
 instruction expected at every site, so a mismatched kernel is refused instead of patched.
@@ -1929,12 +1932,15 @@ Deliberate behavior: for every supported build the image builder replaces
 The self-test hashes code pages that Malum translated, and launchd restarts when it fails, so the
 replacement is part of the port and not a limitation.
 
+First boot on the ROCK needed four fixes the host checks could not see: per-build EL1 shim and EL2
+addresses (`77b976a`), the `R3ID.TXT` file on BOOT (`d55e651`), the WindowServer Metal opt-in in the image
+(`4f9184d`), and the larger `IOMobileFramebufferLegacy` plus the 0x830-byte swap records (`b7c946c`).
+Details in [NEW-MACOS-RELEASE.md](NEW-MACOS-RELEASE.md).
+
 Limitations:
-- Not started on the ROCK. Addresses are verified against the kernel bytes, not against hardware.
-- The macOS image step uses the 26C62 decrypted image names; plaintext digests for those images
-  are not pinned yet. The AEA archives are authenticated through the manifest and `/usr/bin/aea`,
-  and the computed digest is stamped for reruns.
-- Boot arguments, the board DeviceTree patch and the EL2 stub are unchanged.
+- Plaintext digests for the decrypted 26C62 images are not pinned yet. The AEA archives are
+  authenticated through the manifest and `/usr/bin/aea`, and the computed digest is stamped for reruns.
+- `mobileactivationd` crashes in a loop (SIGTRAP) and `lsd` runs at high load; the login window works.
 
 ## Hardware assumptions: what the boots showed
 
@@ -1949,5 +1955,5 @@ Assumptions made before the first boot, and what the boots since 2026-12-20 (26B
 | RK3568 PCIe DMA reaches all of `[0x42F04000, 0xEF800000)` with identity addresses. | No failure seen, but not tested across the whole range. |
 | The userspace shim covers the Cortex-A55 instructions (the Pi 5 work was done on A76). | WindowServer, loginwindow, SecurityAgent and the login run; no fault has been traced to it. Not a complete coverage proof. |
 
-Still not tried on hardware: macOS 27.3 (`26C62`), 8 GB boards, other U-Boot builds, long-term stability
+Still not tried on hardware: 8 GB boards, other U-Boot builds, long-term stability
 beyond hours.
