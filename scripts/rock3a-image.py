@@ -139,7 +139,8 @@ def build_boot(cfg: dict) -> None:
     pack = [sys.executable, XLATE / "malum_pack.py", "--board", "rock3a", "--trustcaches", trustcaches,
             "--out", kernel, "--extra-args", boot_args(cfg)]
     bundle = metal_bundle()
-    print(f"Metal bundle: {bundle.relative_to(ROOT) if bundle else 'none (no Metal)'}", flush=True)
+    shown = (bundle.relative_to(ROOT) if bundle.is_relative_to(ROOT) else bundle) if bundle else "none (no Metal)"
+    print(f"Metal bundle: {shown}", flush=True)
     if bundle:
         pack += ["--extra-bins", bundle / "Contents/MacOS/MalumRock3aMetal"]  # WindowServer needs a trusted CDHash
     if cfg["verbose"]:

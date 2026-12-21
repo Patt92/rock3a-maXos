@@ -20,6 +20,18 @@ extern int access(const char *path, int mode);
 static const char kRock3aRenderer[] = "cpu-software-v1";
 // WindowServer gets this device only after an explicit opt-in on the board.
 static const char kRock3aWindowServerOptIn[] = "/private/var/db/malum-rock3a-ws-metal";
+// Processes that get no Metal device, so their frameworks use Apple's native CPU renderers instead of the
+// shader interpreter. iconservicesagent builds the icon cache after the first login through RenderBox; on
+// the CPU back end that held all four cores for over 20 minutes (load ~340 on 27.3), Apple's CGContext
+// path keeps the board responsive. MALUM_NO_METAL_APP does the same for any process.
+static const char *const kRock3aNoMetal[] = {"iconservicesagent"};
+
+static bool rock3a_no_metal(const char *prog) {
+    if (getenv("MALUM_NO_METAL_APP")) return true;
+    for (unsigned i = 0; prog && i < sizeof kRock3aNoMetal / sizeof kRock3aNoMetal[0]; ++i)
+        if (!strcmp(prog, kRock3aNoMetal[i])) return true;
+    return false;
+}
 
 static bool rock3a_renderer_matches(mach_port_t port) {
     id value = (id)IORegistryEntryCreateCFProperty(port, (void *)@"MalumRenderer", NULL, 0u);
@@ -44,7 +56,7 @@ static bool rock3a_renderer_matches(mach_port_t port) {
         if (access(kRock3aWindowServerOptIn, 0) != 0) return nil;
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
-    } else if (getenv("MALUM_NO_METAL_APP")) {
+    } else if (rock3a_no_metal(prog)) {
         return nil;
     }
     self = [super init]; // _MTLDevice; RavynV3DMTLDevice has no -init of its own
