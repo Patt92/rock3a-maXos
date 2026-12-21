@@ -18,6 +18,7 @@ bare-metal at EL1 on the Pi 5's Cortex-A76 cores (ARMv8.2-A, `BCM2712`). Stage-2
 | `build_armstub.py` | Builds the Pi 5 EL3 firmware and its notices from pinned TF-A sources. |
 | `malum_audit.py` | Checks that no untranslated Apple-only encodings are left, branch fixups are valid and the TrustCache is sorted. |
 | `extract_ipsw.py` | Pulls the `vma2` kernelcache, DeviceTree and TrustCaches (and optionally the OS/Cryptex images) out of a local IPSW into the `build/` paths the other tools read by default. |
+| `hw_identity.py` | Serial numbers, model number, region, product name and ECID in the DeviceTree (`malum_pack.py --serial-number`, `--mlb-serial-number`, `--model-number`, `--region-info`, `--regulatory-model-number`, `--product-name`, `--ecid`). Apple silicon has no SMBIOS; the Hardware UUID is a SHA-1 of ECID and chip-id, so it can be changed but not copied. |
 | `appledt.py` / `nvram.py` | Apple flattened DeviceTree reader/writer and an empty CHRP NVRAM bank builder, both used by `malum_pack.py`. `python3 malum-xlate/appledt.py DT.bin` dumps a DeviceTree. |
 | `build_nvme_image.py` / `gpt.py` | Builds the NVMe disk image on a Mac (below). `gpt.py` appends the iSC partition to its GPT. |
 | [`tryboot.txt`](../old/malum-xlate/tryboot.txt) | Bootloader config read instead of `config.txt` for one `tryboot` reboot. Boots `malum/kernel_2712.img`. |

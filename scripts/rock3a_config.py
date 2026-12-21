@@ -16,6 +16,7 @@ import zipfile
 from xml.parsers.expat import ExpatError
 from pathlib import Path
 
+import hw_identity
 import macos_account
 import ssh_keys
 
@@ -145,6 +146,17 @@ def validate_settings(cfg: dict) -> None:
         raise ConfigError('graphics.autostart benötigt graphics.mali')
     if gfx['hdmi_hz'] not in (50, 60):
         raise ConfigError('graphics.hdmi_hz: 60 oder 50')
+    hw = cfg['hardware']
+    try:
+        for _, field, _ in hw_identity.TEXT_FIELDS:
+            if hw[field]:
+                hw_identity.check_text(field, hw[field], 32)
+        if hw['ecid']:
+            hw_identity.parse_ecid(hw['ecid'])
+    except ValueError as exc:
+        raise ConfigError(f'hardware.{exc}') from None
+    if not hw['product_name'].strip() or len(hw['product_name'].encode()) > hw_identity.PRODUCT_NAME_MAX:
+        raise ConfigError(f'hardware.product_name: 1 bis {hw_identity.PRODUCT_NAME_MAX} Bytes')
 
 
 def public_key(path: Path) -> None:
@@ -240,6 +252,12 @@ def summary(cfg):
     print(f"Verbose: {mode(cfg['verbose'])} · Diagnose mit Watchdog: {mode(cfg['log'])} · SSH-Logabruf: {mode(cfg['fetch_logs'])}")
     print('Grafik: ' + ', '.join(f'{key}={value if key == "hdmi_hz" else mode(value)}' for key, value in gfx.items()))
     print(f"USB-OTG-Port als Host (5 V am Port): {mode(cfg['usb']['otg_host'])}")
+    hw = cfg['hardware']
+    print(f"Modellname: {hw['product_name']} · Seriennummer: {hw['serial_number'] or 'leer'}" +
+          ''.join(f" · {label}: {hw[key]}" for key, label in (
+              ('mlb_serial_number', 'MLB'), ('model_number', 'Modellnummer'), ('region_info', 'Region'),
+              ('regulatory_model_number', 'Zulassungsmodell')) if hw[key]) +
+          f" · Hardware-UUID: {hw_identity.platform_uuid(hw_identity.parse_ecid(hw['ecid']) if hw['ecid'] else 0)}")
     if cfg['skip_setup'] and account['password'] == default_password():
         print(f"Standardpasswort der Vorlage für {account['name']}: nach dem ersten Login ändern.")
     if account['auto_login']:

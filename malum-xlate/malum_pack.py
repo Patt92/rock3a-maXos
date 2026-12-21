@@ -18,6 +18,7 @@ from pathlib import Path
 if os.environ.get("MALUM_PROBES_DIR"): sys.path.insert(0, os.environ["MALUM_PROBES_DIR"])
 from appledt import DeviceTree, Property
 import board_rock3a
+import hw_identity
 import kernel_builds as kb
 from build_armstub import NOTICES, STUB, verify_boot_files
 from nvram import NVRAMBootSpec, empty_bank
@@ -311,6 +312,7 @@ def build_parser():
                     help="rock3a: XNU text console with -v instead of the boot logo")
     ap.add_argument("--bt-hcd", type=Path, default=None,
                     help="Optional path to external BCM4345C0.hcd firmware blob (staged at 0x42ef0000 for malum_bt=1)")
+    hw_identity.add_arguments(ap)
     return ap
 
 
@@ -626,6 +628,8 @@ def main():
     # Stage-1 records the firmware FDT passed in x0 here: <u64 pa, u64 totalsize>, both 0 if
     # x0 held no valid FDT. Ported from Pectin (github.com/Cosmo/pectin, 60541f9) by Cosmo.
     dt.put("/device-tree/chosen", "firmware-fdt", bytes(16))
+    for line in hw_identity.apply(dt, args):
+        print(f"[PI5-M27] DT identity {line}")
     dt_blob, dt_offs = dt.serialize_indexed()
     off_fdt, fdt_len = dt_offs["/device-tree/chosen/firmware-fdt"]
     if off_fdt % 4 or fdt_len != 16 or dt_blob[off_fdt : off_fdt + fdt_len] != bytes(16):

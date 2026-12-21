@@ -145,6 +145,9 @@ def build_boot(cfg: dict) -> None:
         pack += ["--extra-bins", bundle / "Contents/MacOS/MalumRock3aMetal"]  # WindowServer needs a trusted CDHash
     if cfg["verbose"]:
         pack.append("--rock3a-verbose")
+    for key, value in cfg["hardware"].items():
+        if value:
+            pack += [f"--{key.replace('_', '-')}", value]
     run(pack, env)
     (BOOT / "R3ID.TXT").write_bytes(boot_token(cfg))
     # One script for both profiles (config/rock3a-boot.cmd), with the board DTB next to the kernel.

@@ -34,5 +34,14 @@
   },
   "usb": {
     "otg_host": true
+  },
+  "hardware": {
+    "product_name": "Radxa ROCK 3A",
+    "serial_number": "",
+    "mlb_serial_number": "",
+    "model_number": "",
+    "region_info": "",
+    "regulatory_model_number": "",
+    "ecid": ""
   }
 }
