@@ -88,14 +88,6 @@ def _add_member(group: Path, name: str, guid: str) -> None:
     group.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
 
 
-def show_full_name(data: Path) -> None:
-    # The avatar picker can crash SecurityAgent on the Pi, including after automatic login.
-    path = data / "Library/Preferences/com.apple.loginwindow.plist"
-    prefs = plistlib.loads(path.read_bytes()) if path.exists() else {}
-    prefs["SHOWFULLNAME"] = True
-    _root_file(path, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
-
-
 def install(data: Path, system: Path, account: Path, kcpassword_file: Path | None = None,
             ssh_key: str | None = None) -> str:
     """Add the user to the Data volume; returns the account name."""
@@ -126,11 +118,13 @@ def install(data: Path, system: Path, account: Path, kcpassword_file: Path | Non
         os.lchown(path, UID, GID)
     home.chmod(0o750)
     _root_file(data / "private/var/db/.AppleSetupDone", b"", 0o644)
-    show_full_name(data)
 
+    # The login window keeps macOS's default list of users (no SHOWFULLNAME: that shows name and password
+    # fields instead). The Pi set it because the user picker crashed SecurityAgent there; the ROCK 3A shows
+    # the picker.
     if kcpassword_file:
         login = data / "Library/Preferences/com.apple.loginwindow.plist"
-        prefs = plistlib.loads(login.read_bytes())
+        prefs = plistlib.loads(login.read_bytes()) if login.exists() else {}
         prefs.update(autoLoginUser=name, autoLoginUserUID=UID)
         _root_file(login, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
         target = data / "private/etc/kcpassword"

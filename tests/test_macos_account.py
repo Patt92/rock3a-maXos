@@ -99,14 +99,15 @@ class TestInstall(unittest.TestCase):
         self.assertEqual((home / "Library/x").read_text(), "t")
         self.assertEqual((home / ".ssh/authorized_keys").read_text(), "ssh-ed25519 AAAA test\n")
         self.assertTrue((self.data / "private/var/db/.AppleSetupDone").exists())
-        login = plistlib.loads((self.data / "Library/Preferences/com.apple.loginwindow.plist").read_bytes())
-        self.assertEqual(login, {"SHOWFULLNAME": True})
+        # the login window lists the users (no SHOWFULLNAME name and password fields)
+        self.assertFalse((self.data / "Library/Preferences/com.apple.loginwindow.plist").exists())
         self.assertFalse((self.data / "private/etc/kcpassword").exists())
 
     def test_automatic_login(self) -> None:
         self.install(kcpassword_file=self.kc)
         login = plistlib.loads((self.data / "Library/Preferences/com.apple.loginwindow.plist").read_bytes())
         self.assertEqual((login["autoLoginUser"], login["autoLoginUserUID"]), ("cam", 501))
+        self.assertNotIn("SHOWFULLNAME", login)
         kc = self.data / "private/etc/kcpassword"
         self.assertEqual(kc.read_bytes(), acct.kcpassword(SECRET))
         self.assertEqual(stat.S_IMODE(kc.stat().st_mode), 0o600)

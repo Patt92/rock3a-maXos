@@ -236,6 +236,8 @@ Data, Preboot and VM volumes added, and the SystemOS and AppOS cryptexes in `Pre
   `time.apple.com`; opt out with `--no-ntp`), with `--hostname` sets the computer, Bonjour (`.local`), and
   host names (otherwise macOS calls itself `Apple-Virtual-Machine-1`), and with `--timezone` sets the time
   zone (otherwise Pacific).
+- with `--language` (a tag such as `de-DE`), sets the system language and region (`AppleLanguages`,
+  `AppleLocale` in `/Library/Preferences/.GlobalPreferences.plist`); otherwise English.
 - with `--ip`, adds a LaunchDaemon (`local.malum.en0`) that also sets that static address on en0, so SSH
   has a fixed address alongside the DHCP one.
 - builds and installs `apfs_grow` and `apfs_grow_xart` (the second claims `com.apple.private.apfs.xart`) to

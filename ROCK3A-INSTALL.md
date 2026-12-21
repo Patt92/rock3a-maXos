@@ -32,8 +32,9 @@ every value a profile leaves out. It reproduces the configuration that runs on t
 | Setting | Default | Behaviour |
 |---|---|---|
 | `os`, `ipsw` | `27.3`, `downloads/UniversalMac_27.3_26C62_Restore.ipsw` | `27.3` (26C62) or `27.2.1` (26B131); must match the IPSW. |
+| `language` | `de-DE` | System language and region as a language tag (`de-DE`, `en-US`, `fr-FR` …). The image sets `AppleLanguages` and `AppleLocale` in `/Library/Preferences/.GlobalPreferences.plist`, which the login window and every account use. Empty: macOS's default, English. The keyboard layout is not set. |
 | `skip_setup` | `true` | Create the admin account in advance and skip Setup Assistant. With `false` there is no account, no password and no auto-login; the account is made in the macOS assistant on first boot (needs a working WindowServer). |
-| `account.name`, `account.full_name` | `user`, `User` | Short name (lowercase letter, then lowercase letters, digits or `_`; macOS does not allow `User` as a short name) and the name the login window shows. |
+| `account.name`, `account.full_name` | `user`, `User` | Short name (lowercase letter, then lowercase letters, digits or `_`; macOS does not allow `User` as a short name) and the name the login window shows in its list of users. |
 | `account.password` | `Test` | **Default first-boot password, documented here, so not a secret: change it after the first login.** `MALUM_PASSWORD` overrides it at the image step. Any other password in a profile requires the profile file to be yours and `chmod 600`; the assistant never stores one. |
 | `account.auto_login` | `false` | Leave it off: the password would be recoverable from `/etc/kcpassword` and stays in the build folder. |
 | `ssh.enabled`, `ssh.root`, `ssh.authorized_keys` | `true`, `true`, `downloads/authorized_keys` | sshd on, keys installed for **root**. The file is in Git and holds the project's public keys in `authorized_keys` format; options such as `from="192.168.0.0/16",restrict,pty` are kept. Private keys are refused. Off means the installer neither enables nor disables sshd. |
@@ -206,8 +207,8 @@ sudo dd if=images/rock3a.img of=/dev/rdiskN bs=4m
 diskutil eject /dev/diskN
 ```
 
-**9. First boot:** put the SSD in the ROCK, connect HDMI (1080p50) and power. The login window shows
-`User`; the password is `Test`. Change it after the first login. SSH as root works with the project keys:
+**9. First boot:** put the SSD in the ROCK, connect HDMI (1080p50) and power. The login window lists
+`User`; select it and enter the password `Test`. Change it after the first login. SSH as root works with the project keys:
 
 ```bash
 ssh root@rock3a.local

@@ -6,6 +6,7 @@
   "size": "48g",
   "hostname": "rock3a",
   "timezone": "Europe/Berlin",
+  "language": "de-DE",
   "verbose": false,
   "log": false,
   "fetch_logs": false,

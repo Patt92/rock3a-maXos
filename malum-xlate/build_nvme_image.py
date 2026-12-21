@@ -359,6 +359,23 @@ def provision_data(data: Path, ssh_key: str | None, ip: ipaddress.IPv4Interface 
         root_file(data / "Library/LaunchDaemons/local.malum.en0.plist", plistlib.dumps(daemon))
 
 
+LANGUAGE_RE = re.compile(r"([a-z]{2,3}(?:-[A-Z][a-z]{3})?)(?:-([A-Z]{2}|[0-9]{3}))?")
+
+
+def set_language(data: Path, language: str) -> None:
+    """System language and region, as Setup Assistant sets them: AppleLanguages and AppleLocale in the global
+    preferences of the Data volume. The login window and every account without its own setting use them.
+    language is a BCP 47 tag such as de-DE (German, Germany) or en-US."""
+    match = LANGUAGE_RE.fullmatch(language)
+    if not match:
+        raise ValueError(f"language {language!r}: use a tag like de-DE or en-US")
+    path = data / "Library/Preferences/.GlobalPreferences.plist"
+    prefs = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    lang, region = match.groups()
+    prefs.update(AppleLanguages=[language], AppleLocale=f"{lang}_{region}" if region else lang)
+    root_file(path, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
+
+
 def copy_cryptex(dmg: Path, dest: Path) -> None:
     ents = attach(dmg, "-readonly")
     try:
@@ -384,6 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--root-ssh-key", type=Path, help="OpenSSH public key for root login (enables sshd)")
     ap.add_argument("--hostname", help="computer, local (Bonjour) and host name, e.g. malum")
     ap.add_argument("--timezone", help="time zone, e.g. America/Chicago (default: Pacific)")
+    ap.add_argument("--language", help="system language and region, e.g. de-DE (default: macOS's, English)")
     ap.add_argument("--ntp-server", default=DEFAULT_NTP_SERVER,
                     help=f"NTP server for timed (default: {DEFAULT_NTP_SERVER})")
     ap.add_argument("--no-ntp", action="store_true", help="do not enable NTP/timed during first boot")
@@ -428,6 +446,8 @@ def main() -> None:
         sys.exit("--hostname must be letters, digits and hyphens")
     if args.timezone and not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
         sys.exit("--timezone must be a zone name like America/Chicago")
+    if args.language and not LANGUAGE_RE.fullmatch(args.language):
+        sys.exit("--language must be a tag like de-DE or en-US")
     ntp_server = None if args.no_ntp else args.ntp_server
     if ntp_server is not None and not validate_ntp_server(ntp_server):
         sys.exit("--ntp-server must be a valid hostname or IPv4 address")
@@ -491,6 +511,8 @@ def main() -> None:
         run("ditto", str(sys_mnt / "System/Library/Templates/Data"), str(data_mnt))
         provision_data(data_mnt, ssh_key, args.ip, args.hostname, args.timezone, ntp_server,
                        enable_sshd=bool(user_key), graphics=bool(args.metal_bundle))
+        if args.language:
+            set_language(data_mnt, args.language)
         if args.account:
             name = macos_account.install(data_mnt, sys_mnt, args.account, args.kcpassword, user_key)
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)

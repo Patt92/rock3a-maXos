@@ -53,9 +53,9 @@ class ProfileTests(LocalTest):
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_dialog_switches_independent(self):
-        # ipsw, out, size, host, zone, skip, name, full name, auto-login, ssh, verbose, log, fetch, bootfb,
-        # metal, 50 Hz, OTG host, save
-        answers = ['', '', '', '', '', 'j', 'lab', 'Lab', 'n', 'n', 'j', 'n', 'j', 'n', 'n', 'n', 'n', 'j']
+        # ipsw, out, size, host, zone, language, skip, name, full name, auto-login, ssh, verbose, log, fetch,
+        # bootfb, metal, 50 Hz, OTG host, save
+        answers = ['', '', '', '', '', 'en-US', 'j', 'lab', 'Lab', 'n', 'n', 'j', 'n', 'j', 'n', 'n', 'n', 'n', 'j']
         result = self.cli('configure', answers='\n'.join(answers) + '\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
@@ -64,18 +64,27 @@ class ProfileTests(LocalTest):
         self.assertFalse(any(v for k, v in cfg['graphics'].items() if k != 'hdmi_hz'))
         self.assertEqual(cfg['graphics']['hdmi_hz'], 60)
         self.assertEqual((cfg['account']['name'], cfg['account']['full_name']), ('lab', 'Lab'))
+        self.assertEqual(cfg['language'], 'en-US')
 
     def test_setup_dialog_drops_auto_login_without_promoting_user_ssh(self):
         self.path.write_text('{"account":{"auto_login":true},"ssh":{"enabled":true}}')
         self.assertTrue(config.read_profile(self.path)['skip_setup'])  # legacy profile
         # skip_setup no, then no root SSH; the rest keeps the defaults; save
-        result = self.cli('configure', answers='\n' * 5 + 'n\n' + 'n\n' + '\n' * 12 + 'j\n')
+        result = self.cli('configure', answers='\n' * 6 + 'n\n' + 'n\n' + '\n' * 12 + 'j\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
         self.assertFalse(cfg['skip_setup'])
         self.assertFalse(cfg['account']['auto_login'] or cfg['ssh']['enabled'] or cfg['ssh']['root'])
         self.assertNotIn('Lokales Administratorkonto', result.stdout)
         self.assertIn('kein vorab angelegtes Konto', result.stdout)
+
+    def test_language_tags(self):
+        for tag in ('de-DE', 'en-US', 'en', 'zh-Hans-CN', 'es-419', ''):
+            with self.subTest(tag=tag):
+                config.validate_settings(config.merge(config.defaults(), {'language': tag}))
+        for tag in ('de_DE', 'German', 'de-de', 'DE', 'de-DE; rm'):
+            with self.subTest(tag=tag), self.assertRaises(config.ConfigError):
+                config.validate_settings(config.merge(config.defaults(), {'language': tag}))
 
     def test_setup_rejects_conflicting_account_options(self):
         for options in ({'account': {'auto_login': True}}, {'account': {'password': 'fixture'}},

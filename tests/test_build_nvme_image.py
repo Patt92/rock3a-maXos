@@ -62,6 +62,22 @@ class TestProvisionDataHost(unittest.TestCase):
             ],
         )
 
+    def test_language_sets_global_preferences(self) -> None:
+        prefs_path = self.data / "Library/Preferences/.GlobalPreferences.plist"
+        for language, locale in (("de-DE", "de_DE"), ("zh-Hans-CN", "zh-Hans_CN"), ("en", "en")):
+            with self.subTest(language=language), mock.patch("os.chown"):
+                bni.set_language(self.data, language)
+                prefs = plistlib.loads(prefs_path.read_bytes())
+                self.assertEqual((prefs["AppleLanguages"], prefs["AppleLocale"]), ([language], locale))
+                self.assertEqual(prefs_path.stat().st_mode & 0o777, 0o644)
+        prefs_path.write_bytes(plistlib.dumps({"AppleMeasurementUnits": "Centimeters"}))
+        with mock.patch("os.chown"):
+            bni.set_language(self.data, "de-DE")
+        self.assertEqual(plistlib.loads(prefs_path.read_bytes())["AppleMeasurementUnits"], "Centimeters")
+        for bad in ("de_DE", "german", "de-DE; true"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bni.set_language(self.data, bad)
+
     def test_no_ntp_omits_timed_override_and_ntp_commands(self) -> None:
         with mock.patch("os.chown"):
             bni.provision_data(self.data, None, None, ntp_server=None)

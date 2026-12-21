@@ -203,6 +203,8 @@ def build_image(cfg: dict) -> None:
         cmd += ["--hostname", cfg["hostname"]]
     if cfg["timezone"]:
         cmd += ["--timezone", cfg["timezone"]]
+    if cfg["language"]:
+        cmd += ["--language", cfg["language"]]
     if cfg["ssh"]["enabled"]:
         key = path_of(cfg["ssh"]["authorized_keys"])
         cmd += ["--root-ssh-key" if cfg["ssh"]["root"] else "--user-ssh-key", key]

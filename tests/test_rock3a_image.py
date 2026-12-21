@@ -142,6 +142,20 @@ class TestConfig(unittest.TestCase):
         cmd = run.call_args.args[0]
         self.assertEqual(cmd[cmd.index('--metal-bundle') + 1:cmd.index('--metal-bundle') + 3], [bundle, '--mali-autostart'])
 
+    def test_language_reaches_the_image_builder(self) -> None:
+        for language, expected in (("de-DE", ["--language", "de-DE"]), ("", [])):
+            cfg = image.load_config(self.write(out=str(self.dir / 'test.img'), language=language))
+            with self.subTest(language=language), patch.object(sys, 'platform', 'darwin'), \
+                    patch.object(image, 'run') as run, patch.object(image, 'metal_bundle', return_value=None), \
+                    patch.object(image, 'account_record', return_value=(self.dir / 'a', None)), patch('builtins.print'):
+                image.build_image(cfg)
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index('--language'):cmd.index('--language') + 2] if expected else
+                                 [a for a in cmd if a == '--language'], expected)
+
+    def test_default_language_is_german(self) -> None:
+        self.assertEqual(image.defaults()["language"], "de-DE")
+
     def test_invalid_account_name(self) -> None:
         with self.assertRaises(image.ConfigError):
             image.load_config(self.write(account={**self.cfg["account"], "name": "root"}))

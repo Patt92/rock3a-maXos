@@ -106,6 +106,8 @@ def validate_settings(cfg: dict) -> None:
         raise ConfigError('Ungültiger Hostname')
     if cfg['timezone'] and not re.fullmatch(r'[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*', cfg['timezone']):
         raise ConfigError('Ungültige Zeitzone, z. B. Europe/Berlin')
+    if cfg['language'] and not re.fullmatch(r'[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?', cfg['language']):
+        raise ConfigError('Ungültige Sprache, z. B. de-DE oder en-US (leer: Englisch, wie macOS ab Werk)')
     for field in ('ipsw', 'out'):
         if not cfg[field].strip():
             raise ConfigError(f'{field}: leerer Pfad')
@@ -232,7 +234,7 @@ def summary(cfg):
     print(f"macOS {cfg['os']} · {cfg['ipsw']} → {cfg['out']} ({cfg['size']})")
     setup = (f"Ersteinrichtung übersprungen · Konto {account['name']}" if cfg['skip_setup']
              else 'macOS-Ersteinrichtung beim ersten Start · kein vorab angelegtes Konto')
-    print(f"{cfg['hostname']} · {cfg['timezone']} · {setup}")
+    print(f"{cfg['hostname']} · {cfg['timezone']} · {cfg['language'] or 'Sprache: macOS-Vorgabe'} · {setup}")
     print(f"Automatische Anmeldung: {mode(account['auto_login'])} · SSH: {mode(ssh['enabled'])}" +
           (f" ({'root' if ssh['root'] else account['name']}, {ssh['authorized_keys']})" if ssh['enabled'] else ''))
     print(f"Verbose: {mode(cfg['verbose'])} · Diagnose mit Watchdog: {mode(cfg['log'])} · SSH-Logabruf: {mode(cfg['fetch_logs'])}")
@@ -259,7 +261,8 @@ def configure(path: Path) -> None:
             raise ConfigError(f'macOS {version} ({build}) nicht unterstützt; erwartet: ' +
                               ', '.join(f'{v} ({b})' for v, b in SUPPORTED.items()))
         cfg['os'] = version
-    for key, label in [('out', 'Zieldatei'), ('size', 'Image-Größe'), ('hostname', 'Hostname'), ('timezone', 'Zeitzone')]:
+    for key, label in [('out', 'Zieldatei'), ('size', 'Image-Größe'), ('hostname', 'Hostname'), ('timezone', 'Zeitzone'),
+                       ('language', 'Sprache (z. B. de-DE, en-US)')]:
         cfg[key] = ask(label, cfg[key])
     account, ssh, gfx = cfg['account'], cfg['ssh'], cfg['graphics']
     cfg['skip_setup'] = yn('macOS-Ersteinrichtung überspringen und Admin vorab anlegen?', cfg['skip_setup'])

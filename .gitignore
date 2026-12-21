@@ -139,3 +139,6 @@ kcpassword
 
 # Local image configuration (may hold a password) and inputs.
 /config/rock3a-image.json
+
+# Local command sheet; never tracked.
+/bauen.txt
