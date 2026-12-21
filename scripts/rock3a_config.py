@@ -139,6 +139,8 @@ def validate_settings(cfg: dict) -> None:
         raise ConfigError('graphics.mfb und graphics.present_test benötigen graphics.present')
     if gfx['mali'] and not gfx['metal']:
         raise ConfigError('graphics.mali benötigt graphics.metal')
+    if gfx['autostart'] and not gfx['mali']:
+        raise ConfigError('graphics.autostart benötigt graphics.mali')
     if gfx['hdmi_hz'] not in (50, 60):
         raise ConfigError('graphics.hdmi_hz: 60 oder 50')
 
@@ -293,7 +295,9 @@ def configure(path: Path) -> None:
     gfx['present'] = gfx['bootfb'] and yn('Bildausgabe über IOSurface?', gfx['present'])
     gfx['mfb'] = gfx['present'] and yn('IOMobileFramebuffer?', gfx['mfb'])
     gfx['metal'] = yn('Metal-Gerät anfordern?', gfx['metal'])
-    gfx['mali'] = gfx['metal'] and yn('Mali-G52-Treiber laden (GPU-Pfad bleibt pro Boot ein Opt-in)?', gfx['mali'])
+    gfx['mali'] = gfx['metal'] and yn('Mali-G52-Treiber laden?', gfx['mali'])
+    gfx['autostart'] = gfx['mali'] and yn('WindowServer ab Boot auf der Mali rendern lassen (experimentell)?',
+                                          gfx['autostart'])
     gfx['hdmi_hz'] = 50 if yn('HDMI mit 50 statt 60 Hz (z. B. PiKVM V1–V3)?', gfx['hdmi_hz'] == 50) else 60
     cfg['usb']['otg_host'] = yn('OTG-Port als USB-Host (legt 5 V an; nie mit einem zweiten Rechner verbinden)?',
                                 cfg['usb']['otg_host'])

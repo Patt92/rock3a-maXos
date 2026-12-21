@@ -201,6 +201,8 @@ def build_image(cfg: dict) -> None:
         cmd += ["--root-ssh-key" if cfg["ssh"]["root"] else "--user-ssh-key", key]
     if (bundle := metal_bundle()):
         cmd += ["--metal-bundle", bundle]
+        if cfg["graphics"]["autostart"]:
+            cmd.append("--mali-autostart")
     run(cmd, sudo=True)
     print(f"\nImage: {out}\nWrite it: sudo dd if={out} of=/dev/rdiskN bs=4m  "
           "(pick N with `diskutil list external physical`, then `diskutil unmountDisk /dev/diskN`)")

@@ -252,6 +252,27 @@ def install_bundle(bundle: Path, data: Path) -> None:
         print(f"[NVME-IMG] {dest.name}: unsealed (Linux-built) bundle copied byte-identically", flush=True)
 
 
+# The Metal plug-in renders on the Mali-G52 only if /private/tmp/malum_mali_on exists when a process first
+# uses it (mfmali_dev.c open_device); /private/tmp is emptied at boot and /private/var/db/malum_mali_off
+# still wins. This daemon creates the file at boot. If WindowServer already decided "off" (its line in
+# the plug-in log), it is restarted once, but only at the login window, never over a logged-in session.
+MALI_AUTOSTART = "local.rock3a.mali-autostart"
+MALI_AUTOSTART_SCRIPT = (
+    "touch /private/tmp/malum_mali_on; sleep 2; "
+    "if grep -q 'Mali GPU path off' /private/tmp/malum-rock3a-cpu.log 2>/dev/null; then "
+    "if [ \"$(stat -f %Su /dev/console)\" = root ]; then "
+    "launchctl kickstart -k system/com.apple.WindowServer; "
+    "else echo 'Mali autostart: a user is logged in, WindowServer stays on the CPU until the next boot'; fi; fi")
+
+
+def install_mali_autostart(data: Path) -> None:
+    daemon = {"Label": MALI_AUTOSTART, "RunAtLoad": True, "ProgramArguments": ["/bin/sh", "-c", MALI_AUTOSTART_SCRIPT],
+              "StandardOutPath": "/private/tmp/rock3a-mali-autostart.log",
+              "StandardErrorPath": "/private/tmp/rock3a-mali-autostart.log"}
+    root_file(data / f"Library/LaunchDaemons/{MALI_AUTOSTART}.plist", plistlib.dumps(daemon))
+    print(f"[NVME-IMG] {MALI_AUTOSTART}: WindowServer renders on the Mali-G52 from boot", flush=True)
+
+
 def group_system_data(grow: Path, system: str) -> bool:
     """Volume-group System (index 0) and Data (index 1); False if macOS refuses."""
     roles = []
@@ -373,6 +394,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kcpassword", type=Path, help="automatic login for --account (from malum_install.py)")
     ap.add_argument("--user-ssh-key", type=Path, help="OpenSSH public key for --account (enables sshd)")
     ap.add_argument("--metal-bundle", type=Path, help="signed Metal bundle for Data/Library/GPUBundles")
+    ap.add_argument("--mali-autostart", action="store_true",
+                    help="ROCK 3A: WindowServer renders on the Mali-G52 from boot (needs --metal-bundle)")
     ap.add_argument("--receipt", type=Path, help="JSON object to complete with the layout and copy to BOOT")
     return ap
 
@@ -390,6 +413,8 @@ def main() -> None:
         macos_account.load_record(args.account)
     if args.metal_bundle and not (args.metal_bundle / "Contents/MacOS").is_dir():
         sys.exit(f"{args.metal_bundle} is not a bundle")
+    if args.mali_autostart and not args.metal_bundle:
+        sys.exit("--mali-autostart needs --metal-bundle")
     if args.hostname and not re.fullmatch(r"[A-Za-z0-9-]{1,63}", args.hostname):
         sys.exit("--hostname must be letters, digits and hyphens")
     if args.timezone and not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
@@ -462,6 +487,8 @@ def main() -> None:
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)
         if args.metal_bundle:
             install_bundle(args.metal_bundle, data_mnt)
+        if args.mali_autostart:
+            install_mali_autostart(data_mnt)
         # Malum's PAC rewriting fails cc_fips_test's integrity check, and launchd panics on that.
         run("mount", "-uw", str(sys_mnt))
         fips = sys_mnt / "usr/libexec/cc_fips_test"

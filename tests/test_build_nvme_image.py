@@ -167,5 +167,24 @@ class TestFipsStub(unittest.TestCase):
         self.assertIn("replaces `/usr/libexec/cc_fips_test` with `/usr/bin/true`", readme)
 
 
+class TestMaliAutostart(unittest.TestCase):
+    def test_daemon_creates_the_opt_in_file_and_spares_logged_in_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bni.os, "chown"), mock.patch("builtins.print"):
+            bni.install_mali_autostart(Path(tmp))
+            path = Path(tmp, "Library/LaunchDaemons", bni.MALI_AUTOSTART + ".plist")
+            daemon = plistlib.loads(path.read_bytes())
+        self.assertTrue(daemon["RunAtLoad"])
+        script = daemon["ProgramArguments"][2]
+        self.assertTrue(script.startswith("touch /private/tmp/malum_mali_on;"))
+        self.assertIn("stat -f %Su /dev/console)\" = root ]", script)  # kickstart only at the login window
+        import subprocess
+        self.assertEqual(subprocess.run(["sh", "-n", "-c", script]).returncode, 0)
+
+    def test_needs_a_metal_bundle(self) -> None:
+        args = bni.build_parser().parse_args(["--mali-autostart"])
+        self.assertTrue(args.mali_autostart)
+        self.assertIsNone(args.metal_bundle)
+
+
 if __name__ == "__main__":
     unittest.main()

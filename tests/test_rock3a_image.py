@@ -130,6 +130,17 @@ class TestConfig(unittest.TestCase):
                     self.assertNotIn('--account', cmd)
                     self.assertNotIn('--kcpassword', cmd)
                     self.assertNotIn('--user-ssh-key', cmd)
+                self.assertNotIn('--mali-autostart', cmd)
+
+    def test_autostart_reaches_the_image_builder(self) -> None:
+        cfg = image.load_config(self.write(out=str(self.dir / 'test.img'), graphics={'autostart': True}))
+        bundle = self.dir / 'B.bundle'
+        with patch.object(sys, 'platform', 'darwin'), patch.object(image, 'run') as run, \
+                patch.object(image, 'metal_bundle', return_value=bundle), \
+                patch.object(image, 'account_record', return_value=(self.dir / 'a', None)), patch('builtins.print'):
+            image.build_image(cfg)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index('--metal-bundle') + 1:cmd.index('--metal-bundle') + 3], [bundle, '--mali-autostart'])
 
     def test_invalid_account_name(self) -> None:
         with self.assertRaises(image.ConfigError):
@@ -184,6 +195,15 @@ class TestBootArgs(unittest.TestCase):
         self.assertEqual(image.kernel_name(cfg), "rock-boot.img")
         cfg["log"] = True  # the same image; R3ID.TXT on BOOT turns the RAM log on
         self.assertEqual(image.kernel_name(cfg), "rock-boot.img")
+
+
+class TestMaliAutostartFlag(unittest.TestCase):
+    def test_off_by_default_and_needs_mali(self) -> None:
+        cfg = image.defaults()
+        self.assertFalse(cfg["graphics"]["autostart"])
+        cfg["graphics"].update(autostart=True, mali=False)
+        with self.assertRaises(image.ConfigError):
+            image.profiles.validate_settings(cfg)
 
 
 class TestMacBuild(unittest.TestCase):

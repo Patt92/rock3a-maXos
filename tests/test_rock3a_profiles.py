@@ -69,7 +69,7 @@ class ProfileTests(LocalTest):
         self.path.write_text('{"account":{"auto_login":true},"ssh":{"enabled":true}}')
         self.assertTrue(config.read_profile(self.path)['skip_setup'])  # legacy profile
         # skip_setup no, then no root SSH; the rest keeps the defaults; save
-        result = self.cli('configure', answers='\n' * 5 + 'n\n' + 'n\n' + '\n' * 11 + 'j\n')
+        result = self.cli('configure', answers='\n' * 5 + 'n\n' + 'n\n' + '\n' * 12 + 'j\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
         self.assertFalse(cfg['skip_setup'])

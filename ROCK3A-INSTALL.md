@@ -41,6 +41,7 @@ every value a profile leaves out. It reproduces the configuration that runs on t
 | `graphics.bootfb`, `present`, `mfb` | `true` | Boot framebuffer, IOSurface presentation and the IOMobileFramebuffer WindowServer uses. |
 | `graphics.metal` | `true` | Metal device for WindowServer and apps. Installs and trusts the Metal bundle the build finds (see below); the image step does not build it. |
 | `graphics.mali` | `true` | Loads the Mali-G52 driver (`rock3a_mali=1`). WindowServer renders on the GPU only while `/private/tmp/malum_mali_on` exists, which is wiped at every boot (`/private/var/db/malum_mali_off` overrides). |
+| `graphics.autostart` | `false` | **Experimental.** Renders on the Mali-G52 from every boot: the image gets the LaunchDaemon `local.rock3a.mali-autostart`, which creates `/private/tmp/malum_mali_on` at boot. If WindowServer had already started on the CPU, the daemon restarts it once, but only at the login window. With a logged-in session (auto-login) it stays on the CPU until the next boot. `/private/var/db/malum_mali_off` still wins. Needs `graphics.mali`. |
 | `graphics.hdmi_hz` | `50` | 1920x1080 at `60` Hz, or `50` Hz for capture devices that stop there (PiKVM V1–V3 on a Raspberry Pi 4). Both run the same 148.5 MHz pixel clock. |
 | `usb.otg_host` | `true` | Puts the OTG USB 3 port in host mode (`rock3a_usb_otg=1`); a PiKVM's keyboard/mouse gadget works there. **This drives 5 V onto the port: never connect it to another computer while this is on.** |
 | `verbose`, `graphics.present_test` | `false` | Text console and the three RGB boxes with an arrow are off. |
@@ -215,7 +216,7 @@ diskutil eject /dev/diskN
 ssh root@rock3a.local
 ```
 
-The Mali path is installed but stays **off after every boot**. WindowServer checks
+With the default `graphics.autostart: false` the Mali path is installed but stays **off after every boot**. WindowServer checks
 `/private/tmp/malum_mali_on` once when it starts, and `/private/tmp` is emptied at boot, so a GPU
 problem cannot outlast a reboot. To render on the Mali-G52, create the file and restart WindowServer
 **at the login window**: the restart ends a logged-in session.
