@@ -63,7 +63,7 @@ template <typename Regs> void timing(const Regs &vop) noexcept {
     vop.wr32(kAutoGate, vop.rd32(kAutoGate) & ~(1u << 31)); // window-enable shift erratum
     vop.wr32(kIfEn, (vop.rd32(kIfEn) & ~(3u << 10)) | kHdmi);
     vop.wr32(kIfPol, (vop.rd32(kIfPol) & ~0xf0u) | (1u << 28) | 0x30); // immediate, +H/+V
-    vop.wr32(kVp0 + 0x48, (kHTotal << 16) | kHSync);
+    vop.wr32(kVp0 + 0x48, (hdmi_timing().htotal << 16) | kHSync); // rock3a_hdmi_hz (rk3568_vo_soc.hpp)
     vop.wr32(kVp0 + 0x4c, hact);
     vop.wr32(kVp0 + 0x50, (kVTotal << 16) | kVSync);
     vop.wr32(kVp0 + 0x54, vact);

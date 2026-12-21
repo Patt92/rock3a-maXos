@@ -10,6 +10,7 @@
 #include "display_rk3568.hpp"
 #include "eth_rp1_macb.hpp"
 #include "firmware_fdt.hpp"
+#include "gpu_mali_rk3568.hpp"
 #include "nvme_bcm2712.hpp"
 #include "pmic_rk809.hpp"
 #include "rtc_hym8563.hpp"
@@ -83,6 +84,9 @@ extern "C" int ravyn_pi5_before_find_bsd_root(char *rootName, unsigned int rootN
             report(pipe && ravyn::nvme::register_nvme(/*only_boot_disk=*/true) ? "nvme+ " : "nvme- ");
             uint32_t hdmi = 1u;
             kpi_PE_parse_boot_argn("rock3a_hdmi", &hdmi, sizeof(hdmi));
+            uint32_t hdmi_hz = 60u; // 50: 1080p50 for capture devices limited to 50 Hz (rk3568_vo_soc.hpp)
+            kpi_PE_parse_boot_argn("rock3a_hdmi_hz", &hdmi_hz, sizeof(hdmi_hz));
+            rk3568_vo::select_hdmi_refresh(hdmi_hz);
             uint32_t rails = 1u;
             kpi_PE_parse_boot_argn("rock3a_hdmi_rails", &rails, sizeof(rails));
             if (hdmi && rails) report(ravyn::rk809::enable_hdmi_rails() ? "pmic+ " : "pmic- ");
@@ -98,6 +102,10 @@ extern "C" int ravyn_pi5_before_find_bsd_root(char *rootName, unsigned int rootN
             uint32_t metal = 0;
             if (kpi_PE_parse_boot_argn("rock3a_metal", &metal, sizeof(metal)) && metal == 1u)
                 report(ravyn::display::rock3a::accel::publish() ? "metal+ " : "metal- ");
+            // Off by default: the Mali bring-up is experimental (docs/ROCK3A.md, Mali-G52).
+            uint32_t mali = 0;
+            if (kpi_PE_parse_boot_argn("rock3a_mali", &mali, sizeof(mali)) && mali == 1u)
+                report(ravyn::rk3568_mali::start() ? "mali+ " : "mali- ");
             ravyn::eth::register_timesync_ethernet_stub(false);
             report(ravyn::eth::register_ethernet() ? "eth+ " : "eth- ");
             report(ravyn::tsadc::start_monitor() ? "temp+ " : "temp- ");

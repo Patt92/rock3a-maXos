@@ -12,7 +12,7 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parent
 PROJECT = SOURCE.parent
-PLATFORM = SOURCE / "rpi5"
+PLATFORM = PROJECT / "old/malum-xlate/rpi5"
 WORK = Path(os.environ.get("MALUM_WORK_DIR", "build/work"))
 REVISION = "87cc230066271910096e025cf07376dba6c361d8"
 SHA256 = "70d19ea79f677ea87b432b8954a3bbff8316776da927487eacde5e559e009008"

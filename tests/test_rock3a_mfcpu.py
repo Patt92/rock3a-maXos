@@ -5,6 +5,7 @@ Runs the tools scripts/build-rock3a-mfcpu.py builds against real macOS 27.2.1 sh
   - mfcpu_render_test: RenderBox and SkyLight pipelines drawn through mfrp_* and checked per pixel
     (opaque, blended, 4x MSAA with resolve, textured with a vertex descriptor), plus every RenderBox
     fragment function drawn once;
+  - alu_equiv_test: the native ALU loops against NIR's constant evaluator, bit for bit;
   - mfcpu_survey: every AIR function translated, compiled and run once.
 Skipped when the host build or the extracted shaders are missing (they need the IPSW and LLVM).
 """
@@ -28,6 +29,12 @@ class TestRock3aMfcpu(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('ALL PASS', r.stdout)
         self.assertNotIn('FAIL ', r.stdout)
+
+    def test_native_alu_matches_nir(self):
+        """The native ALU loops in mfcpu_alu.c give the same bits as NIR's constant evaluator."""
+        r = subprocess.run([BIN/'alu_equiv_test'], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ALL PASS', r.stdout)
 
     def test_every_shader_runs(self):
         out = ROOT/'build/mfcpu/survey/mfcpu_survey.txt'

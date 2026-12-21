@@ -44,7 +44,7 @@ from install_events import InstallError, usage  # noqa: E402
 
 DEFAULT_KERNEL = ROOT / "build/work/kernel_2712_macos27.img"
 DEFAULT_ARMSTUB = ROOT / "build/work" / build_armstub.STUB
-DEFAULT_CONFIG = ROOT / "config/pi5-usb.txt"
+DEFAULT_CONFIG = ROOT / "old/config/pi5-usb.txt"
 DEFAULT_CACHE = ROOT / "build/install"
 KERNEL_LIMIT = 0x06000000 - 0x80000  # malum_pack.py: the image must end below the mailbox buffer
 ROOT_MATCH_SYSTEM = b"<key>Role</key><array><string>System</string></array>"

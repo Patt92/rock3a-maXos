@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Generate boot-time waterfall, top stalls, and 3-boot median tables for Project Malum.
 
-Builds on scripts/boot_timeline.py to produce Round 3 Phase 1.E (Boot < 200 s)
+Builds on old/scripts/boot_timeline.py to produce Round 3 Phase 1.E (Boot < 200 s)
 profiles from Raspberry Pi 5 UART logs and paired bench metadata.
 
 Usage:
-  python3 scripts/boot_profile.py desk-uart-20261216-141649.log
-  python3 scripts/boot_profile.py --json desk-uart-20261216-141649.log
-  python3 scripts/boot_profile.py --group baseline=a.log,b.log,c.log --group stacked=d.log,e.log,f.log
+  python3 old/scripts/boot_profile.py desk-uart-20261216-141649.log
+  python3 old/scripts/boot_profile.py --json desk-uart-20261216-141649.log
+  python3 old/scripts/boot_profile.py --group baseline=a.log,b.log,c.log --group stacked=d.log,e.log,f.log
 """
 
 from __future__ import annotations

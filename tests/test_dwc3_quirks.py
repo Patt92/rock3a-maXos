@@ -1,4 +1,4 @@
-"""Host test for the RP1 DWC3 quirk register math (malum-kext/dwc3_quirks.hpp)."""
+"""Host test for the RP1 DWC3 quirk register math (old/malum-kext/dwc3_quirks.hpp)."""
 
 import shutil
 import subprocess
@@ -18,7 +18,7 @@ class TestDwc3Quirks(unittest.TestCase):
             exe = Path(tmp) / "dwc3_quirks_driver"
             subprocess.run(
                 [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                 "-I", TESTS.parent / "malum-kext", TESTS / "dwc3_quirks_driver.cpp", "-o", exe],
+                 "-I", TESTS.parent / "malum-kext", "-I", TESTS.parent / "old/malum-kext", TESTS / "dwc3_quirks_driver.cpp", "-o", exe],
                 check=True,
             )
             subprocess.run([exe], check=True)

@@ -92,15 +92,6 @@
 !pico-pi5-bmc/j2-under-cooler-guide.png
 
 # ROCK 3A: only directory placeholders belong in Git, not personal inputs or output.
-!/build/
-/build/*
-!/build/.keep
-!/build/downloads/
-/build/downloads/*
-!/build/downloads/.keep
-!/build/downloads/src/
-/build/downloads/src/*
-!/build/downloads/src/.keep
 !/downloads/
 /downloads/*
 !/downloads/.keep

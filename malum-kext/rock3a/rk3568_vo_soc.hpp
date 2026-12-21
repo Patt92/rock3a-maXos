@@ -51,6 +51,19 @@ inline constexpr uint32_t kVFront = 2, kVSync = 5, kVBack = 38;
 inline constexpr uint32_t kHTotal = kWidth + kHFront + kHSync + kHBack;
 inline constexpr uint32_t kVTotal = kHeight + kVFront + kVSync + kVBack;
 inline constexpr uint32_t kPixelHz = kHTotal * kVTotal * 60;
+/* The refresh the boot output uses: 1080p60 (CTA VIC 16) by default, 1080p50 (VIC 31) with boot-arg
+ * rock3a_hdmi_hz=50 for capture devices that stop at 50 Hz (PiKVM V1-V3 on a Raspberry Pi 4). Only the
+ * horizontal front porch differs (88 -> 528, 2200 -> 2640 per line), so the 148.5 MHz pixel clock, the HPLL
+ * and the PHY settings stay the same. Selected once in the kext entry, before the display is programmed. */
+struct HdmiTiming {
+    uint32_t hfront, htotal, vic, refresh_mhz;
+};
+inline constexpr HdmiTiming kHdmi60{kHFront, kHTotal, 16u, 60000u};
+inline constexpr HdmiTiming kHdmi50{528u, kWidth + 528u + kHSync + kHBack, 31u, 50000u};
+static_assert(kHdmi50.htotal * kVTotal * 50u == kPixelHz);
+inline HdmiTiming g_hdmi_timing = kHdmi60;
+inline const HdmiTiming &hdmi_timing() noexcept { return g_hdmi_timing; }
+inline void select_hdmi_refresh(uint32_t hz) noexcept { g_hdmi_timing = hz == 50u ? kHdmi50 : kHdmi60; }
 inline constexpr uint32_t kFramebuffer = 0xef800000u, kReserve = 8u << 20;
 static_assert(kPixelHz == 148500000 && kStride == 7680);
 static_assert(kStride * kHeight <= kReserve && kFramebuffer + uint64_t{kReserve} == 0xf0000000ULL);
@@ -227,27 +240,28 @@ inline constexpr uint32_t kPdTimeoutUs = 10000u;
 
 enum class PdResult : uint8_t { kAlreadyOn, kPoweredOn, kPowerTimeout, kAckTimeout, kIdleTimeout };
 
-constexpr bool pd_vo_on(uint32_t pwr_dmn_st, uint32_t bus_idle_st) noexcept {
-    return !(pwr_dmn_st & kPdVoPwr) && !(bus_idle_st & kPdVoIdle);
-}
-
-/* pm-domains.c rockchip_pd_power(on): power up, then release the NIU idle request. The domain's
- * clocks must be ungated by the caller. QoS restore and the SIP "keep on" notice are skipped: the
- * QoS registers are at reset values and nothing here suspends. */
-template <typename Regs, typename Clock> PdResult power_on_vo(const Regs &pmu, Clock &clock) noexcept {
-    if (pd_vo_on(pmu.rd32(kPmuPwrDmnSt), pmu.rd32(kPmuBusIdleSt)) &&
-        !(pmu.rd32(kPmuBusIdleAck) & kPdVoIdle) && !(pmu.rd32(kPmuBusIdleSftcon0) & kPdVoIdle) &&
-        !(pmu.rd32(kPmuPwrGateSftcon) & kPdVoPwr))
+/* pm-domains.c rockchip_pd_power(on) for one DOMAIN_RK3568(pwr, req) entry: power up, then release the
+ * NIU idle request. The domain's clocks must be ungated by the caller. QoS restore and the SIP "keep on"
+ * notice are skipped: the QoS registers are at reset values and nothing here suspends. */
+template <typename Regs, typename Clock>
+PdResult power_on_domain(const Regs &pmu, Clock &clock, uint32_t pwr, uint32_t idle) noexcept {
+    if (!(pmu.rd32(kPmuPwrDmnSt) & pwr) && !(pmu.rd32(kPmuBusIdleSt) & idle) &&
+        !(pmu.rd32(kPmuBusIdleAck) & idle) && !(pmu.rd32(kPmuBusIdleSftcon0) & idle) &&
+        !(pmu.rd32(kPmuPwrGateSftcon) & pwr))
         return PdResult::kAlreadyOn;
     auto wait = [&](uint32_t reg, uint32_t bit) {
         return poll(clock, kPdTimeoutUs, 10, [&] { return !(pmu.rd32(reg) & bit); });
     };
-    pmu.wr32(kPmuPwrGateSftcon, hiword(kPdVoPwr, 0u));
-    if (!wait(kPmuPwrDmnSt, kPdVoPwr)) return PdResult::kPowerTimeout;
-    pmu.wr32(kPmuBusIdleSftcon0, hiword(kPdVoIdle, 0u));
-    if (!wait(kPmuBusIdleAck, kPdVoIdle)) return PdResult::kAckTimeout;
-    if (!wait(kPmuBusIdleSt, kPdVoIdle)) return PdResult::kIdleTimeout;
+    pmu.wr32(kPmuPwrGateSftcon, hiword(pwr, 0u));
+    if (!wait(kPmuPwrDmnSt, pwr)) return PdResult::kPowerTimeout;
+    pmu.wr32(kPmuBusIdleSftcon0, hiword(idle, 0u));
+    if (!wait(kPmuBusIdleAck, idle)) return PdResult::kAckTimeout;
+    if (!wait(kPmuBusIdleSt, idle)) return PdResult::kIdleTimeout;
     return PdResult::kPoweredOn;
+}
+
+template <typename Regs, typename Clock> PdResult power_on_vo(const Regs &pmu, Clock &clock) noexcept {
+    return power_on_domain(pmu, clock, kPdVoPwr, kPdVoIdle);
 }
 
 // Inherit U-Boot's bus dividers as Linux does. Verify the parent clocks *before* touching

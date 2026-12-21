@@ -88,7 +88,7 @@ class TestMalumPackCli(unittest.TestCase):
 class TestPlatformProfilesAndPacker(unittest.TestCase):
     def test_config_profiles_exist(self):
         for name in ("cm5-nvme.txt", "pi5-usb.txt"):
-            p = REPO_ROOT / "config" / name
+            p = REPO_ROOT / "old/config" / name
             self.assertTrue(p.is_file(), f"missing config profile: {p}")
             text = p.read_text(encoding="utf-8")
             self.assertIn("kernel=kernel_2712.img", text)

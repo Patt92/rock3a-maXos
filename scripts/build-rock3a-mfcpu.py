@@ -22,7 +22,7 @@ C_SOURCES = [AIR / 'air2nir.c', AIR / 'air_stitch.c',
                                                          'raster', 'draw', 'pass', 'api'))]
 CXX_SOURCES = [AIR / 'air2nir_passes.cpp']
 TOOLS = {name: ROOT / f'tests/mfcpu/{name}.c' for name in ('air_survey', 'air_dump', 'mfcpu_survey',
-                                                                   'mfcpu_render_test')}
+                                                                   'mfcpu_render_test', 'alu_equiv_test', 'vs_diff')}
 
 
 def run(cmd):
@@ -40,7 +40,9 @@ def main() -> None:
         if not args.sdk:
             raise SystemExit('--sdk is required for darwin')
         llvm = shlex.split((out / 'llvm/llvm.flags').read_text())
-        cross = ['--target=arm64-apple-macos15.0', '-isysroot', str(args.sdk.resolve()), '-mcpu=cortex-a55']
+        # the bundle's mfcpu runs passes on the Mali-G52 where it can (malum-metal/rock3a/mali/mfmali.h)
+        cross = ['--target=arm64-apple-macos15.0', '-isysroot', str(args.sdk.resolve()), '-mcpu=cortex-a55',
+                 '-DMFCPU_WITH_MALI', f'-I{ROOT}/malum-metal/rock3a/mali']
         cxx_extra = ['-stdlib=libc++']
     else:
         llvm = [f"-I{sp.check_output(['llvm-config', '--includedir'], text=True).strip()}"]

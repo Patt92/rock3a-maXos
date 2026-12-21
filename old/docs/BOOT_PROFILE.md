@@ -9,7 +9,7 @@ targeting `boot2_s < 200 s` on Raspberry Pi 5 (macOS 27.2.1 `26B131`).
 
 ## 1. End-to-End Timestamp Waterfall (Firmware -> Kernel -> launchd -> loginwindow -> Desktop)
 
-Parsed with `scripts/boot_timeline.py` and `scripts/boot_profile.py` across four representative
+Parsed with `old/scripts/boot_timeline.py` and `old/scripts/boot_profile.py` across four representative
 2026-12-16 Pi 5 multi-user desktop boots:
 
 | Run Log | Image | `boot2_s` | FW last | `vpks` first (loginwindow/swap #0) | `hook_s` (`m0->m1`) | APFS unclean | Eth autoneg TO |
@@ -70,13 +70,13 @@ Branch `perf/boot-200s` (worktree `/mnt/build/ProjectMalum/wt-r3-boot200`, branc
 3. `perf(boot)`: drop obsolete 300 ms post-Stage-8 `udelay`, default `malum_sd_bench=0` (~96 ms),
    convert 170 ms `WL_REG_ON` `udelay` to `kpi_IOSleep`, add `[RAVYN-PI5] Boot timings (ms): ...`
    UART telemetry and `BootInitMs` on `RavynPi5Status`.
-4. `scripts/boot_timeline.py` + `scripts/boot_profile.py` + `docs/BOOT_PROFILE.md`: waterfall,
+4. `old/scripts/boot_timeline.py` + `old/scripts/boot_profile.py` + `old/docs/BOOT_PROFILE.md`: waterfall,
    stall ranking, and 3-boot median comparison table generator.
 
 ## 4. Pi Driver 3-Boot Median Bench Plan (Target: `boot2_s < 200 s`)
 
 Run **3 cold boots per configuration** via `scripts/pi_bench.sh` (reporting median `boot2_s` and
-run IDs). Parse all groups together with `scripts/boot_profile.py --group ...`:
+run IDs). Parse all groups together with `old/scripts/boot_profile.py --group ...`:
 
 | Step | Configuration / Branch | Expected Delta vs `main` (245–290 s) | 3-Boot Run IDs | Median `boot2_s` | Status |
 |---:|---|---:|---|---|---|
@@ -91,7 +91,7 @@ run IDs). Parse all groups together with `scripts/boot_profile.py --group ...`:
 ### Exact Analysis Command After Pi Runs
 
 ```bash
-python3 scripts/boot_profile.py \
+python3 old/scripts/boot_profile.py \
   --group main=run_main_1.log,run_main_2.log,run_main_3.log \
   --group boot-cuts=run_bc_1.log,run_bc_2.log,run_bc_3.log \
   --group boot-time=run_bt_1.log,run_bt_2.log,run_bt_3.log \

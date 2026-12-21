@@ -34,5 +34,13 @@ void mfcpu_encode(uint32_t format, uint8_t *p, const uint32_t in[4]);
 
 /* One ALU instruction over every lane (inactive lanes too: their results are never used). */
 bool mfcpu_alu(const struct mfcpu_ins *in, uint32_t *vals, unsigned lanes);
+/* The same instruction through NIR's own evaluator (the reference the native loops must match). */
+bool mfcpu_alu_reference(const struct mfcpu_ins *in, uint32_t *vals, unsigned lanes);
+/* For tests: run every ALU operation through NIR's evaluator (tests/mfcpu/vs_diff.c). */
+extern bool mfcpu_alu_force_reference;
+/* Every (operation, bit size, source bit size) that ran through NIR's evaluator, with its calls. */
+void mfcpu_alu_census(void (*cb)(const char *op, unsigned bits, unsigned sbits, uint64_t calls, void *ctx),
+                      void *ctx);
+void mfcpu_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #endif

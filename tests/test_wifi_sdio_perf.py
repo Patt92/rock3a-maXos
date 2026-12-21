@@ -33,6 +33,7 @@ class TestWifiSdioPerf(unittest.TestCase):
                     "-Wextra",
                     "-Werror",
                     f"-I{KEXT}",
+                    "-I", KEXT.parent / "old/malum-kext",
                     str(TESTS / "wifi_sdio_perf_driver.cpp"),
                     "-o",
                     str(exe),

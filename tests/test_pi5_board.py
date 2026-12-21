@@ -20,7 +20,7 @@ class TestPi5Board(unittest.TestCase):
         subprocess.run(
             [
                 cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-I", TESTS.parent / "malum-kext", TESTS / "pi5_board_driver.cpp",
+                "-I", TESTS.parent / "malum-kext", "-I", TESTS.parent / "old/malum-kext", TESTS / "pi5_board_driver.cpp",
                 "-o", cls.exe,
             ],
             check=True,

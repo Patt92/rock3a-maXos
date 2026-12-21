@@ -7,7 +7,7 @@ IOKit drivers for the Pi 5 and an experimental [ROCK 3A target](../docs/ROCK3A.m
 
 Board-specific code is in [rock3a/](rock3a/), shared sources and ABI headers here. The board lists
 in [build_malum_kext.py](build_malum_kext.py) select the implementation, not the filename suffix.
-Pi-only translation units live in [old/malum-kext](../old/malum-kext/).
+Pi-only drivers, headers and hardware tools live in [old/malum-kext](../old/malum-kext/).
 
 | Entry | Responsibility |
 |---|---|
@@ -43,7 +43,7 @@ Pi-only translation units live in [old/malum-kext](../old/malum-kext/).
 | `usb_storage_rp1.cpp/.hpp`, `usb_attachment.hpp`, `usb_bulk_storage.hpp` | RP1 USB mass storage: lock-free hot-unplug lifecycle (`Attachment`), BOT 1.0 framing with retry and reset recovery, chunks capped at 120 KiB on USB 2.0 and 256 KiB on SuperSpeed. USB SSDs work as startup disks. |
 | `rtc_bcm2712.cpp/.hpp` | `IORTC` backed by the DA9091 PMIC RTC through VideoCore mailbox tags: read and set the epoch, the alarm, and the RTC battery voltage. |
 | `smc_pi5.cpp/.hpp`, `smc_keys.hpp`, `pmic_rails.hpp` | An `AppleSMC` subclass (`RavynPi5SMC` / `RavynPi5SMCClient`, selector 2) and Apple silicon-style `IOHIDEventService` thermal sensors (`0xFF00/0x0005`). They expose SoC and NVMe die temperatures, the DA9091 PMIC `VDD_CORE` voltage and current, all 14 PMIC rails on `RavynPi5Status`, and the RP1 PWM1 fan RPM (read-only). Malum's fan controller and overclock safeguards stay in charge. |
-| `header_rp1.cpp/.hpp`, `rp1_bus.cpp/.hpp`, `serial_pl011.cpp`, `RP1IO.h` | 40-pin header (GPIO, I²C1, SPI0, UART0..4), opt-in with `malum_header=1`. GPIO bank 0 with BCM2712 MIP0 MSI-X edge interrupts, a DesignWare I²C1 polling master, a DW APB SSI SPI0 master, PL011 UART0..4 as `IORS232SerialStreamSync` (`/dev/cu.rp1-uart*`), a root-only `RavynRP1IOClient` user client (`RP1IO.h` + `malum-kext/tools/malum-header-io.c`), and target discovery from the firmware FDT. |
+| `header_rp1.cpp/.hpp`, `rp1_bus.cpp/.hpp`, `serial_pl011.cpp`, `RP1IO.h` | 40-pin header (GPIO, I²C1, SPI0, UART0..4), opt-in with `malum_header=1`. GPIO bank 0 with BCM2712 MIP0 MSI-X edge interrupts, a DesignWare I²C1 polling master, a DW APB SSI SPI0 master, PL011 UART0..4 as `IORS232SerialStreamSync` (`/dev/cu.rp1-uart*`), a root-only `RavynRP1IOClient` user client (`RP1IO.h` + `old/malum-kext/tools/malum-header-io.c`), and target discovery from the firmware FDT. |
 | `bluetooth_cyw43455.cpp/.hpp`, `bt_h4.hpp`, `serial_stream.hpp`, `radio_boot_data.hpp` | CYW43455 Bluetooth, opt-in with `malum_bt=1`. BCM2712 C0/D0 pinctrl, `BT_ON` (GPIO 29) power sequencing, 16550A `uarta` at 3 Mbps, the external `BCM4345C0.hcd` downloaded from boot RAM (`malum_pack.py --bt-hcd`), `IORS232SerialStreamSync` (`BLTH` → `/dev/cu.BLTH`) with a `BlueTool` probe shim, plus a per-process `kern.hv_vmm_present=0` override for `bluetoothd`. |
 | `pwrbtn_bcm2712.cpp/.hpp` | Power button, `RavynPi5PowerButton`. It's an `IOHIDEventService` built like the stock `AppleVirtualPlatformButtons` (from Pectin). An `IOTimerEventSource` on its own work loop samples the on-board/J2 button (gio bank 0 pin 20, active-low), debounces it (50 ms) and sends one Consumer/Power (`0x0C/0x30`) key event per edge, so loginwindow applies the Mac power-button policy. A button held at boot is never reported. Boot args: `pi5_pwrbtn=0/1/2` (off/on/observe), `pi5_pwrbtn_debounce_ms`, `pi5_pwrbtn_poll_ms`. The PMIC's long-press hard power-off doesn't use this pin. |
 | `shutdown_pi5.cpp/.hpp`, `quiesce_policy.hpp` | Shutdown quiesce. `MalumPi5Quiesce` sits under `IOResources` with an `IOPlatformHaltRestartAction` priority, so XNU calls it on halt and restart while the drivers are still alive. Before PSCI powers off or resets, it stops RP1 Ethernet DMA (GEM THALT, then TX and RX off), halts both RP1 xHCIs and sends the NVMe a normal shutdown (CC.SHN). Off with `malum_quiesce=0`. |
@@ -87,11 +87,13 @@ These are the kext's defaults. Your packed image can already set some, like `rav
 | `malum_eth` | `1` | ROCK 3A: `0` skips GMAC1 hardware and BSD en0 registration. |
 | `malum_eth_phyreset` | `1` | ROCK 3A: `0` skips the GPIO3_B0 PHY reset; still configures MDIO. |
 | `rock3a_hdmi` | `1` | `0` skips VOP2 and DW-HDMI boot framebuffer setup, and with it the boot logo (`bootlogo_rk3568.cpp`, [ROCK3A.md](../docs/ROCK3A.md#boot-screen-logo-and-progress-bar)). |
+| `rock3a_hdmi_hz` | `60` | `50` selects 1080p50 for capture devices; all other values select 1080p60. |
 | `rock3a_hdmi_rails` | `1` | `0` skips the RK809 LDO1/LDO9 check and enable sequence before HDMI. |
 | `rock3a_bootfb` | `0` | `1` attempts to attach Apple's IOBootFramebuffer after HDMI lock. |
 | `rock3a_present` | `0` | `1` requires `rock3a_bootfb=1` and enables experimental CPU presentation from linear BGRA IOSurfaces. Not a Metal driver. |
 | `rock3a_metal` | `0` | `1` publishes the software renderer service; requires the corresponding user-space bundle. |
 | `rock3a_mfb` | `0` | `1` with presentation enabled selects IOMobileFramebuffer instead of the test client. |
+| `rock3a_mali` | `0` | `1` powers the Mali-G52, logs its ID and core masks and registers the root-only `MalumRock3aMali` client that runs the M2 test job stage by stage on request (experimental; docs/ROCK3A.md). |
 | `rock3a_present_test` | `0` | `1` with `rock3a_present=1` requests the one-shot RGB/cursor test and return to the console. |
 | `rock3a_wdt_keep_min` | `5` | Feed an already armed diagnostic watchdog for this many minutes (1–1440); zero stops feeding, not the watchdog. |
 | `rock3a_usb` | `1` | `0` skips both RK3568 xHCIs. USB starts after successful NVMe root selection. |

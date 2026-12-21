@@ -1,4 +1,4 @@
-"""Host test for the SD bus re-tune / step-down policy (malum-kext/sd_retune.hpp)."""
+"""Host test for the SD bus re-tune / step-down policy (old/malum-kext/sd_retune.hpp)."""
 
 import shutil
 import subprocess
@@ -18,7 +18,7 @@ class TestSdRetune(unittest.TestCase):
             exe = Path(tmp) / "sd_retune_driver"
             subprocess.run(
                 [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                 "-I", TESTS.parent / "malum-kext", TESTS / "sd_retune_driver.cpp", "-o", exe],
+                 "-I", TESTS.parent / "malum-kext", "-I", TESTS.parent / "old/malum-kext", TESTS / "sd_retune_driver.cpp", "-o", exe],
                 check=True,
             )
             subprocess.run([exe], check=True)

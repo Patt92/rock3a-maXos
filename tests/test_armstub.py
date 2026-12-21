@@ -29,7 +29,7 @@ class ArmstubTests(unittest.TestCase):
             for profile in ("config/pi5-usb.txt", "config/cm5-nvme.txt", "malum-xlate/config.pi5.txt",
                             "malum-xlate/tryboot.txt"):
                 with self.subTest(profile=profile):
-                    (boot / "config.txt").write_bytes((stub.PROJECT / profile).read_bytes())
+                    (boot / "config.txt").write_bytes((stub.PROJECT / "old" / profile).read_bytes())
                     stub.verify_boot_files(boot, work)
             for name in ("config.txt", stub.NOTICES, stub.STUB):
                 path = boot / name

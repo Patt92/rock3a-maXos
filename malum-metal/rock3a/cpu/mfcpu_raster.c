@@ -249,7 +249,7 @@ struct ctx {
 
 #define L MFCPU_FRAG_LANES
 
-static void shade_block(struct ctx *c, const struct wvert *w[3], int64_t area, bool front, int bx, int by,
+static void shade_block(struct ctx *c, const struct wvert *w[3], double inv_area, bool front, int bx, int by,
                         const float zslope) {
     const struct mfrp_pipeline *pl = c->pl;
     const struct mfrp_draw_state *st = c->st;
@@ -267,7 +267,7 @@ static void shade_block(struct ctx *c, const struct wvert *w[3], int64_t area, b
             const struct wvert *a = w[(e + 1) % 3], *bb = w[(e + 2) % 3];
             const int64_t dx = bb->x - a->x, dy = bb->y - a->y;
             const int64_t ev = dx * (cy - a->y) - dy * (cx - a->x);
-            b[e][l] = (float)((double)ev / (double)area);
+            b[e][l] = (float)((double)ev * inv_area);
             if (ev < 0 || (ev == 0 && !(dy > 0 || (dy == 0 && dx < 0)))) in = false;
         }
         cover[l] = in;
@@ -470,10 +470,11 @@ static void raster_triangle(struct ctx *c, const struct mfcpu_vertex *v[3]) {
     x1 = x1 >= c->sx1 ? c->sx1 - 1 : x1;
     y1 = y1 >= c->sy1 ? c->sy1 - 1 : y1;
     if (x0 > x1 || y0 > y1) return;
+    const double inv_area = 1.0 / (double)area; /* barycentrics: edge value times this, per lane */
     for (int by = y0 & ~3; by <= y1 && !c->failed; by += 4) {
         if ((unsigned)(by >> 4) % c->bands != c->band) continue;
         for (int bx = x0 & ~3; bx <= x1 && !c->failed; bx += 4)
-            shade_block(c, w, area, front, bx, by, zslope);
+            shade_block(c, w, inv_area, front, bx, by, zslope);
     }
 }
 

@@ -1,8 +1,9 @@
 /* mfcpu_pass.c - the mfrp render interface (mfcs.h) on the CPU back end: pipelines, passes, draws.
  *
- * Attachments are the plug-in's own memory (mfcpu_mem.c): a pass clears what it must clear when
- * it begins; its draws are recorded (mfcpu_draw.c) and run in order when it ends, writing their
- * fragments straight into the attachments, then the MSAA resolve runs. A pass is therefore
+ * Attachments are the plug-in's own memory (mfcpu_mem.c). A pass's draws are recorded (mfcpu_draw.c);
+ * when it ends, it runs on the Mali-G52 if the build has the GPU path (MFCPU_WITH_MALI, mali/mfmali.h)
+ * and every draw is supported there, else on the CPU: the clears, then the draws in order writing their
+ * fragments straight into the attachments, then the MSAA resolve. A pass is therefore
  * complete when mfrp_pass_end returns; tickets have nothing outstanding. Limitations (documented, logged where they are hit): points are squares
  * without [[point_coord]], lines are 1 pixel wide quads, layered passes draw to layer 0. */
 #include "mfcpu_render.h"
@@ -10,11 +11,18 @@
 #include "mfcpu_mem.h"
 
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "compiler/shader_enums.h"
+#ifdef MFCPU_WITH_MALI
+#include "mfmali.h"
+#endif
 
 static pthread_mutex_t translate_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t stat_translations;
@@ -31,6 +39,122 @@ static bool varying_slot(unsigned loc) {
     return loc != VARYING_SLOT_POS && loc != VARYING_SLOT_FACE && loc != VARYING_SLOT_PNTC &&
            loc != VARYING_SLOT_LAYER && loc != VARYING_SLOT_PRIMITIVE_ID;
 }
+
+#ifdef MFCPU_WITH_MALI
+/* Diagnostics: the function constants of the first eight pipelines the Mali compiler refused, for
+ * reproducing their compile on the host (malum-metal/rock3a/mali/mali_pipe_survey.c). File:
+ * "MFPIPE01", vs name[64], fs name[64], has_vs, has_fs (u32 each), vs constants, fs constants. */
+static void dump_constants(const struct mfrp_pipeline *pl) {
+    static uint32_t dumped;
+    const uint32_t n = __atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED);
+    if (n >= 8) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/private/tmp/mfmali-pipe-%u.bin", n);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    char names[2][64] = {{0}};
+    snprintf(names[0], sizeof(names[0]), "%s", pl->d.vs_name ? pl->d.vs_name : "");
+    snprintf(names[1], sizeof(names[1]), "%s", pl->d.fs_name ? pl->d.fs_name : "");
+    const uint32_t has[2] = {pl->has_vs_constants, pl->has_fs_constants};
+    fwrite("MFPIPE01", 8, 1, f);
+    fwrite(names, sizeof(names), 1, f);
+    fwrite(has, sizeof(has), 1, f);
+    fwrite(&pl->vs_constants, sizeof(pl->vs_constants), 1, f);
+    fwrite(&pl->fs_constants, sizeof(pl->fs_constants), 1, f);
+    fclose(f);
+    mfcpu_log("GPU: constants of %s written to %s", pl->name, path);
+}
+#endif
+
+#ifdef MFCPU_WITH_MALI
+/* GPU programs of WindowServer's (deferred) pipelines are compiled on one background thread: QuartzCore's
+ * largest fixed_frag_lph_cpf specialisations take minutes in the Bifrost compiler on the A55 (19 s and
+ * 520 MB on the host), and translate() runs on the drawing thread. Until a program is there its draws stay on
+ * the CPU (mfmali_draw.c reads pl->mali with acquire). Deferred pipelines live for the process and their
+ * bitcode stays mapped, so the job needs no copies. */
+struct mali_job {
+    struct mali_job *next;
+    struct mfrp_pipeline *pl;
+};
+static pthread_mutex_t mali_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mali_jobs_cond = PTHREAD_COND_INITIALIZER;
+static struct mali_job *mali_jobs, **mali_jobs_tail = &mali_jobs;
+static bool mali_worker_running;
+
+static void build_mali(struct mfrp_pipeline *pl, const struct mfrp_pipeline_desc *d, bool background) {
+    struct mf_air_constants *vfc = calloc(1, sizeof(*vfc)), *ffc = calloc(1, sizeof(*ffc));
+    char err[sizeof(pl->mali_err)] = "";
+    const uint64_t t0 = mfcpu_now_us();
+    struct mfmali_program *p = NULL;
+    if (vfc && ffc) {
+        if (pl->has_vs_constants) to_air_constants(&pl->vs_constants, vfc);
+        if (pl->has_fs_constants) to_air_constants(&pl->fs_constants, ffc);
+        p = mfmali_program_build(d, pl->has_vs_constants ? vfc : NULL, pl->has_fs_constants ? ffc : NULL, err,
+                                 sizeof(err));
+    } else {
+        snprintf(err, sizeof(err), "GPU: out of memory");
+    }
+    free(vfc);
+    free(ffc);
+    if (!p) {
+        memcpy(pl->mali_err, err, sizeof(err));
+        mfcpu_log("CPU: pipeline %s stays on the CPU: %s", pl->name, err);
+        dump_constants(pl);
+    } else {
+        __atomic_store_n(&pl->mali, p, __ATOMIC_RELEASE);
+        mfcpu_log("GPU: pipeline %s compiled for the Mali-G52%s (%llu us)", pl->name,
+                  background ? " in the background" : "", (unsigned long long)(mfcpu_now_us() - t0));
+    }
+}
+
+static void *mali_worker(void *arg) {
+    (void)arg;
+#ifdef __APPLE__
+    pthread_setname_np("mfmali compile");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); /* below the drawing threads */
+#endif
+    for (;;) {
+        pthread_mutex_lock(&mali_jobs_lock);
+        while (!mali_jobs)
+            pthread_cond_wait(&mali_jobs_cond, &mali_jobs_lock);
+        struct mali_job *job = mali_jobs;
+        mali_jobs = job->next;
+        if (!mali_jobs) mali_jobs_tail = &mali_jobs;
+        pthread_mutex_unlock(&mali_jobs_lock);
+        build_mali(job->pl, &job->pl->d, true);
+        free(job);
+    }
+    return NULL;
+}
+
+/* Queue pl's GPU program; false when no job or thread could be made (the caller compiles it then). */
+static bool queue_mali(struct mfrp_pipeline *pl) {
+    struct mali_job *job = calloc(1, sizeof(*job));
+    if (!job) return false;
+    job->pl = pl;
+    snprintf(pl->mali_err, sizeof(pl->mali_err), "GPU: %s is still being compiled for the Mali-G52", pl->name);
+    pthread_mutex_lock(&mali_jobs_lock);
+    if (!mali_worker_running) {
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 8u << 20); /* the compiler recurses deeply on large shaders */
+        mali_worker_running = pthread_create(&t, &attr, mali_worker, NULL) == 0;
+        pthread_attr_destroy(&attr);
+        if (!mali_worker_running) {
+            pthread_mutex_unlock(&mali_jobs_lock);
+            free(job);
+            return false;
+        }
+    }
+    *mali_jobs_tail = job;
+    mali_jobs_tail = &job->next;
+    pthread_cond_signal(&mali_jobs_cond);
+    pthread_mutex_unlock(&mali_jobs_lock);
+    return true;
+}
+#endif
 
 /* Translate both functions (with the caller's linked functions, which only live for the call). */
 static void translate(struct mfrp_pipeline *pl, const struct mfrp_pipeline_desc *d) {
@@ -56,6 +180,13 @@ static void translate(struct mfrp_pipeline *pl, const struct mfrp_pipeline_desc 
     }
     free(fc);
     __atomic_fetch_add(&stat_translations, 1, __ATOMIC_RELAXED);
+#ifdef MFCPU_WITH_MALI
+    /* deferred pipelines (WindowServer) in the background; others, with linked functions that only live for
+     * this call, here */
+    if (pl->vs && mfmali_dev_ready() &&
+        !(pl->cached && !d->vs_linked_count && !d->fs_linked_count && queue_mali(pl)))
+        build_mali(pl, d, false);
+#endif
     if (!pl->vs || (d->fs_bitcode && !pl->fs)) {
         snprintf(pl->err, sizeof(pl->err), "%s", err[0] ? err : "CPU: translation failed");
         pl->state = -1;
@@ -170,6 +301,9 @@ void mfrp_pipeline_destroy(struct mfrp_pipeline *p) {
     if (!p || p->cached || __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     mfcpu_prog_free(p->vs);
     mfcpu_prog_free(p->fs);
+#ifdef MFCPU_WITH_MALI
+    mfmali_program_free(p->mali);
+#endif
     free(p);
 }
 
@@ -286,15 +420,6 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
         if (all[i]->width < pass->d.width) pass->d.width = all[i]->width;
         if (all[i]->height < pass->d.height) pass->d.height = all[i]->height;
     }
-    const uint32_t w = pass->d.width, h = pass->d.height;
-    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        if (pass->color[i].p && d->color[i].load == 2) mfcpu_clear_target(&pass->color[i], w, h, d->color[i].clear, false, false);
-    const bool zs_shared = pass->depth.p && pass->depth.p == pass->stencil.p;
-    if (pass->depth.p && d->depth.load == 2) mfcpu_clear_target(&pass->depth, w, h, d->depth.clear, true, false);
-    if (pass->stencil.p && d->stencil.load == 2)
-        mfcpu_clear_target(&pass->stencil, w, h, d->stencil.clear, false, true);
-    else if (zs_shared && pass->stencil.p && d->depth.load == 2 && d->stencil.load == 0)
-        mfcpu_clear_target(&pass->stencil, w, h, d->depth.clear, false, true);
     if (d->layers > 1 && !pass->warned_layers) {
         pass->warned_layers = true;
         mfcpu_log("CPU: layered pass (%u layers) drawn to layer 0", d->layers);
@@ -358,16 +483,187 @@ void mfrp_pass_abort(struct mfrp_pass *pass) {
     free(pass);
 }
 
+/* The load actions' clears, done when the pass runs on the CPU (nothing reads the attachments before). */
+static void clear_targets(struct mfrp_pass *pass) {
+    const struct mfrp_pass_desc *d = &pass->d;
+    const uint32_t w = d->width, h = d->height;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        if (pass->color[i].p && d->color[i].load == 2) mfcpu_clear_target(&pass->color[i], w, h, d->color[i].clear, false, false);
+    const bool zs_shared = pass->depth.p && pass->depth.p == pass->stencil.p;
+    if (pass->depth.p && d->depth.load == 2) mfcpu_clear_target(&pass->depth, w, h, d->depth.clear, true, false);
+    if (pass->stencil.p && d->stencil.load == 2)
+        mfcpu_clear_target(&pass->stencil, w, h, d->stencil.clear, false, true);
+    else if (zs_shared && pass->stencil.p && d->depth.load == 2 && d->stencil.load == 0)
+        mfcpu_clear_target(&pass->stencil, w, h, d->depth.clear, false, true);
+}
+
+#ifdef MFCPU_WITH_MALI
+static uint64_t stat_gpu_passes, stat_cpu_passes;
+
+/* 1 the GPU drew the pass, 0 the CPU must draw it. A failed fragment job is logged (the first 16) and the
+ * pass drawn again on the CPU: tiles the GPU wrote before it failed may then be blended twice, a visible
+ * error that is still better than a pass left half drawn. Logs every 256th pass and each new reason. */
+/* Diagnostics: the first draw of each pipeline into each target width - target, primitive, vertices and the
+ * first two textures (to find which pipeline draws what, e.g. the wallpaper). At most 160 lines. */
+static void note_first_draws(const struct mfrp_pass *pass) {
+    static const void *seen[160];
+    static uint32_t seen_w[160], nseen;
+    for (uint32_t i = 0; i < pass->rec_count && nseen < 160; ++i) {
+        const struct mfcpu_recorded_draw *r = &pass->rec[i];
+        bool known = false;
+        for (uint32_t k = 0; k < nseen && !known; ++k)
+            known = seen[k] == r->st.pipeline && seen_w[k] == pass->d.width;
+        if (known) continue;
+        seen[nseen] = r->st.pipeline;
+        seen_w[nseen++] = pass->d.width;
+        char tex[160] = "";
+        int n = 0;
+        for (unsigned k = 0; k < MFCS_MAX_TEXTURES && n >= 0 && (size_t)n < sizeof(tex); ++k) {
+            const struct mfcs_texture *t = &r->st.fs.textures[k];
+            if (t->handle)
+                n += snprintf(tex + n, sizeof(tex) - (size_t)n, " tex%u %ux%u fmt %u", k, t->width, t->height,
+                              t->pixel_format);
+        }
+        mfcpu_log("GPU: first draw of %s into %ux%u fmt %u: prim %u, %u vertices;%s%s", r->st.pipeline->name,
+                  pass->d.width, pass->d.height, pass->d.color[0].pixel_format, r->dr.primitive, r->dr.vertex_count,
+                  tex[0] ? tex : " no textures",
+                  __atomic_load_n(&r->st.pipeline->mali, __ATOMIC_ACQUIRE) ? "" : " (no GPU program yet)");
+    }
+}
+
+/* Diagnostics: the first 40 passes that sample a texture of at least 3840 pixels (the login wallpaper's
+ * YCbCr planes): target, draws, the first such draw's scissor and where the pass ran (result: 1 GPU, 0 CPU, -1
+ * GPU failed and drawn again). For the first two every draw is logged and the framebuffer is written once drawn
+ * (returns true then). */
+static bool note_wallpaper_pass(const struct mfrp_pass *pass, int result) {
+    static uint32_t noted;
+    if (noted >= 40) return false;
+    for (uint32_t i = 0; i < pass->rec_count; ++i)
+        for (unsigned k = 0; k < MFCS_MAX_TEXTURES; ++k)
+            if (pass->rec[i].st.fs.textures[k].handle && pass->rec[i].st.fs.textures[k].width >= 3840) {
+                const uint32_t *sc = pass->rec[i].st.scissor;
+                mfcpu_log("GPU: wallpaper pass %u: %ux%u format %u load %u, %u draws, draw %u scissor %u %u,%u %ux%u, "
+                          "result %d", noted, pass->d.width, pass->d.height, pass->d.color[0].pixel_format,
+                          pass->d.color[0].load, pass->rec_count, i, pass->rec[i].st.has_scissor, sc[0], sc[1], sc[2],
+                          sc[3], result);
+                if (noted++ >= 2) return false;
+                for (uint32_t j = 0; j < pass->rec_count && j < 64; ++j) {
+                    const struct mfcpu_recorded_draw *r = &pass->rec[j];
+                    const struct mfrp_color_desc *c = &r->st.pipeline->d.color[0];
+                    char tex[160] = "";
+                    int n = 0;
+                    for (unsigned t = 0; t < MFCS_MAX_TEXTURES && n >= 0 && (size_t)n < sizeof(tex); ++t) {
+                        const struct mfcs_texture *x = &r->st.fs.textures[t];
+                        if (x->handle && x->width > 1)
+                            n += snprintf(tex + n, sizeof(tex) - (size_t)n, " tex%u %ux%u/%u", t, x->width, x->height,
+                                          x->pixel_format);
+                    }
+                    mfcpu_log("GPU:   draw %u %s: %u vertices, scissor %u,%u %ux%u, blend %u (%u %u %u / %u %u %u) "
+                              "mask %u;%s", j, r->st.pipeline->name, r->dr.vertex_count, r->st.scissor[0],
+                              r->st.scissor[1], r->st.scissor[2], r->st.scissor[3], c->blend, c->src_rgb, c->dst_rgb,
+                              c->op_rgb, c->src_a, c->dst_a, c->op_a, c->write_mask, tex);
+                }
+                return true;
+            }
+    return false;
+}
+
+static int run_on_gpu(struct mfrp_pass *pass) {
+    static uint32_t failures;
+    static char last_reason[768];
+    char why[768] = "";
+    note_first_draws(pass);
+    const uint64_t t0 = mfcpu_now_us();
+    const int r = mfmali_pass_run(pass, why, sizeof(why));
+    pass->shot_after |= note_wallpaper_pass(pass, r);
+    if (r == 1 && !stat_gpu_passes)
+        mfcpu_log("GPU: first pass on the Mali-G52: %ux%u, %u draws, %llu us", pass->d.width, pass->d.height,
+                  pass->rec_count, (unsigned long long)(mfcpu_now_us() - t0));
+    const uint64_t gpu = r == 1 ? __atomic_add_fetch(&stat_gpu_passes, 1, __ATOMIC_RELAXED) : stat_gpu_passes;
+    const uint64_t cpu = r == 0 ? __atomic_add_fetch(&stat_cpu_passes, 1, __ATOMIC_RELAXED) : stat_cpu_passes;
+    if (r == 0 && strcmp(why, last_reason)) {
+        snprintf(last_reason, sizeof(last_reason), "%s", why);
+        mfcpu_log("CPU: pass %ux%u with %u draws on the CPU: %s", pass->d.width, pass->d.height, pass->rec_count, why);
+    }
+    if (r < 0 && __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED) <= 16) mfcpu_log("%s; CPU: drawn again", why);
+    if (((gpu + cpu) & 255u) == 0 && r >= 0)
+        mfcpu_log("GPU: %llu passes on the Mali-G52, CPU: %llu passes, %u GPU failures", (unsigned long long)gpu,
+                  (unsigned long long)cpu, failures);
+    return r == 1;
+}
+#endif
+
+/* Diagnostics: a screenshot of WindowServer's framebuffer. Each time /private/tmp/malum_shot changes (touch it),
+ * the next pass into an output surface at least 1000 pixels wide logs its draws (before they run and are
+ * released) and, once drawn, is written to /private/tmp/malum-shot.raw: "MFSHOT01", width, height, pitch,
+ * MTLPixelFormat (u32 each), then the rows. */
+static bool screenshot_due(const struct mfrp_pass *pass) {
+    static long long last;
+    struct stat st;
+    if (!pass->has_output || pass->d.width < 1000 || stat("/private/tmp/malum_shot", &st) != 0 ||
+        (long long)st.st_mtime == last)
+        return false;
+    last = (long long)st.st_mtime;
+    mfcpu_log("CPU: screenshot pass %ux%u format %u load %u, %u draws", pass->d.width, pass->d.height,
+              pass->d.color[0].pixel_format, pass->d.color[0].load, pass->rec_count);
+    for (uint32_t i = 0; i < pass->rec_count && i < 64; ++i) { /* at most 64 lines */
+        const struct mfcpu_recorded_draw *r = &pass->rec[i];
+        char tex[160] = "";
+        int n = 0;
+        for (unsigned k = 0; k < MFCS_MAX_TEXTURES && n >= 0 && (size_t)n < sizeof(tex); ++k) {
+            const struct mfcs_texture *t = &r->st.fs.textures[k];
+            if (t->handle && t->width > 1)
+                n += snprintf(tex + n, sizeof(tex) - (size_t)n, " tex%u %ux%u/%u h%u", k, t->width, t->height,
+                              t->pixel_format, t->handle);
+        }
+        const uint32_t *sc = r->st.scissor;
+        mfcpu_log("CPU:   draw %u %s: %u vertices, scissor %u %u,%u %ux%u;%s", i, r->st.pipeline->name,
+                  r->dr.vertex_count, r->st.has_scissor, sc[0], sc[1], sc[2], sc[3], tex);
+    }
+    return true;
+}
+
+static void write_screenshot(const struct mfrp_pass *pass, const char *path) {
+    const struct mfrp_attachment *a = &pass->d.color[0];
+    const uint64_t bytes = (uint64_t)a->pitch * pass->d.height;
+    const uint8_t *p = mfcpu_mem_host(a->handle, a->offset, bytes, NULL);
+    char part[96];
+    snprintf(part, sizeof(part), "%s.part", path);
+    FILE *f = p ? fopen(part, "wb") : NULL;
+    if (!f) return;
+    const uint32_t head[4] = {pass->d.width, pass->d.height, a->pitch, a->pixel_format};
+    const bool ok = fwrite("MFSHOT01", 8, 1, f) == 1 && fwrite(head, sizeof(head), 1, f) == 1 &&
+                    fwrite(p, bytes, 1, f) == 1;
+    if (fclose(f) == 0 && ok && rename(part, path) == 0) mfcpu_log("CPU: framebuffer written to %s", path);
+}
+
 int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, uint64_t next_gen,
                       uint64_t *gpu_us, char *err, size_t err_size) {
     (void)root, (void)next_gen;
     if (!pass) return 0;
-    if (!mfcpu_pass_run_draws(pass, err, err_size)) {
-        free(pass);
-        return 0;
+    const bool shot = screenshot_due(pass);
+    int on_gpu = 0;
+#ifdef MFCPU_WITH_MALI
+    on_gpu = run_on_gpu(pass);
+#endif
+    if (on_gpu) {
+        mfcpu_pass_drop_draws(pass);
+    } else {
+        clear_targets(pass);
+        if (!mfcpu_pass_run_draws(pass, err, err_size)) {
+            free(pass);
+            return 0;
+        }
+        for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+            mfcpu_resolve_target(&pass->color[i], pass->d.width, pass->d.height);
     }
-    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        mfcpu_resolve_target(&pass->color[i], pass->d.width, pass->d.height);
+    if (shot) write_screenshot(pass, "/private/tmp/malum-shot.raw");
+    if (pass->shot_after) {
+        static unsigned autos;
+        char path[64];
+        snprintf(path, sizeof(path), "/private/tmp/malum-shot-wall%u.raw", autos++);
+        write_screenshot(pass, path);
+    }
     if (pass->has_output)
         pass->output.mark(pass->output.sid, pass->output.width, pass->output.height, 0, 0, pass->output.width,
                           pass->output.height);

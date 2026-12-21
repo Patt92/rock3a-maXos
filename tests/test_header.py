@@ -28,6 +28,7 @@ class TestHeader(unittest.TestCase):
                 "-Werror",
                 "-I",
                 TESTS.parent / "malum-kext",
+                "-I", TESTS.parent / "old/malum-kext",
                 TESTS / "header_driver.cpp",
                 "-o",
                 cls.exe,

@@ -7,14 +7,16 @@
   "hostname": "malum-rock3a",
   "timezone": "Europe/Berlin",
   "verbose": false,
-  "log": true,
+  "log": false,
+  "fetch_logs": false,
+  "skip_setup": true,
   "account": {
     "name": "malum",
     "password": "",
     "auto_login": false
   },
   "ssh": {
-    "enabled": true,
+    "enabled": false,
     "authorized_keys": "downloads/authorized_keys",
     "root": false
   },

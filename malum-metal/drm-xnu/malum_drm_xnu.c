@@ -25,7 +25,7 @@
 #include "drm-uapi/drm.h"
 #include "drm-uapi/v3d_drm.h"
 
-/* ---- kernel ABI (must match malum-kext/v3d71_hw.hpp) ---- */
+/* ---- kernel ABI (must match old/malum-kext/v3d71_hw.hpp) ---- */
 enum {
     kSelGetInfo = 0,
     kSelCreateBo = 2,

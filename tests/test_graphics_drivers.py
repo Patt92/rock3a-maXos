@@ -24,6 +24,6 @@ class TestGraphicsDrivers(unittest.TestCase):
                         sources.append(KEXT.parent / "old/malum-kext/display_edid.cpp")
                     subprocess.run(
                         ["clang++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                         "-I", KEXT, "-I", work, *sources, "-o", exe], check=True,
+                         "-I", KEXT, "-I", KEXT.parent / "old/malum-kext", "-I", work, *sources, "-o", exe], check=True,
                     )
                     subprocess.run([exe], check=True)

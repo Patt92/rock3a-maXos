@@ -19,8 +19,8 @@ bare-metal at EL1 on the Pi 5's Cortex-A76 cores (ARMv8.2-A, `BCM2712`). Stage-2
 | `extract_ipsw.py` | Pulls the `vma2` kernelcache, DeviceTree and TrustCaches (and optionally the OS/Cryptex images) out of a local IPSW into the `build/` paths the other tools read by default. |
 | `appledt.py` / `nvram.py` | Apple flattened DeviceTree reader/writer and an empty CHRP NVRAM bank builder, both used by `malum_pack.py`. `python3 malum-xlate/appledt.py DT.bin` dumps a DeviceTree. |
 | `build_nvme_image.py` / `gpt.py` | Builds the NVMe disk image on a Mac (below). `gpt.py` appends the iSC partition to its GPT. |
-| `tryboot.txt` | Bootloader config read instead of `config.txt` for one `tryboot` reboot. Boots `malum/kernel_2712.img`. |
-| `config.pi5.txt` | Pi 5 EEPROM/firmware config (`arm_64bit=1`, PCIe Gen 3, UART, VideoCore HDMI). |
+| [`tryboot.txt`](../old/malum-xlate/tryboot.txt) | Bootloader config read instead of `config.txt` for one `tryboot` reboot. Boots `malum/kernel_2712.img`. |
+| [`config.pi5.txt`](../old/malum-xlate/config.pi5.txt) | Pi 5 EEPROM/firmware config (`arm_64bit=1`, PCIe Gen 3, UART, VideoCore HDMI). |
 
 ## Preparing the kernelcache from a local IPSW
 
@@ -170,7 +170,7 @@ Raspberry Pi OS stays the default. After `sudo reboot '0 tryboot'` the bootloade
    sudo cp /boot/firmware/bcm2712*rpi-5-b.dtb /boot/firmware/malum/
    sudo cp build/work/malum-24mhz.bin build/work/malum-24mhz-notices.txt /boot/firmware/
    sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
-   sudo cp malum-xlate/tryboot.txt /boot/firmware/tryboot.txt
+   sudo cp old/malum-xlate/tryboot.txt /boot/firmware/tryboot.txt
    ```
 
 3. Boot it once: `sudo reboot '0 tryboot'`. Power-cycle to return to Raspberry Pi OS.

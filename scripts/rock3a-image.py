@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build Malum for the Radxa ROCK 3A (RK3568) from one JSON config.
 
-  check   validate config, IPSW, toolchain, disk space; print the plan
+  configure   interactively create or edit a local profile
+  check       inspect profile, IPSW identity, tools and space without starting a build
+  logs        copy existing logs from a mounted BOOT volume or from a running board
   boot    build images/boot (translated kernel, boot.scr, DTB, log token) — Linux or macOS
   image   build images/<out> from images/boot — macOS with sudo (APFS needs macOS)
   all     boot, then image on macOS
@@ -17,120 +19,28 @@ import argparse
 import getpass
 import hashlib
 import importlib.util
-import json
 import os
 import plistlib
-import re
 import subprocess as sp
 import sys
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 XLATE = ROOT / "malum-xlate"
 KEXT = ROOT / "malum-kext"
-CONFIG = ROOT / "config/rock3a-image.json"
-EXAMPLE = ROOT / "config/rock3a-image.example.json"
 BOOT = ROOT / "images/boot"
 WORK = ROOT / "build/rock3a-image"
 ROOTFS = ROOT / "build/macos27-rootfs"
-# Ported OS builds. A new IPSW needs its pinned offsets, patches and shim hook sites re-derived
-# (malum-xlate/README.md); until then the build refuses it instead of producing a broken image.
-SUPPORTED = {"27.2.1": "26B131"}
 LOG_TOKEN = b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n"  # 32 bytes, config/rock3a-malum.cmd checks the size
-BOOT_FILES = ("malum_rock3a.img", "boot.scr")
 # Metal bundles to install and trust: the mfcpu build first, then the earlier CPU compositor one.
 BUNDLES = ("build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle",
            "build/rock3a-metal-bundle/MalumRock3aMetal.bundle")
 
 sys.path.insert(0, str(XLATE))
 import macos_account  # noqa: E402
-import build_nvme_image  # noqa: E402
-
-
-class ConfigError(Exception):
-    pass
-
-
-def defaults() -> dict:
-    return json.loads(EXAMPLE.read_text())
-
-
-def merge(base: dict, override: dict, path: str = "") -> dict:
-    """Overlay override on base, rejecting unknown keys so a typo can't silently do nothing."""
-    for key, value in override.items():
-        if key not in base:
-            raise ConfigError(f"unknown config key {path}{key}")
-        if isinstance(base[key], dict):
-            if not isinstance(value, dict):
-                raise ConfigError(f"{path}{key} must be an object")
-            merge(base[key], value, f"{path}{key}.")
-        else:
-            base[key] = value
-    return base
-
-
-def load_config(path: Path) -> dict:
-    if not path.is_file():
-        raise ConfigError(f"{path} is missing; copy {EXAMPLE.relative_to(ROOT)} to {path.relative_to(ROOT)}")
-    try:
-        cfg = merge(defaults(), json.loads(path.read_text()))
-    except json.JSONDecodeError as error:
-        raise ConfigError(f"{path}: {error}") from None
-    cfg["_path"] = path
-    validate(cfg)
-    return cfg
-
-
-def path_of(value: str) -> Path:
-    path = Path(value)
-    return path if path.is_absolute() else ROOT / path
-
-
-def validate(cfg: dict) -> None:
-    if cfg["os"] not in SUPPORTED:
-        raise ConfigError(f"macOS {cfg['os']} is not ported; supported: {', '.join(SUPPORTED)}. "
-                          "A new build needs its kernel offsets and patch sites re-derived (docs/ROCK3A.md)")
-    ipsw = path_of(cfg["ipsw"])
-    if not ipsw.is_file():
-        raise ConfigError(f"IPSW missing: {ipsw} (put it into downloads/)")
-    version, build = ipsw_identity(ipsw)
-    if (version, build) != (cfg["os"], SUPPORTED[cfg["os"]]):
-        raise ConfigError(f"{ipsw.name} is macOS {version} ({build}), the config says {cfg['os']}")
-    if cfg["log"] and not path_of(cfg["dtb"]).is_file():
-        raise ConfigError(f"logging needs the board DTB: {path_of(cfg['dtb'])} (put it into downloads/)")
-    if not re.fullmatch(r"[0-9]+[gm]", str(cfg["size"])):
-        raise ConfigError("size must look like 48g")
-    if cfg["hostname"] and not re.fullmatch(r"[A-Za-z0-9-]{1,63}", cfg["hostname"]):
-        raise ConfigError("hostname must be letters, digits and hyphens")
-    account = cfg["account"]
-    if account["password"] and cfg["_path"].stat().st_mode & 0o077:
-        raise ConfigError(f"{cfg['_path']} holds a password; chmod 600 it or leave the password empty "
-                           "(MALUM_PASSWORD or the prompt is used instead)")
-    try:
-        if account["password"] or os.environ.get("MALUM_PASSWORD"):
-            macos_account.check_password(account["password"] or os.environ["MALUM_PASSWORD"])
-        macos_account.check_name(account["name"])
-    except ValueError as error:
-        raise ConfigError(str(error)) from None
-    if cfg["ssh"]["enabled"]:
-        key = path_of(cfg["ssh"]["authorized_keys"])
-        if not key.is_file():
-            raise ConfigError(f"ssh is on but {key} is missing; drop the public key there or set ssh.enabled to false")
-        first = key.read_text().strip().splitlines()[0] if key.read_text().strip() else ""
-        if not first.startswith(("ssh-", "ecdsa-", "sk-")):
-            raise ConfigError(f"{key} does not start with an OpenSSH public key")
-    graphics = cfg["graphics"]
-    if graphics["present_test"] and not graphics["present"]:
-        raise ConfigError("graphics.present_test needs graphics.present")
-    if graphics["mfb"] and not graphics["present"]:
-        raise ConfigError("graphics.mfb needs graphics.present")
-
-
-def ipsw_identity(path: Path) -> tuple[str, str]:
-    with zipfile.ZipFile(path) as archive:
-        manifest = plistlib.loads(archive.read("BuildManifest.plist"))
-    return str(manifest.get("ProductVersion", "?")), str(manifest.get("ProductBuildVersion", "?"))
+sys.path.insert(0, str(ROOT / "scripts"))
+import rock3a_config as profiles  # noqa: E402
+from rock3a_config import CONFIG, ConfigError, SUPPORTED, defaults, load_config, path_of  # noqa: E402,F401
 
 
 def boot_args(cfg: dict) -> str:
@@ -250,19 +160,20 @@ def build_image(cfg: dict) -> None:
                          "then run `image` on the Mac (or write BOOT another way)")
     ipsw = path_of(cfg["ipsw"])
     run([sys.executable, XLATE / "extract_os_images.py", "--ipsw", ipsw, "--out", ROOTFS])
-    work = WORK / "image"
-    work.mkdir(parents=True, exist_ok=True)
-    record, kcpassword = account_record(cfg, work)
     out = path_of(cfg["out"])
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, XLATE / "build_nvme_image.py", "--board", "rock3a", "--rootfs-dir", ROOTFS,
-           "--boot-dir", BOOT, "--out", out, "--size", cfg["size"], "--account", record]
+           "--boot-dir", BOOT, "--out", out, "--size", cfg["size"]]
+    # Only the existing --account path creates a user and marks Setup Assistant complete.
+    if cfg["skip_setup"]:
+        record, kcpassword = account_record(cfg, WORK / "image")
+        cmd += ["--account", record]
+        if kcpassword:
+            cmd += ["--kcpassword", kcpassword]
     if cfg["hostname"]:
         cmd += ["--hostname", cfg["hostname"]]
     if cfg["timezone"]:
         cmd += ["--timezone", cfg["timezone"]]
-    if kcpassword:
-        cmd += ["--kcpassword", kcpassword]
     if cfg["ssh"]["enabled"]:
         key = path_of(cfg["ssh"]["authorized_keys"])
         cmd += ["--root-ssh-key" if cfg["ssh"]["root"] else "--user-ssh-key", key]
@@ -273,35 +184,41 @@ def build_image(cfg: dict) -> None:
           "(pick N with `diskutil list external physical`, then `diskutil unmountDisk /dev/diskN`)")
 
 
-def check(cfg: dict) -> None:
-    print(f"OS        {cfg['os']} ({SUPPORTED[cfg['os']]})")
-    print(f"IPSW      {path_of(cfg['ipsw'])}")
-    print(f"boot args {boot_args(cfg)}{' -v' if cfg['verbose'] else ''}")
-    print(f"logging   {'on (RAM log, watchdog, token)' if cfg['log'] else 'off'}")
-    print(f"account   {cfg['account']['name']} (uid 501, setup assistant skipped)"
-          f"{', auto login' if cfg['account']['auto_login'] else ''}")
-    print(f"ssh       {'on, keys from ' + cfg['ssh']['authorized_keys'] if cfg['ssh']['enabled'] else 'off'}")
-    print(f"graphics  present_test={'on' if cfg['graphics']['present_test'] else 'off'}")
-    print(f"output    {path_of(cfg['out'])}")
-    env = toolchain_env()
-    print(f"toolchain {env['MALUM_CROSS_TOOLCHAIN']}")
-    if sys.platform == "darwin":
-        print(f"aea       {Path('/usr/bin/aea').exists()}")
-
-
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", type=Path, default=CONFIG)
-    ap.add_argument("command", choices=("check", "boot", "image", "all"))
+    ap = argparse.ArgumentParser(prog="rock3a-image", description="ROCK 3A · Profil, Vorprüfung und Logs")
+    ap.add_argument("--config", type=Path, default=CONFIG, help="lokales JSON-Profil")
+    commands = ap.add_subparsers(dest="command", required=True)
+    commands.add_parser("configure", help="Profil im Terminal bearbeiten")
+    commands.add_parser("check", help="Profil, Werkzeuge und Platz prüfen (kein Build)")
+    logs = commands.add_parser("logs", help="Vorhandene Logs lokal sichern")
+    source = logs.add_mutually_exclusive_group(required=True)
+    source.add_argument("--boot", type=Path, help="eingehängtes BOOT oder vorhandener Dump-Ordner")
+    source.add_argument("--ssh", metavar="IP", help="private IPv4-Adresse eines erreichbaren ROCK")
+    logs.add_argument("--user", help="SSH-Benutzer (bei macOS-Ersteinrichtung erforderlich)")
+    logs.add_argument("--identity", type=Path, help="lokale SSH-Identität")
+    logs.add_argument("--known-hosts", type=Path, help="vorhandene lokale Hostschlüsseldatei")
+    logs.add_argument("--host-alias", help="bereits hinterlegter Hostname für die Hostschlüsselprüfung")
+    commands.add_parser("boot", help="bestehender BOOT-Build")
+    commands.add_parser("image", help="bestehender Mac-Image-Schritt (siehe bekannte Einschränkungen)")
+    commands.add_parser("all", help="bestehender BOOT- und Image-Ablauf")
     args = ap.parse_args()
     try:
+        if args.command == "configure":
+            profiles.configure(args.config)
+            return 0
+        if args.command == "logs":
+            import rock3a_logs
+            return rock3a_logs.collect(args, ROOT / "logs")
         cfg = load_config(args.config)
-    except ConfigError as error:
+        if args.command == "check":
+            return profiles.check(cfg, metal_bundle(), BOOT)
+    except (ValueError, OSError, sp.SubprocessError) as error:
         print(f"rock3a-image: {error}", file=sys.stderr)
         return 2
-    if args.command == "check":
-        check(cfg)
-    elif args.command == "boot":
+    except (EOFError, KeyboardInterrupt):
+        print("Abgebrochen.", file=sys.stderr)
+        return 130
+    if args.command == "boot":
         build_boot(cfg)
     elif args.command == "image":
         build_image(cfg)

@@ -173,6 +173,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_OSData_getLength", "__ZNK6OSData9getLengthEv"),
     # IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap
     ("kpi_IOMemoryDescriptor_withPhysicalAddress", "__ZN18IOMemoryDescriptor19withPhysicalAddressEyyj"),
+    ("kpi_IOMemoryDescriptor_withAddressRange", "__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task"),
     ("kpi_IOMemoryDescriptor_map", "__ZN18IOMemoryDescriptor3mapEj"),
     ("kpi_IOMemoryMap_getVirtualAddress", "__ZN11IOMemoryMap17getVirtualAddressEv"),
     ("kpi_IOBufferMemoryDescriptor_withOptions", "__ZN24IOBufferMemoryDescriptor11withOptionsEjmm"),

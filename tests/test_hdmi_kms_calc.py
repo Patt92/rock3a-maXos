@@ -1,4 +1,4 @@
-"""Host tests for the clean-room HDMI mode-setting math (malum-kext/hdmi_kms_calc.hpp).
+"""Host tests for the clean-room HDMI mode-setting math (old/malum-kext/hdmi_kms_calc.hpp).
 
 Builds tests/hdmi_kms_calc_test.cpp, which checks every test vector in the engine
 specification (PLL/PHY, firmware clocks, HDMI and PixelValve timing words, HVS plane
@@ -24,7 +24,7 @@ class TestHdmiKmsCalc(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "hdmi_kms_calc_test"
             subprocess.run(
-                [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(KEXT),
+                [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(KEXT), "-I", str(KEXT.parent / "old/malum-kext"),
                  str(TESTS / "hdmi_kms_calc_test.cpp"), "-o", str(exe)],
                 check=True,
             )

@@ -7,9 +7,9 @@ auto-negotiation), APFS mount / unclean-unmount counts, and userspace milestones
 (launchd, libignition, loginwindow, WindowServer/IOMFB, AppleVPKeyStore).
 
 Usage:
-  python3 scripts/boot_timeline.py desk-uart-20261215-160508.log
-  python3 scripts/boot_timeline.py --json desk-uart-20261215-160508.log
-  python3 scripts/boot_timeline.py before.log after.log
+  python3 old/scripts/boot_timeline.py desk-uart-20261215-160508.log
+  python3 old/scripts/boot_timeline.py --json desk-uart-20261215-160508.log
+  python3 old/scripts/boot_timeline.py before.log after.log
 """
 
 from __future__ import annotations

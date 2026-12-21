@@ -183,6 +183,38 @@ static bool read_ids(const struct mfrp_draw *dr, uint32_t first, uint32_t n, int
     return true;
 }
 
+/* Diagnostics: the first empty draw's vertex function input to /private/tmp/mfcpu-empty.bin for
+ * tests/mfcpu/vs_diff.c. Layout: "MFEMPTY1", vs/fs names (64 each), has vs constants (u32), the constants,
+ * vertex start/count, base vertex, indexed (u32 each), then per bound buffer: slot, bytes (u32), bytes. */
+static void dump_empty_draw(const struct mfrp_pipeline *pl, const struct mfrp_draw_state *st, const struct mfrp_draw *dr) {
+    static uint32_t dumped;
+    if (__atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED)) return;
+    FILE *f = fopen("/private/tmp/mfcpu-empty.bin", "wb");
+    if (!f) return;
+    char names[2][64] = {{0}};
+    snprintf(names[0], sizeof(names[0]), "%s", pl->d.vs_name ? pl->d.vs_name : "");
+    snprintf(names[1], sizeof(names[1]), "%s", pl->d.fs_name ? pl->d.fs_name : "");
+    const uint32_t has = pl->has_vs_constants;
+    const uint32_t params[4] = {dr->vertex_start, dr->vertex_count, (uint32_t)dr->base_vertex, dr->indexed};
+    fwrite("MFEMPTY1", 8, 1, f);
+    fwrite(names, sizeof(names), 1, f);
+    fwrite(&has, 4, 1, f);
+    fwrite(&pl->vs_constants, sizeof(pl->vs_constants), 1, f);
+    fwrite(params, sizeof(params), 1, f);
+    for (uint32_t i = 0; i < MFCS_MAX_BUFFERS; i++) {
+        struct mfcpu_buf r;
+        if ((!st->vs.buffers[i].handle && !st->vs.buffers[i].bytes) || !mfcpu_resolve_buffer(&st->vs.buffers[i], &r) ||
+            !r.p)
+            continue;
+        const uint32_t bytes = r.size < 65536u ? r.size : 65536u;
+        fwrite(&i, 4, 1, f);
+        fwrite(&bytes, 4, 1, f);
+        fwrite(r.p, bytes, 1, f);
+    }
+    fclose(f);
+    mfcpu_log("CPU: empty draw input written to /private/tmp/mfcpu-empty.bin");
+}
+
 static bool run_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
                      size_t err_size) {
     const struct mfrp_pipeline *pl = st->pipeline;
@@ -197,6 +229,9 @@ static bool run_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, c
     bool ok = ids && v && tri;
     if (!ok) snprintf(err, err_size, "CPU: out of memory for a draw of %u vertices", dr->vertex_count);
     const bool draws = pl->d.rasterization_enabled && (pl->fs || pass->depth.p || pass->stencil.p);
+    const uint64_t fragments_before = __atomic_load_n(&pass->fragments, __ATOMIC_RELAXED);
+    float first_pos[3][4] = {{0}};
+    unsigned first_tris = 0;
     for (uint32_t inst = 0; ok && inst < dr->instance_count; inst++)
         for (uint32_t first = 0; ok && first < dr->vertex_count; first += chunk) {
             const uint32_t n = dr->vertex_count - first < chunk ? dr->vertex_count - first : chunk;
@@ -204,22 +239,47 @@ static bool run_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, c
             ok = ok && mfcpu_shade_vertices(pl, st, ids, n, inst, dr->base_instance, dr->base_vertex, v, err, err_size);
             if (!ok || !draws) continue;
             const unsigned t = assemble(dr->primitive, st, ids, v, n, tri);
+            if (!inst && !first && n)
+                for (unsigned k = 0; k < 3 && k < n; k++)
+                    memcpy(first_pos[k], v[k].pos, sizeof(first_pos[k]));
+            if (!inst && !first) first_tris = t;
             ok = raster(pass, pl, st, v, (const uint32_t(*)[3])tri, t, err, err_size);
         }
     free(ids);
     free(v);
     free(tri);
     if (!ok) mfcpu_log("CPU: draw with %s failed: %s", pl->name, err);
+    /* diagnostics: a draw that rasterises nothing (the login wallpaper's draw did), the first 16 */
+    static uint32_t empty_logged;
+    if (ok && draws && dr->vertex_count && __atomic_load_n(&pass->fragments, __ATOMIC_RELAXED) == fragments_before &&
+        __atomic_add_fetch(&empty_logged, 1, __ATOMIC_RELAXED) <= 16)
+        mfcpu_log("CPU: empty draw %s in %ux%u: prim %u, %u vertices%s, %u triangles; viewport %.0f,%.0f %.0fx%.0f "
+                  "z %.2f..%.2f; scissor %u %u,%u %ux%u; v0 (%g %g %g %g) v1 (%g %g %g %g) v2 (%g %g %g %g)",
+                  pl->name, pass->d.width, pass->d.height, dr->primitive, dr->vertex_count,
+                  dr->indexed ? " indexed" : "", first_tris, st->viewport[0], st->viewport[1], st->viewport[2],
+                  st->viewport[3], st->viewport[4], st->viewport[5], st->has_scissor, st->scissor[0], st->scissor[1],
+                  st->scissor[2], st->scissor[3], first_pos[0][0], first_pos[0][1], first_pos[0][2], first_pos[0][3],
+                  first_pos[1][0], first_pos[1][1], first_pos[1][2], first_pos[1][3], first_pos[2][0], first_pos[2][1],
+                  first_pos[2][2], first_pos[2][3]);
+    if (ok && draws && dr->vertex_count && __atomic_load_n(&pass->fragments, __ATOMIC_RELAXED) == fragments_before &&
+        empty_logged <= 4) {
+        dump_empty_draw(pl, st, dr);
+        /* the vertex function's buffers as it read them: binding and the first 8 words at the binding */
+        for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++) {
+            const struct mfcs_buffer *b = &st->vs.buffers[i];
+            struct mfcpu_buf r;
+            if ((!b->handle && !b->bytes) || !mfcpu_resolve_buffer(b, &r) || !r.p) continue;
+            float w[8] = {0};
+            memcpy(w, r.p, r.size < sizeof(w) ? r.size : sizeof(w));
+            mfcpu_log("CPU:   vs buffer %u: handle %u offset %u size %u bytes %u -> %u bytes: %g %g %g %g %g %g %g %g", i,
+                      b->handle, b->offset, b->size, b->bytes_len, r.size, w[0], w[1], w[2], w[3], w[4], w[5], w[6],
+                      w[7]);
+        }
+    }
     return ok;
 }
 
 /* ---- recording -------------------------------------------------------------- */
-
-struct mfcpu_recorded_draw {
-    struct mfrp_draw_state st;
-    struct mfrp_draw dr;
-    uint8_t *bytes; /* the setBytes data of both stages and the index bytes, which st and dr point into */
-};
 
 static void release(struct mfcpu_recorded_draw *r) {
     mfrp_pipeline_destroy(r->st.pipeline);

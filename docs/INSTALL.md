@@ -161,7 +161,7 @@ On the Mac without `--base-image`:
 3. Fetches the five Pi 5 device trees from raspberrypi/firmware at a pinned commit and checks
    their SHA-256.
 4. Stages BOOT: the kernel as `kernel_2712.img`, the armstub and its notices, `config.txt` from
-   `config/pi5-usb.txt` (change it with `--config`) and the device trees.
+   `old/config/pi5-usb.txt` (change it with `--config`) and the device trees.
 5. Builds the disk image with `sudo` and `malum-xlate/build_nvme_image.py` (log in
    `<cache>/logs/`). This sets the xART volume role and the System+Data volume group on the Mac, so
    the Pi needs no single-user pass. It formats the first partition as FAT32 `BOOT`, copies the

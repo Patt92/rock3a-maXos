@@ -89,7 +89,7 @@ class TestWifiNative(unittest.TestCase):
             raise unittest.SkipTest("no C++ compiler (clang++ or g++)")
         cls._tmp = tempfile.TemporaryDirectory()
         out = Path(cls._tmp.name)
-        base = [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(KEXT)]
+        base = [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(KEXT), "-I", str(KEXT.parent / "old/malum-kext")]
 
         builds = [
             (
@@ -176,7 +176,7 @@ class TestWifiNative(unittest.TestCase):
             "}\n"
         )
         proc = subprocess.run(
-            [cxx, *flags, "-I", str(KEXT), "-"],
+            [cxx, *flags, "-I", str(KEXT), "-I", str(KEXT.parent / "old/malum-kext"), "-"],
             input=snippet,
             capture_output=True,
             text=True,

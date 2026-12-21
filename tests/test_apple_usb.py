@@ -118,7 +118,7 @@ class TestAppleUsbHost(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.exe = Path(tmp.name) / "apple_usb_driver"
-        subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(REPO_ROOT / "malum-kext"),
+        subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(REPO_ROOT / "malum-kext"), "-I", str(REPO_ROOT / "old/malum-kext"),
                         str(REPO_ROOT / "tests" / "apple_usb_driver.cpp"), "-o", str(cls.exe)], check=True)
 
     def run_case(self, name: str) -> None:

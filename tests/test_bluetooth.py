@@ -28,6 +28,7 @@ class TestBluetoothHost(unittest.TestCase):
                 "-Werror",
                 "-I",
                 TESTS.parent / "malum-kext",
+                "-I", TESTS.parent / "old/malum-kext",
                 TESTS / "bluetooth_driver.cpp",
                 "-o",
                 cls.exe,

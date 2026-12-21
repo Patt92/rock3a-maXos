@@ -11,6 +11,9 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef MFCPU_WITH_MALI
+#include "mfmali.h"
+#endif
 
 #define GRANULE_SHIFT 16u
 #define GRANULES (1u << (32u - GRANULE_SHIFT))
@@ -90,6 +93,9 @@ uint32_t mfcpu_mem_register(void *host, uint64_t length, uint32_t *va) {
 }
 
 void mfcpu_mem_unregister(uint32_t handle) {
+#ifdef MFCPU_WITH_MALI
+    mfmali_dev_forget(handle); /* the GPU's import wires the pages: released before the memory goes */
+#endif
     pthread_mutex_lock(&lock);
     if (handle && handle < table_cap && table[handle].host) {
         memset(granule_used + (table[handle].va >> GRANULE_SHIFT), 0, table[handle].granules);

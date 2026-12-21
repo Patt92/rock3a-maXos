@@ -23,6 +23,7 @@ using task_t = void *;
 inline constexpr IOReturn kIOReturnSuccess = 0;
 inline constexpr IOReturn kIOReturnError = static_cast<IOReturn>(0xe00002bcU);
 inline constexpr IOReturn kIOReturnNoMemory = static_cast<IOReturn>(0xe00002bdU);
+inline constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002beU);
 inline constexpr IOReturn kIOReturnBadArgument = static_cast<IOReturn>(0xe00002c2U);
 inline constexpr IOReturn kIOReturnExclusiveAccess = static_cast<IOReturn>(0xe00002c5U);
 inline constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7U);
@@ -452,6 +453,9 @@ unsigned int kpi_OSData_getLength(const ravyn::OSObject *data);
 ravyn::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(ravyn::addr64_t address,
                                                                       ravyn::IOByteCount withLength,
                                                                       ravyn::IODirection withDirection);
+/* IOMemoryDescriptor::withAddressRange(address, length, options = direction, task): user memory of `task`. */
+ravyn::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withAddressRange(uint64_t address, uint64_t length,
+                                                                   ravyn::IOOptionBits options, ravyn::task_t task);
 ravyn::IOMemoryMap *kpi_IOMemoryDescriptor_map(ravyn::IOMemoryDescriptor *self, ravyn::IOOptionBits options);
 uintptr_t kpi_IOMemoryMap_getVirtualAddress(ravyn::IOMemoryMap *self);
 ravyn::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(ravyn::IOOptionBits options,

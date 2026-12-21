@@ -214,6 +214,15 @@ void scanout() {
     CHECK(m.h[0x101c] == 16 && m.h[0x804] == 0x47 && m.h[0x200] == 1 && m.h[0x4001] == 0x6c);
     CHECK(m.h[0x4102] == 0x1b && m.h[0x4103] == 0x7c && m.h[0x4119] == 0x20);
 
+    // rock3a_hdmi_hz=50: 1080p50 (VIC 31), only the horizontal front porch and line length change
+    select_hdmi_refresh(50u);
+    Machine p50;
+    CHECK(!p50.run());
+    CHECK(p50.vop[0xc48] == (2640u << 16 | 44) && p50.vop[0xc4c] == (192u << 16 | 2112));
+    CHECK(p50.h[0x1003] == 0xd0 && p50.h[0x1004] == 2 && p50.h[0x1008] == 0x10 && p50.h[0x1009] == 2);
+    CHECK(p50.h[0x101c] == 31 && p50.h[0x100a] == 44 && p50.h[0x1007] == 45);
+    select_hdmi_refresh(60u);
+
     Machine late(Fault::LateLatch);
     CHECK(!late.run() && late.early_frame && late.started);
 

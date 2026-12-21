@@ -16,6 +16,8 @@
 
 #define MFCPU_MAX_VARYING_COMPS 132 /* 33 locations x 4 */
 
+struct mfmali_program;
+
 struct mfrp_pipeline {
     char name[160];
     /* linked functions and constant pointers are not kept; the bitcode pointers only matter for a
@@ -35,6 +37,10 @@ struct mfrp_pipeline {
     uint16_t var_loc[MFCPU_MAX_VARYING_COMPS];
     uint8_t var_comp[MFCPU_MAX_VARYING_COMPS], var_interp[MFCPU_MAX_VARYING_COMPS];
     unsigned vars;
+    /* the pipeline on the Mali-G52 (MFCPU_WITH_MALI; built with the translation, or for WindowServer's
+     * deferred pipelines on a background thread, which stores it once with release), or why it is not */
+    struct mfmali_program *mali;
+    char mali_err[192];
 };
 
 /* A shaded vertex: clip position, point size, layer and the varyings the FS reads (var_loc order). */
@@ -56,12 +62,21 @@ struct mfcpu_target {
     bool do_resolve;
 };
 
+/* A draw mfrp_draw recorded (mfcpu_draw.c): its state, with the setBytes data of both stages and the index
+ * bytes copied into `bytes`, which st and dr point into. */
+struct mfcpu_recorded_draw {
+    struct mfrp_draw_state st;
+    struct mfrp_draw dr;
+    uint8_t *bytes;
+};
+
 struct mfrp_pass {
     struct mfrp_pass_desc d;
     struct mfcpu_target color[MFRP_MAX_RTS], depth, stencil;
     uint32_t draws, barriers;
     uint64_t fragments, started;
     bool warned_layers;
+    bool shot_after; /* diagnostics: write the framebuffer once drawn (mfcpu_pass.c) */
     struct mfrp_output output;
     bool has_output;
     struct mfcpu_recorded_draw *rec; /* the pass's draws, run by mfrp_pass_end */

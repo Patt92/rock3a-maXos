@@ -48,11 +48,38 @@ static inline uint32_t f2u(float f) {
     return (uint32_t)f;
 }
 
+/* Which operations take the evaluator path, and how often (mfcpu_alu_census; the first time each
+ * one is used it is logged, so the board log names the operations worth a native loop). */
+static unsigned bit_index(unsigned bits) {
+    return bits == 1 ? 0 : bits == 8 ? 1 : bits == 16 ? 2 : bits == 32 ? 3 : 4;
+}
+static uint64_t census[nir_num_opcodes][5][5];
+
+void mfcpu_alu_census(void (*cb)(const char *op, unsigned bits, unsigned sbits, uint64_t calls, void *ctx),
+                      void *ctx) {
+    static const unsigned sizes[5] = {1, 8, 16, 32, 64};
+    for (unsigned o = 0; o < nir_num_opcodes; o++)
+        for (unsigned b = 0; b < 5; b++)
+            for (unsigned sb = 0; sb < 5; sb++) {
+                const uint64_t n = __atomic_load_n(&census[o][b][sb], __ATOMIC_RELAXED);
+                if (n) cb(nir_op_infos[o].name, sizes[b], sizes[sb], n, ctx);
+            }
+}
+
 static bool generic(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
     const nir_op_info *info = &nir_op_infos[in->sub];
+    if (in->sub < nir_num_opcodes &&
+        __atomic_fetch_add(&census[in->sub][bit_index(in->bits)][bit_index(in->sbits[0])], 1, __ATOMIC_RELAXED) == 0)
+        mfcpu_log("CPU: ALU %s (%u-bit from %u-bit, %u components) runs through NIR's evaluator", info->name,
+                  in->bits, in->sbits[0], in->comps);
+    /* the size of the operands whose type has no size: the first such source's (a shift count is
+     * uint32 and must not decide), or the destination's when every source type is sized */
     unsigned bit_size = in->bits;
     for (unsigned k = 0; k < info->num_inputs; k++)
-        if (!info->input_sizes[k]) bit_size = in->sbits[k];
+        if (!nir_alu_type_get_type_size(info->input_types[k])) {
+            bit_size = in->sbits[k];
+            break;
+        }
     nir_const_value src[4][16], dst[16], *srcp[4];
     for (unsigned k = 0; k < info->num_inputs; k++)
         srcp[k] = src[k];
@@ -87,6 +114,10 @@ static bool generic(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
     return true;
 }
 
+bool mfcpu_alu_reference(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
+    return generic(in, v, lanes);
+}
+
 #define LANES for (unsigned l = 0; l < lanes; l++)
 #define A a[l]
 #define B b[l]
@@ -98,7 +129,135 @@ static bool generic(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
 #define HB mfcpu_half_to_float(b[l])
 #define HC mfcpu_half_to_float(cc[l])
 
+/* The 8- and 16-bit integer, comparison and conversion operations QuartzCore's half-precision
+ * shaders use (mfcpu_survey's EVAL lines over build/mfcpu/air-qc) and the 16-bit float operations
+ * the main switch lacks. Values are kept zero-extended in their 32-bit lane, as the evaluator path
+ * leaves them. */
+#define S8(x) ((int32_t)(int8_t)(x))
+#define S16(x) ((int32_t)(int16_t)(x))
+#define H(x) mfcpu_float_to_half(x)
+static bool narrow(const struct mfcpu_ins *in, uint32_t *d, const uint32_t *a, const uint32_t *b,
+                   const uint32_t *cc, unsigned lanes) {
+    const unsigned bits = in->bits, sb = in->sbits[0];
+    const nir_op op = (nir_op)in->sub;
+    if (bits == 16 && sb == 16) {
+        switch (op) {
+        case nir_op_flog2: LANES d[l] = H(log2f(HA)); return true;
+        case nir_op_fexp2: LANES d[l] = H(exp2f(HA)); return true;
+        case nir_op_ftrunc: LANES d[l] = H(truncf(HA)); return true;
+        case nir_op_fceil: LANES d[l] = H(ceilf(HA)); return true;
+        case nir_op_ffract: LANES d[l] = H(HA - floorf(HA)); return true;
+        case nir_op_fround_even: LANES d[l] = H(rintf(HA)); return true;
+        case nir_op_fsin: LANES d[l] = H(sinf(HA)); return true;
+        case nir_op_fcos: LANES d[l] = H(cosf(HA)); return true;
+        case nir_op_umin: LANES d[l] = (A & 0xffffu) < (B & 0xffffu) ? A & 0xffffu : B & 0xffffu; return true;
+        case nir_op_umax: LANES d[l] = (A & 0xffffu) > (B & 0xffffu) ? A & 0xffffu : B & 0xffffu; return true;
+        case nir_op_imin: LANES d[l] = (uint32_t)(S16(A) < S16(B) ? S16(A) : S16(B)) & 0xffffu; return true;
+        case nir_op_imax: LANES d[l] = (uint32_t)(S16(A) > S16(B) ? S16(A) : S16(B)) & 0xffffu; return true;
+        case nir_op_ineg: LANES d[l] = (0u - A) & 0xffffu; return true;
+        case nir_op_inot: LANES d[l] = ~A & 0xffffu; return true;
+        case nir_op_ixor: LANES d[l] = (A ^ B) & 0xffffu; return true;
+        case nir_op_ishr: LANES d[l] = (uint32_t)(S16(A) >> (B & 15)) & 0xffffu; return true;
+        case nir_op_udiv: LANES d[l] = (B & 0xffffu) ? (A & 0xffffu) / (B & 0xffffu) : 0u; return true;
+        case nir_op_umod: LANES d[l] = (B & 0xffffu) ? (A & 0xffffu) % (B & 0xffffu) : 0u; return true;
+        case nir_op_f2u16: LANES d[l] = f2u(HA) > 0xffffu ? 0xffffu : f2u(HA); return true;
+        case nir_op_f2i16: LANES { const int32_t x = f2i(HA); d[l] = (uint32_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x) & 0xffffu; } return true;
+        case nir_op_u2f16: LANES d[l] = H((float)(A & 0xffffu)); return true;
+        case nir_op_i2f16: LANES d[l] = H((float)S16(A)); return true;
+        default: return false;
+        }
+    }
+    if (bits == 16 && sb == 32) {
+        switch (op) {
+        case nir_op_u2f16: LANES d[l] = H((float)A); return true;
+        case nir_op_i2f16: LANES d[l] = H((float)(int32_t)A); return true;
+        case nir_op_f2u16: LANES { const uint32_t x = f2u(FA); d[l] = x > 0xffffu ? 0xffffu : x; } return true;
+        case nir_op_f2i16: LANES { const int32_t x = f2i(FA); d[l] = (uint32_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x) & 0xffffu; } return true;
+        default: return false;
+        }
+    }
+    if (bits == 16 && sb == 8) {
+        switch (op) {
+        case nir_op_u2f16: LANES d[l] = H((float)(A & 0xffu)); return true;
+        case nir_op_i2f16: LANES d[l] = H((float)S8(A)); return true;
+        case nir_op_u2u16: LANES d[l] = A & 0xffu; return true;
+        case nir_op_i2i16: LANES d[l] = (uint32_t)S8(A) & 0xffffu; return true;
+        default: return false;
+        }
+    }
+    if (bits == 16 && sb == 1) {
+        switch (op) {
+        case nir_op_b2f16: LANES d[l] = A ? 0x3c00u : 0u; return true;
+        case nir_op_b2i16: LANES d[l] = A ? 1u : 0u; return true;
+        default: return false;
+        }
+    }
+    if (bits == 1 && sb == 16) {
+        switch (op) {
+        case nir_op_ult: LANES d[l] = (A & 0xffffu) < (B & 0xffffu); return true;
+        case nir_op_uge: LANES d[l] = (A & 0xffffu) >= (B & 0xffffu); return true;
+        case nir_op_ilt: LANES d[l] = S16(A) < S16(B); return true;
+        case nir_op_ige: LANES d[l] = S16(A) >= S16(B); return true;
+        default: return false;
+        }
+    }
+    if (bits == 1 && sb == 8) {
+        switch (op) {
+        case nir_op_ieq: LANES d[l] = (A & 0xffu) == (B & 0xffu); return true;
+        case nir_op_ine: LANES d[l] = (A & 0xffu) != (B & 0xffu); return true;
+        case nir_op_ult: LANES d[l] = (A & 0xffu) < (B & 0xffu); return true;
+        case nir_op_uge: LANES d[l] = (A & 0xffu) >= (B & 0xffu); return true;
+        case nir_op_ilt: LANES d[l] = S8(A) < S8(B); return true;
+        case nir_op_ige: LANES d[l] = S8(A) >= S8(B); return true;
+        default: return false;
+        }
+    }
+    if (bits == 8 && sb == 8) {
+        switch (op) {
+        case nir_op_mov: LANES d[l] = A & 0xffu; return true;
+        case nir_op_iand: LANES d[l] = A & B & 0xffu; return true;
+        case nir_op_ior: LANES d[l] = (A | B) & 0xffu; return true;
+        case nir_op_ixor: LANES d[l] = (A ^ B) & 0xffu; return true;
+        case nir_op_iadd: LANES d[l] = (A + B) & 0xffu; return true;
+        case nir_op_isub: LANES d[l] = (A - B) & 0xffu; return true;
+        case nir_op_ushr: LANES d[l] = (A & 0xffu) >> (B & 7); return true;
+        case nir_op_ishl: LANES d[l] = (A << (B & 7)) & 0xffu; return true;
+        case nir_op_bcsel: LANES d[l] = A ? B : C; return true;
+        default: return false;
+        }
+    }
+    if (bits == 8 && (sb == 32 || sb == 16)) {
+        switch (op) {
+        case nir_op_u2u8:
+        case nir_op_i2i8: LANES d[l] = A & 0xffu; return true;
+        default: return false;
+        }
+    }
+    if (bits == 32 && sb == 16) {
+        switch (op) {
+        case nir_op_u2f32: LANES d[l] = bitsf((float)(A & 0xffffu)); return true;
+        case nir_op_i2f32: LANES d[l] = bitsf((float)S16(A)); return true;
+        case nir_op_f2u32: LANES d[l] = f2u(HA); return true;
+        case nir_op_f2i32: LANES d[l] = (uint32_t)f2i(HA); return true;
+        default: return false;
+        }
+    }
+    if (bits == 32 && sb == 8) {
+        switch (op) {
+        case nir_op_u2u32: LANES d[l] = A & 0xffu; return true;
+        case nir_op_i2i32: LANES d[l] = (uint32_t)S8(A); return true;
+        case nir_op_u2f32: LANES d[l] = bitsf((float)(A & 0xffu)); return true;
+        case nir_op_i2f32: LANES d[l] = bitsf((float)S8(A)); return true;
+        default: return false;
+        }
+    }
+    return false;
+}
+
+bool mfcpu_alu_force_reference;
+
 bool mfcpu_alu(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
+    if (mfcpu_alu_force_reference) return generic(in, v, lanes);
     uint32_t *d = v + (size_t)in->dst * lanes;
     const uint32_t *a = in->src[0] != ~0u ? v + (size_t)in->src[0] * lanes : NULL;
     const uint32_t *b = in->src[1] != ~0u ? v + (size_t)in->src[1] * lanes : NULL;
@@ -112,6 +271,7 @@ bool mfcpu_alu(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
         case nir_op_fsub: LANES d[l] = bitsf(FA - FB); return true;
         case nir_op_fmul: LANES d[l] = bitsf(FA * FB); return true;
         case nir_op_ffma: LANES d[l] = bitsf(fmaf(FA, FB, FC)); return true;
+        case nir_op_flrp: LANES d[l] = bitsf(FA * (1.0f - FC) + FB * FC); return true;
         case nir_op_fneg: LANES d[l] = A ^ 0x80000000u; return true;
         case nir_op_fabs: LANES d[l] = A & 0x7fffffffu; return true;
         case nir_op_fsat: LANES { const float x = FA; d[l] = bitsf(x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f); } return true;
@@ -204,6 +364,7 @@ bool mfcpu_alu(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
         case nir_op_fsub: LANES d[l] = mfcpu_float_to_half(HA - HB); return true;
         case nir_op_fmul: LANES d[l] = mfcpu_float_to_half(HA * HB); return true;
         case nir_op_ffma: LANES d[l] = mfcpu_float_to_half(fmaf(HA, HB, HC)); return true;
+        case nir_op_flrp: LANES d[l] = mfcpu_float_to_half(HA * (1.0f - HC) + HB * HC); return true;
         case nir_op_fneg: LANES d[l] = (A ^ 0x8000u) & 0xffffu; return true;
         case nir_op_fabs: LANES d[l] = A & 0x7fffu; return true;
         case nir_op_fsat: LANES { const float x = HA; d[l] = mfcpu_float_to_half(x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f); } return true;
@@ -240,5 +401,6 @@ bool mfcpu_alu(const struct mfcpu_ins *in, uint32_t *v, unsigned lanes) {
         default: break;
         }
     }
+    if (narrow(in, d, a, b, cc, lanes)) return true;
     return generic(in, v, lanes);
 }

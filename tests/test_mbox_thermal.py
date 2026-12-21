@@ -71,6 +71,7 @@ class TestMboxThermalPoller(unittest.TestCase):
             "-Werror",
             "-I",
             str(KEXT),
+            "-I", str(KEXT.parent / "old/malum-kext"),
             str(DRIVER),
             "-o",
             str(cls.exe),
@@ -100,7 +101,7 @@ class TestMboxThermalPoller(unittest.TestCase):
         if "clang" in Path(cxx).name:
             flags += ["--target=aarch64-none-elf", "-mgeneral-regs-only"]
         proc = subprocess.run(
-            [cxx, *flags, "-I", str(KEXT), "-"],
+            [cxx, *flags, "-I", str(KEXT), "-I", str(KEXT.parent / "old/malum-kext"), "-"],
             input='#include "mbox_protocol.hpp"\n'
             "bool probe(ravyn::mbox::thermal::ThermalWatchdog &wd, uint32_t raw) {\n"
             "  return wd.step(true, raw).throttled;\n"

@@ -1615,6 +1615,25 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
     }
 }
 
+/* Live port state on the platform expert (the klog lines are only readable after a reset): UsbXhciN = online,
+ * UsbXhciNPortM = PORTSC (bit 0 connected, 1 enabled, 13:10 speed), UsbXhciNEnumerated = port bitmask. */
+void publish_ports_locked(const XhciController &hc) noexcept {
+    auto *platform = kpi_IOService_getPlatform();
+    if (!platform) return;
+    char key[] = "UsbXhci0Port00";
+    key[7] = static_cast<char>('0' + hc.idx % 10u);
+    uint32_t enumerated = 0u;
+    for (uint32_t p = 0; p < hc.max_ports && p < 16u; ++p) {
+        key[12] = static_cast<char>('0' + (p + 1u) / 10u);
+        key[13] = static_cast<char>('0' + (p + 1u) % 10u);
+        kpi_IORegistryEntry_setPropU64(platform, key, op_rd32(hc, kOpPortScBase + p * 0x10u), 32u);
+        if (hc.port_enumerated[p]) enumerated |= 1u << p;
+    }
+    char sum[] = "UsbXhci0Enumerated";
+    sum[7] = key[7];
+    kpi_IORegistryEntry_setPropU64(platform, sum, enumerated, 32u);
+}
+
 void xhci_worker_thread(void *) {
     uint32_t tick = 0u;
     for (;;) {
@@ -1670,6 +1689,7 @@ void xhci_worker_thread(void *) {
                     }
                 }
                 hid_watchdog_locked(hc);
+                if ((tick & 1023u) == 0u) publish_ports_locked(hc); /* about every 4 s */
             }
         }
         /* 3. Resume USB storage units still becoming ready, outside hc.lock (their SCSI commands take it). */
@@ -1842,7 +1862,13 @@ bool register_usb() noexcept {
     bool any_online = false;
     for (uint32_t c = 0; c < kNumControllers; ++c) {
         const uint64_t phys = xhci_host::controller_base(c);
-        if (phys && init_controller(g_usb->hc[c], static_cast<uint8_t>(c), phys)) any_online = true;
+        const bool online = phys && init_controller(g_usb->hc[c], static_cast<uint8_t>(c), phys);
+        if (online) any_online = true;
+        if (auto *platform = kpi_IOService_getPlatform()) {
+            char key[] = "UsbXhci0";
+            key[7] = static_cast<char>('0' + c % 10u);
+            kpi_IORegistryEntry_setPropBool(platform, key, online);
+        }
     }
     if (!any_online) {
         klog("[RAVYN-USB] No %s xHCI controllers active -> skipping\n", xhci_host::kNames.bus);

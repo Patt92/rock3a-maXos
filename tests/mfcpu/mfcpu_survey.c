@@ -9,6 +9,11 @@
 #include "air2nir.h"
 #include "compiler/nir/nir.h"
 #include "mfcpu.h"
+#include "mfcpu_internal.h"
+
+static void census_line(const char *op, unsigned bits, unsigned sbits, uint64_t calls, void *ctx) {
+    fprintf((FILE *)ctx, "EVAL    %-24s %2u from %2u: %llu calls\n", op, bits, sbits, (unsigned long long)calls);
+}
 
 static void *read_file(const char *path, size_t *size) {
     FILE *f = fopen(path, "rb");
@@ -87,6 +92,7 @@ int main(int argc, char **argv) {
             free(names[i]);
         }
     }
+    mfcpu_alu_census(census_line, out);
     fclose(out);
     printf("translated %u, compiled %u, ran %u\n", translated, compiled, ran);
     glsl_type_singleton_decref();

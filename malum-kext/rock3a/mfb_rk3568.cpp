@@ -478,9 +478,12 @@ void set_prop(IOService *node, const char *key, OSObject *value) noexcept {
     kpi_OSObject_release(value);
 }
 
-// CEA-861 1920x1080p60, the timing display_rk3568 programs (rk3568_vo_soc.hpp).
-constexpr modes::TimingEntry kMode{kTiming, kWidth, kHeight, 60000u, kHFront + kHSync + kHBack, kHFront, kHSync,
-                                   kVFront + kVSync + kVBack, kVFront, kVSync, kPixelHz, true, true, true, true};
+// CEA-861 1920x1080p60 or p50, the timing display_rk3568 programs (rk3568_vo_soc.hpp hdmi_timing).
+modes::TimingEntry current_mode() noexcept {
+    const HdmiTiming &t = hdmi_timing();
+    return {kTiming, kWidth, kHeight, t.refresh_mhz, t.hfront + kHSync + kHBack, t.hfront, kHSync,
+            kVFront + kVSync + kVBack, kVFront, kVSync, kPixelHz, true, true, true, true};
+}
 
 void publish_av_elements(IOService *node) noexcept {
     const int rc = kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
@@ -503,7 +506,7 @@ void publish_av_elements(IOService *node) noexcept {
         kpi_IORegistryEntry_setPropObj(node, "ColorElements", colors);
     }
     modes::AvTiming td;
-    modes::build_av_timing(kMode, td);
+    modes::build_av_timing(current_mode(), td);
     if (auto *t = kpi_IOAVVideoTimingElement_withData(&td, 2u, 4u)) {
         auto *raw = reinterpret_cast<uint8_t *>(t);
         *reinterpret_cast<uint64_t *>(raw + 0x10) = kTiming;
@@ -551,7 +554,7 @@ void publish_properties(IOService *node) noexcept {
     kpi_IORegistryEntry_setPropU64(node, "canvas-height", kHeight, 32);
     kpi_IORegistryEntry_setPropU64(node, "DPTimingModeId", kTiming, 32);
     kpi_IORegistryEntry_setPropU64(node, "DPColorModeId", kColor, 32);
-    kpi_IORegistryEntry_setPropU64(node, "DisplayRefreshMHz", kMode.refresh_mhz, 32);
+    kpi_IORegistryEntry_setPropU64(node, "DisplayRefreshMHz", hdmi_timing().refresh_mhz, 32);
     kpi_IORegistryEntry_setPropU64(node, "DisplayCount", 1, 32);
     kpi_IORegistryEntry_setPropBool(node, "MalumDisplayConnected", linked());
 

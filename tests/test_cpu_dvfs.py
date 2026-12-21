@@ -55,6 +55,7 @@ class TestCpuDvfs(unittest.TestCase):
             "-Werror",
             "-I",
             str(KEXT),
+            "-I", str(KEXT.parent / "old/malum-kext"),
             str(DRIVER),
             "-o",
             str(cls.exe),
@@ -84,7 +85,7 @@ class TestCpuDvfs(unittest.TestCase):
         if "clang" in Path(cxx).name:
             flags += ["--target=aarch64-none-elf", "-mgeneral-regs-only"]
         proc = subprocess.run(
-            [cxx, *flags, "-I", str(KEXT), "-"],
+            [cxx, *flags, "-I", str(KEXT), "-I", str(KEXT.parent / "old/malum-kext"), "-"],
             input='#include "cpu_dvfs_governor.hpp"\n'
             '#include "clock_policy.hpp"\n'
             '#include "cpu_report.hpp"\n'

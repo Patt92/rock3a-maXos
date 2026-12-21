@@ -45,6 +45,8 @@ SOURCES = [(CPU/'CpuDevice.m', OBJC), (CPU/'cpu_bo.c', STRICT_C), (CPU/'GpuStubs
 # LLVM/Mesa/mfcpu build needs the macOS SDK); the build says which of the two the bundle has.
 ABSENT = (CPU/'mfcpu_absent.c', STRICT_C)
 DARWIN = ROOT/'build/mfcpu/darwin'
+# The Mali-G52 render path mfcpu calls (scripts/build-rock3a-mali-darwin.py); its IOKit calls get stubs too.
+MALI = ROOT/'build/mali/darwin/libmfmali.a'
 SDK = ROOT/'build/MacOSX.sdk'
 # Load commands a bundle with mfcpu may have besides IMAGES': the C++ runtime of LLVM and Mesa.
 CXX_IMAGES = {'/usr/lib/libc++.1.dylib'}
@@ -60,7 +62,7 @@ IMAGES = {
              r'|_OBJC_(META)?CLASS_\$_NSObject'),
     'CoreFoundation': ('/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation',
                        r'_CF(Retain|Release)|___CFConstantStringClassReference'),
-    'IOKit': ('/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit', r'_IO(Connect|Registry|Service)\w+'),
+    'IOKit': ('/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit', r'_IO(Connect|Registry|Service)\w+|_IOObjectRelease'),
     'IOSurface': ('/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface', r'_IOSurface\w+'),
     'Foundation': ('/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation',
                    r'_OBJC_(META)?CLASS_\$_NSString'),
@@ -285,16 +287,19 @@ def symbols(flag, files):
 
 
 def imports(objects, archives=()):
-    """Symbols the objects import: undefined in one and defined in none (nor in the archives the
-    bundle links), minus linker-provided ones."""
+    """Symbols the objects (and libmfmali.a, whose IOKit calls no SDK library provides) import:
+    undefined in one and defined in none (nor in the archives the bundle links), minus linker-provided ones."""
     defined = symbols('--defined-only', [*objects, *archives])
-    return symbols('--undefined-only', objects) - defined - {'___dso_handle'}
+    iokit = IMAGES['IOKit'][1]
+    mali = {n for n in symbols('--undefined-only', [a for a in archives if a == MALI]) if re.fullmatch(iokit, n)}
+    return (symbols('--undefined-only', objects) | mali) - defined - {'___dso_handle'}
 
 
 def mfcpu_archives():
     """The Darwin CPU shader back end, or None when its build or the SDK is incomplete."""
-    archives = [DARWIN/'lib/libmfcpu.a', DARWIN/'lib/libmalum_nir.a', *sorted((DARWIN/'llvm/lib').glob('libLLVM*.a'))]
-    ready = len(archives) > 2 and all(a.is_file() for a in archives) and (SDK/'usr/lib/libSystem.tbd').is_file()
+    archives = [DARWIN/'lib/libmfcpu.a', MALI, DARWIN/'lib/libmalum_nir.a',
+                *sorted((DARWIN/'llvm/lib').glob('libLLVM*.a'))]
+    ready = len(archives) > 3 and all(a.is_file() for a in archives) and (SDK/'usr/lib/libSystem.tbd').is_file()
     return archives if ready else None
 
 

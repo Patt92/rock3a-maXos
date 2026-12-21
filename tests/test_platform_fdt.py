@@ -28,6 +28,7 @@ class TestPlatformFdt(unittest.TestCase):
                 "-Werror",
                 "-I",
                 TESTS.parent / "malum-kext",
+                "-I", TESTS.parent / "old/malum-kext",
                 TESTS / "platform_fdt_driver.cpp",
                 "-o",
                 cls.exe,

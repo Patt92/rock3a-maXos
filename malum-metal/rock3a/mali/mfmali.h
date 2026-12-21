@@ -1,0 +1,23 @@
+/* mfmali.h - what the CPU back end (mfcpu) calls of the Mali-G52 render path, without Mesa's headers.
+ * Built in with MFCPU_WITH_MALI (the Darwin bundle, scripts/build-rock3a-mfcpu.py); see mfmali_draw.h. */
+#ifndef MFMALI_H
+#define MFMALI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "air2nir.h"
+#include "mfcs.h"
+
+struct mfmali_program;
+struct mfrp_pass;
+
+bool mfmali_dev_ready(void);
+void mfmali_dev_forget(uint32_t handle);
+struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
+                                            const struct mf_air_constants *fs_fc, char *err, size_t err_size);
+void mfmali_program_free(struct mfmali_program *p);
+int mfmali_pass_run(struct mfrp_pass *pass, char *why, size_t why_size);
+
+#endif

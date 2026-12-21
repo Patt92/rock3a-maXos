@@ -2,7 +2,7 @@
 
 #include "rk3568_vo_soc.hpp"
 
-// Synopsys HDMI TX, fixed CTA VIC 16. Register names/ordering: Linux dw-hdmi.{c,h},
+// Synopsys HDMI TX, CTA VIC 16 (1080p60) or 31 (1080p50, rock3a_hdmi_hz=50). Register names/ordering: Linux dw-hdmi.{c,h},
 // dw_hdmi-rockchip.c and barebox include/video/dw_hdmi.h (CONFIG2_ID PHY codes).
 namespace ravyn::rk3568_vo::hdmi {
 
@@ -105,9 +105,10 @@ template <typename Regs> struct Tx {
         }
         pair(0x1001, kWidth);
         pair(0x1005, kHeight);
-        pair(0x1003, kHTotal - kWidth);
+        const HdmiTiming &t = hdmi_timing();
+        pair(0x1003, t.htotal - kWidth);
         write(0x1007, kVTotal - kHeight);
-        pair(0x1008, kHFront);
+        pair(0x1008, t.hfront);
         write(0x100c, kVFront);
         pair(0x100a, kHSync);
         write(0x100d, kVSync);
@@ -129,7 +130,7 @@ template <typename Regs> struct Tx {
         write(0x1019, 0x40);
         write(0x101a, 0x28);
         write(0x101b, 0);
-        write(0x101c, 16);
+        write(0x101c, static_cast<uint8_t>(hdmi_timing().vic));
         write(0x10e0, 0x10);
         write(0x1017, 0);
         for (uint32_t reg = 0x101d; reg <= 0x1024; ++reg)
@@ -163,7 +164,7 @@ template <typename Regs> struct Tx {
 
     bool linked() const noexcept {
         return (read(kPhyStatus) & (kHpd | kLock)) == (kHpd | kLock) && read(kInput) == 0x78 &&
-               (read(kClocks) & 0x13) == 0 && read(0x101c) == 16;
+               (read(kClocks) & 0x13) == 0 && read(0x101c) == hdmi_timing().vic;
     }
 };
 

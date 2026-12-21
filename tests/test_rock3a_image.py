@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 
@@ -58,7 +59,9 @@ class TestConfig(unittest.TestCase):
     def test_example_defaults_are_valid_apart_from_inputs(self) -> None:
         defaults = image.defaults()
         self.assertFalse(defaults["graphics"]["present_test"])
-        self.assertTrue(defaults["log"])
+        self.assertFalse(defaults["log"])
+        self.assertFalse(defaults["fetch_logs"])
+        self.assertFalse(defaults["ssh"]["enabled"])
 
     def test_accepts_the_pinned_ipsw(self) -> None:
         image.load_config(self.write())
@@ -72,8 +75,8 @@ class TestConfig(unittest.TestCase):
 
     def test_rejects_an_unsupported_os_choice(self) -> None:
         with self.assertRaises(image.ConfigError) as raised:
-            image.load_config(self.write(os="27.3"))
-        self.assertIn("not ported", str(raised.exception))
+            image.load_config(self.write(os="27.4"))
+        self.assertIn("nicht portiert", str(raised.exception))
 
     def test_password_in_a_world_readable_file_is_refused(self) -> None:
         account = {**self.cfg["account"], "password": "secret"}
@@ -83,6 +86,28 @@ class TestConfig(unittest.TestCase):
     def test_password_in_a_private_file_is_accepted(self) -> None:
         account = {**self.cfg["account"], "password": "secret"}
         image.load_config(self.write(0o600, account=account))
+
+    def test_setup_controls_account_arguments(self) -> None:
+        for skip in (False, True):
+            cfg = image.load_config(self.write(skip_setup=skip, out=str(self.dir / 'test.img'),
+                                               account={'auto_login': skip}))
+            record, kc = self.dir / 'account.plist', self.dir / 'kcpassword'
+            with self.subTest(skip=skip), patch.object(sys, 'platform', 'darwin'), \
+                    patch.object(image, 'run') as run, patch.object(image, 'metal_bundle', return_value=None), \
+                    patch.object(image, 'account_record', return_value=(record, kc)) as create, \
+                    patch('builtins.print'):
+                image.build_image(cfg)
+                cmd = run.call_args.args[0]
+                self.assertIn(image.XLATE / 'build_nvme_image.py', cmd)
+                if skip:
+                    create.assert_called_once()
+                    self.assertEqual(cmd[cmd.index('--account') + 1], record)
+                    self.assertEqual(cmd[cmd.index('--kcpassword') + 1], kc)
+                else:
+                    create.assert_not_called()
+                    self.assertNotIn('--account', cmd)
+                    self.assertNotIn('--kcpassword', cmd)
+                    self.assertNotIn('--user-ssh-key', cmd)
 
     def test_invalid_account_name(self) -> None:
         with self.assertRaises(image.ConfigError):
@@ -96,7 +121,7 @@ class TestConfig(unittest.TestCase):
         image.load_config(self.write(log=True, dtb=str(dtb)))
 
     def test_ssh_needs_a_public_key(self) -> None:
-        with self.assertRaisesRegex(image.ConfigError, "ssh is on but"):
+        with self.assertRaisesRegex(image.ConfigError, "SSH ist an, aber"):
             image.load_config(self.write(ssh={"enabled": True, "authorized_keys": str(self.dir / "nokey"),
                                              "root": False}))
 
@@ -117,9 +142,9 @@ class TestBootArgs(unittest.TestCase):
 
     def test_profile_names(self) -> None:
         cfg = image.defaults()
-        self.assertEqual(image.kernel_name(cfg), "malum_mlog.img")
-        cfg["log"] = False
         self.assertEqual(image.kernel_name(cfg), "malum_rock3a.img")
+        cfg["log"] = True
+        self.assertEqual(image.kernel_name(cfg), "malum_mlog.img")
 
 
 if __name__ == "__main__":

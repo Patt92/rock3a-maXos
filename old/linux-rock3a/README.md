@@ -38,11 +38,11 @@ Firmware → NVMe → GPT/erste FAT → boot.scr → uInitrd, Image und dtb/rock
 Aus dem Projektstamm mit Python 3.11+, e2fsprogs, util-linux, mtools, dosfstools, dtc/fdtget, GNU cpio, xz, U-Boot mkimage/dumpimage. Keine Root-Rechte, keine Loop-Mounts. Zielverzeichnis darf noch nicht existieren. Nur das passende, zuvor geprüfte und entpackte Armbian-Image verwenden. Pro Build werden UUIDs und eine neue Kennung vergeben, daher keine bitgleiche Neuerzeugung.
 
 ```bash
-python3 -I linux-rock3a/build.py build/debian-rock3a/original/armbian.img build/debian-rock3a/work/rebuild
+python3 -I old/linux-rock3a/build.py build/debian-rock3a/original/armbian.img build/debian-rock3a/work/rebuild
 ```
 
 ```bash
-python3 -I linux-rock3a/verify.py build/debian-rock3a/work/rebuild/ROCK3A-Debian13-Diag.img build/debian-rock3a/original/armbian.img
+python3 -I old/linux-rock3a/verify.py build/debian-rock3a/work/rebuild/ROCK3A-Debian13-Diag.img build/debian-rock3a/original/armbian.img
 ```
 
 Die getestete Version bootete unter QEMU 11.1.4, virt/GICv3, 4 × Cortex-A55, 4096 MiB, ohne NIC und Display, mit Debian U-Boot 2025.01 über ein emuliertes NVMe-Gerät mit 512110190592 Bytes. Der VM-Zweig lädt und sichert die Board-DTB, ersetzt sie dann durch die QEMU-DTB. Der Test umfasst daher **nicht** RK3568-DDR, SPI-U-Boot, PCIe-PHY, echte HDMI-Hotplug-Ereignisse oder die Board-Abschaltung. Das serielle VM-Protokoll sowie die FAT-Belege befinden sich lokal unter `build/debian-rock3a/work/v2/`. Im VM-Log: GPT-Warnung sowie fehlendes SSH-VSOCK im Emulator. SSH ist für diesen Test deaktiviert. Bei S180: multi-user.target active, 0 fehlgeschlagene Units. Abschaltung nach 212,77 Sekunden Kernelzeit.

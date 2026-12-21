@@ -18,7 +18,7 @@ class TestPowerButton(unittest.TestCase):
             exe = Path(tmp) / "pwrbtn_host_test"
             subprocess.run(
                 [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
-                 "-I", TESTS.parent / "malum-kext", TESTS / "pwrbtn_host_test.cpp", "-o", exe],
+                 "-I", TESTS.parent / "malum-kext", "-I", TESTS.parent / "old/malum-kext", TESTS / "pwrbtn_host_test.cpp", "-o", exe],
                 check=True,
             )
             out = subprocess.run([exe], check=True, capture_output=True, text=True).stdout

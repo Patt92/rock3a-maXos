@@ -246,6 +246,73 @@ struct UncachedDmaRegion {
     template <typename T> T *as() const noexcept { return reinterpret_cast<T *>(uncached_va); }
 };
 
+/* Physically contiguous DMA buffer that the CPU accesses only through its normal cacheable kernel
+ * mapping, with explicit clean+invalidate (`sync`) after CPU writes and before CPU reads of device
+ * writes. One memory type for every CPU alias: an extra non-cacheable alias (UncachedDmaRegion's
+ * ml_io_map(), or a write-combining IOMemoryMap) left stale lines in the cacheable alias that the
+ * Mali-G52 on the ROCK 3A sometimes read instead of the page-table entry written through the other
+ * alias. release() returns no mapping of its own to remove; freeing an UncachedDmaRegion leaves its
+ * ml_io_map() alias behind and reset the ROCK 3A on the first runtime free (2026-12-21).
+ * Contract: the CPU must not write a range while the device may write it, or a later sync would
+ * write the CPU's line back over device data. */
+struct CachedDmaRegion {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    phys_addr_t phys = 0ULL;
+    uint8_t *cpu = nullptr;
+    size_t size_bytes = 0u;
+
+    bool alloc(size_t bytes, size_t alignment = 4096u) noexcept {
+        release();
+        if (bytes == 0u || bytes > 16u * 1024u * 1024u) return false;
+        const size_t aligned_sz = (bytes + 4095u) & ~static_cast<size_t>(4095u);
+        desc = kpi_IOBufferMemoryDescriptor_withOptions(
+            kIODirectionInOut | 0x00000010u /* kIOMemoryPhysicallyContiguous */, aligned_sz, alignment);
+        if (!desc) return false;
+        auto *md = reinterpret_cast<IOMemoryDescriptor *>(desc);
+        if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(desc));
+            desc = nullptr;
+            return false;
+        }
+        prepared = true;
+        uint64_t seg_len = 0ULL;
+        const phys_addr_t pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md, 0ULL, &seg_len, 0u);
+        auto *va = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(desc));
+        if (pa == 0ULL || seg_len < aligned_sz || !va) {
+            release();
+            return false;
+        }
+        phys = pa;
+        cpu = va;
+        size_bytes = aligned_sz;
+        mem_zero(cpu, aligned_sz);
+        sync(0u, aligned_sz);
+        return true;
+    }
+
+    /* Clean+invalidate [offset, offset+len) to the point of coherency; ignores out-of-range requests. */
+    void sync(size_t offset, size_t len) const noexcept {
+        if (!cpu || offset > size_bytes || len > size_bytes - offset) return;
+        cpu_cache_clean_inv(cpu + offset, len); // ends with dsb sy
+    }
+
+    void release() noexcept {
+        if (desc) {
+            if (prepared) kpi_IOGeneralMemoryDescriptor_complete(reinterpret_cast<IOMemoryDescriptor *>(desc),
+                                                                 kIODirectionInOut);
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(desc));
+        }
+        desc = nullptr;
+        prepared = false;
+        phys = 0ULL;
+        cpu = nullptr;
+        size_bytes = 0u;
+    }
+
+  private:
+    bool prepared = false;
+};
+
 /* Contiguous memory that only a device reads and writes, such as an NVMe host memory buffer
  * (from Pectin PR #9 by Jeff Geerling). The CPU never touches it after allocation, so it needs
  * no uncached alias; the cached copy is zeroed and cleaned once so no dirty line can later be

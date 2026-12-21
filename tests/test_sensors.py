@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests for Phase 3 sensors (malum-kext/smc_keys.hpp and malum-kext/pmic_rails.hpp)."""
+"""Host tests for Phase 3 sensors (old/malum-kext/smc_keys.hpp and old/malum-kext/pmic_rails.hpp)."""
 from __future__ import annotations
 
 import os
@@ -50,6 +50,7 @@ class TestSensors(unittest.TestCase):
             "-Werror",
             "-I",
             str(KEXT),
+            "-I", str(KEXT.parent / "old/malum-kext"),
             str(DRIVER),
             "-o",
             str(cls.exe),
@@ -88,7 +89,7 @@ class TestSensors(unittest.TestCase):
             "}\n"
         )
         proc = subprocess.run(
-            [cxx, *flags, "-I", str(KEXT), "-"],
+            [cxx, *flags, "-I", str(KEXT), "-I", str(KEXT.parent / "old/malum-kext"), "-"],
             input=snippet,
             capture_output=True,
             text=True,

@@ -37,8 +37,8 @@ with a Pi 5 counter calibration adapted from
 [Pectin 0e524ef](https://github.com/Cosmo/pectin/tree/0e524ef320dfef59f156afc9498116176a9d281d/third_party/tf-a)
 under the [MIT license](licenses/pectin.txt). The builder patches a temporary
 source tree. Distribute `malum-24mhz-notices.txt` alongside `malum-24mhz.bin`.
-It includes the [TF-A BSD-3-Clause license](malum-xlate/rpi5/tf-a.txt),
-[runtime notices](malum-xlate/rpi5/tf-a-runtime.txt), [LLVM license](licenses/llvm.txt)
+It includes the [TF-A BSD-3-Clause license](old/malum-xlate/rpi5/tf-a.txt),
+[runtime notices](old/malum-xlate/rpi5/tf-a-runtime.txt), [LLVM license](licenses/llvm.txt)
 and both projects' MIT notices.
 
 ## Companion Source Forks

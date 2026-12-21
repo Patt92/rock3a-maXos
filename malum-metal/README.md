@@ -61,7 +61,7 @@ The old Gallium experiments in `air/`, `drm-xnu/` and `rwa/` aren't part of the 
   `MALUM_METAL_APP=1`. Binary archives, pipeline libraries and dynamic libraries aren't supported.
   QuartzCore effects whose kernels can't run go missing. Unsupported private selectors can still fail.
 - WindowServer negotiates display-directed swaps with `RavynV3DAccelerator`.
-  [The display driver](../malum-kext/display_bcm2712.cpp) handles HDMI timing, hot-plug, independent outputs,
+  [The display driver](../old/malum-kext/display_bcm2712.cpp) handles HDMI timing, hot-plug, independent outputs,
   scanout and the HVS cursor. Leave `malum_dual_hdmi=1` (the default) for this path, even with one monitor.
   Selector 9 reports generation, width, height, pitch and size. Check the generation again after mapping: a
   buffer snapshot can differ from the plane on screen.
@@ -93,9 +93,9 @@ For an authorized bench target, build the probes on the Mac and put their signed
 trust cache.
 
 ```bash
-bash tests/pi/build-fixed.sh
+bash old/tests/pi/build-fixed.sh
 xcrun clang -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit \
-    tests/pi/queue.m -o build/tests/queue
+    old/tests/pi/queue.m -o build/tests/queue
 ```
 
 On the target, run `probe` from `build/tests/fixed/`, then `queue` and `queue --dots`. Check the returned
