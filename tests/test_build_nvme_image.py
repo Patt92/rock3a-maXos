@@ -186,5 +186,26 @@ class TestMaliAutostart(unittest.TestCase):
         self.assertIsNone(args.metal_bundle)
 
 
+class TestInstallBundle(unittest.TestCase):
+    def test_rock3a_bundle_turns_on_windowserver_metal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp, "MalumRock3aMetal.bundle")
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/MacOS/MalumRock3aMetal").write_bytes(b"\xca\xfe\xba\xbe")
+            data = Path(tmp, "data")
+
+            def fake_run(*cmd):
+                if cmd[0] == "ditto":
+                    import shutil
+                    shutil.copytree(cmd[1], cmd[2])
+
+            with mock.patch.object(bni, "run", side_effect=fake_run), mock.patch.object(bni.os, "chown"), \
+                    mock.patch("builtins.print"):
+                bni.install_bundle(bundle, data)
+            self.assertTrue((data / bni.WS_METAL_OPT_IN).is_file())
+        src = (Path(__file__).resolve().parents[1] / "malum-metal/rock3a/cpu/CpuDevice.m").read_text()
+        self.assertIn('"/' + bni.WS_METAL_OPT_IN + '"', src)
+
+
 if __name__ == "__main__":
     unittest.main()

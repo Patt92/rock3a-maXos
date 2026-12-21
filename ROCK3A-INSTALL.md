@@ -141,11 +141,11 @@ cd rock3a-maXos
 The clone already contains the boot script, the board DTB, the public SSH keys and the Metal plug-in
 with the Mali path ([prebuilt/README.md](prebuilt/README.md)).
 
-**3. IPSW** into `downloads/`. Use Apple's `UniversalMac_27.3_26C62_Restore.ipsw`, for example copied from
-the build machine:
+**3. IPSW:** put Apple's restore image for macOS 27.3 into the project's `downloads/` folder, so that this
+file exists:
 
-```bash
-scp patrick@192.168.255.146:Projects/Debugging/ProjectMalum-rock3a/downloads/UniversalMac_27.3_26C62_Restore.ipsw downloads/
+```text
+downloads/UniversalMac_27.3_26C62_Restore.ipsw
 ```
 
 For 27.2.1 (26B131), the version that runs on the board today, put

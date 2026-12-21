@@ -232,6 +232,12 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
     return files
 
 
+# The ROCK 3A Metal plug-in returns no device inside WindowServer unless this file exists
+# (malum-metal/rock3a/cpu/CpuDevice.m kRock3aWindowServerOptIn); without it WindowServer finds no Metal
+# device, aborts after 30 s ("No suitable Metal devices") and the screen stays on the boot logo.
+WS_METAL_OPT_IN = "private/var/db/malum-rock3a-ws-metal"
+
+
 def install_bundle(bundle: Path, data: Path) -> None:
     dest = data / "Library/GPUBundles" / bundle.name
     if dest.exists():
@@ -250,6 +256,9 @@ def install_bundle(bundle: Path, data: Path) -> None:
             if src.is_file() and src.read_bytes() != (dest / src.relative_to(bundle)).read_bytes():
                 sys.exit(f"{dest}: copy differs from {src}")
         print(f"[NVME-IMG] {dest.name}: unsealed (Linux-built) bundle copied byte-identically", flush=True)
+    if bundle.name == "MalumRock3aMetal.bundle":
+        root_file(data / WS_METAL_OPT_IN, b"")
+        print(f"[NVME-IMG] /{WS_METAL_OPT_IN}: WindowServer uses the Metal plug-in", flush=True)
 
 
 # The Metal plug-in renders on the Mali-G52 only if /private/tmp/malum_mali_on exists when a process first
