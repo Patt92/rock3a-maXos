@@ -263,6 +263,10 @@ Profile, translator, EL1 shim, driver injection, packer and BOOT files support 2
 - **Detection:** the build is identified from `__TEXT_EXEC` (0xFB0000/0x28F8000). The tools read their
   addresses from [kernel_builds.py](malum-xlate/kernel_builds.py) and check the expected instruction
   before patching.
+- **EL1 shim and EL2 stub:** the XNU addresses they call or read (`phystokv`, `rtclock_intr`,
+  `gInterruptController`, kernel entry, SMP hand-off data) come from `kernel_builds.py` per build and are
+  checked against the kernel. Until 2026-12-22 they were fixed to 26B131, so a 27.3 BOOT entered the
+  kernel at the wrong address.
 - **Kernel patches:** the same integrity and bring-up patches as 26B131: corecrypto FIPS HMAC (3 sites),
   FairPlayIOKit::start, SIP/CSR, APFS, AppleImage4, AppleKeyStore/xART, GICv2/GICv3 and the driver hook.
 - **Host result:** 539,372 instructions translated, FIPS=3, FairPlay=1; BOOT image 78.87 MiB from 10 trust

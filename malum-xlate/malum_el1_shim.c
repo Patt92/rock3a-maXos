@@ -12,9 +12,12 @@
  */
 #include "el0_translate.h"
 
-/* XNU vma2 (26B131) phystokv @ 0xfffffe000a09e740 */
+/* XNU addresses differ per build: inject_el1_shim.py passes them from kernel_builds.Shim as -D. */
+#if !defined(VMA2_PHYSTOKV_VA) || !defined(VMA2_RTCLOCK_INTR) || !defined(VMA2_G_INT_CTRL) || \
+    !defined(VMA2_GICD_VA_PTR) || !defined(VMA2_GICC_VA_PTR)
+#error "build the shim with inject_el1_shim.py: the XNU addresses come from kernel_builds.py"
+#endif
 typedef uint64_t (*phystokv_fn_t)(uint64_t pa);
-#define VMA2_PHYSTOKV_VA 0xfffffe000a09e740ULL
 
 /* Raw PAR_EL1 after an EL0 read lookup of va (bit 0 set: the lookup faulted, FST in bits 6:1). */
 static inline uint64_t el0_read_par(uint64_t va) {
@@ -360,11 +363,9 @@ int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
 /*
  * Universal GICv2 / GICv3 helpers for pe_fiq.c and sleh_fiq (Raspberry Pi 5 GIC-400 + Orange Pi GICv3!)
  * XNU globals populated by pe_fiq_init:
- *   g_gicd_va @ 0xfffffe000ac7d8f8 (reg[0])
- *   g_gicc_va @ 0xfffffe000ac7d900 (reg[1] = GICC on GICv2, GICR on GICv3)
+ *   g_gicd_va (26B131: 0xfffffe000ac7d8f8, kernel_builds.Shim.gicd_ptr) (reg[0])
+ *   g_gicc_va (26B131: 0xfffffe000ac7d900) (reg[1] = GICC on GICv2, GICR on GICv3)
  */
-#define VMA2_GICD_VA_PTR 0xfffffe000ac7d8f8ULL
-#define VMA2_GICC_VA_PTR 0xfffffe000ac7d900ULL
 
 static inline void hvc_crumb(uint64_t id, uint64_t a0, uint64_t a1) {
     register uint64_t x0 __asm__("x0") = 0x77770003ULL;
@@ -490,8 +491,6 @@ void ravyn_gicv2_init_cpu(uint8_t *self) {
  * Hooked at sleh_irq (0xfffffe000a0a7e38):
  *   Returns 0 if handled here (trampoline jumps to 0xfffffe000a0a7e64),
  *   Returns gInterruptController (in x0) to dispatch via handleInterrupt (0xfffffe000a0a7e40). */
-#define VMA2_RTCLOCK_INTR  0xfffffe000a0b17e4ULL
-#define VMA2_G_INT_CTRL    0xfffffe000ac7d8d0ULL
 
 /* Hand a just-acknowledged ARM virtual timer interrupt (PPI 27) to XNU's rtclock_intr. */
 static inline __attribute__((always_inline)) void dispatch_vtimer(uint64_t iar) {

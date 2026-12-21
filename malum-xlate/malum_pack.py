@@ -18,6 +18,7 @@ from pathlib import Path
 if os.environ.get("MALUM_PROBES_DIR"): sys.path.insert(0, os.environ["MALUM_PROBES_DIR"])
 from appledt import DeviceTree, Property
 import board_rock3a
+import kernel_builds as kb
 from build_armstub import NOTICES, STUB, verify_boot_files
 from nvram import NVRAMBootSpec, empty_bank
 
@@ -352,11 +353,18 @@ def main():
     # 1. Compile vma2_el2_pi5.bin with -DTARGET_PI5 (RP1 UART0 @ 0x1c00030000 + Aff1 PSCI)
     #    or -DTARGET_ROCK3A (RK3568 UART2, GICv3, Aff1 PSCI). The file name is kept for both.
     ld_script = SRC / "malum_el2.ld"
+    # The kernel this image packs decides the entry and the SMP hand-off addresses EL2 uses.
+    kc_head = KC_IMG.read_bytes()
+    build = kb.detect(kc_head)
+    if KC_PA != 0x43004000 or kb.macho_entry(kc_head) != build.entry:  # KC_PHYS_BASE in malum_el2.c
+        raise SystemExit(f"{KC_IMG}: LC_UNIXTHREAD entry {kb.macho_entry(kc_head):#x} != kernel_builds {build.entry:#x}")
+    del kc_head
+    print(f"[PI5-M27] EL2 for macOS {build.version} ({build.build}), kernel entry {build.entry:#x}")
     target_defs = (["-mcpu=cortex-a55", "-DTARGET_ROCK3A", "-mgeneral-regs-only", "-mstrict-align"] if rock3a else
                    ["-mcpu=cortex-a76", "-DTARGET_PI5", f"-DMALUM_UART_BASE={uart_pa:#x}ULL"])
     subprocess.run([
         "aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror",
-        *target_defs, "-static", "-fno-pie", "-Wl,--build-id=none", "-Wl,-T," + str(ld_script),
+        *target_defs, *build.el2_defines(), "-static", "-fno-pie", "-Wl,--build-id=none", "-Wl,-T," + str(ld_script),
         *(["-DMALUM_EL2_RAMDISK_CHECK"] if args.el2_ramdisk_check else []),
         str(SRC / "malum_el2.S"), str(SRC / "malum_el2.c"),
         "-o", str(WORK / "vma2_el2_pi5.elf")
@@ -899,7 +907,7 @@ copy_done:
 
 {puts_asm}
 {mbox_req_asm}msg_banner:  .asciz "\\r\\n[{board_tag}] Stage-1 Relocator Online on {board_soc}!\\r\\n"
-msg_copy_kc: .asciz "[{board_tag}] Relocating Apple macOS 27.2.1 (26B131) vma2 (81.67 MB) -> 0x43004000...\\r\\n"
+msg_copy_kc: .asciz "[{board_tag}] Relocating Apple macOS vma2 kernelcache -> 0x43004000...\\r\\n"
 msg_copy_rd: .asciz "[{board_tag}] Relocating APFS Restore RAMDisk (358 MiB) -> 0x48400000...\\r\\n"
 msg_fdt_ok:  .asciz "[{board_tag}] Firmware FDT recorded in /chosen/firmware-fdt\\r\\n"
 msg_fdt_none: .asciz "[{board_tag}] No firmware FDT in x0 (leaving /chosen/firmware-fdt empty)\\r\\n"

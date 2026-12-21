@@ -81,6 +81,20 @@ def _stock_like_dt() -> DeviceTree:
     return DeviceTree(root)
 
 
+def inject_el1_shim_defines() -> list[str]:
+    """The per-build XNU addresses inject_el1_shim.py passes to malum_el1_shim.c."""
+    sys.path.insert(0, str(XLATE))
+    import inject_el1_shim
+    return inject_el1_shim.shim_defines()
+
+
+def el2_defines() -> list[str]:
+    """The per-build kernel addresses malum_pack.py passes to malum_el2.c."""
+    sys.path.insert(0, str(XLATE))
+    import kernel_builds
+    return kernel_builds.DEFAULT.el2_defines()
+
+
 class TestRock3aDeviceTree(unittest.TestCase):
     def setUp(self) -> None:
         self.dt = _stock_like_dt()
@@ -381,7 +395,7 @@ class TestRock3aCrossBuilds(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tdn:
             td = Path(tdn)
             base = [*CROSS_CC, "-ffreestanding", "-nostdlib", "-O2", "-mgeneral-regs-only", "-ffixed-x18",
-                    "-fno-pic", "-fno-stack-protector", "-c", str(XLATE / "malum_el1_shim.c")]
+                    "-fno-pic", "-fno-stack-protector", *inject_el1_shim_defines(), "-c", str(XLATE / "malum_el1_shim.c")]
             subprocess.run([*base, "-mcpu=cortex-a55", "-DMALUM_GICV3_NS_ONLY", "-o", str(td / "ns.o")], check=True)
             subprocess.run([*base, "-mcpu=cortex-a76", "-o", str(td / "pi5.o")], check=True)
             self.assertEqual(self._group0(self._text_words(td / "ns.o", td)), [])
@@ -393,7 +407,7 @@ class TestRock3aCrossBuilds(unittest.TestCase):
             elf = Path(tdn) / "el2.elf"
             linker = ["-fuse-ld=lld"] if CROSS_CC[0] == "clang" else []
             subprocess.run([*CROSS_CC, *linker, "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror",
-                            "-mcpu=cortex-a55", "-DTARGET_ROCK3A", "-Wl,--build-id=none",
+                            "-mcpu=cortex-a55", "-DTARGET_ROCK3A", *el2_defines(), "-Wl,--build-id=none",
                             "-Wl,-T," + str(XLATE / "malum_el2.ld"), str(XLATE / "malum_el2.S"),
                             str(XLATE / "malum_el2.c"), "-o", str(elf)], check=True)
 
@@ -408,7 +422,7 @@ class TestRock3aCrossBuilds(unittest.TestCase):
             self.assertFalse(any(f & 3 == 3 for f in flags))
 
     def test_el2_targets_are_exclusive(self) -> None:
-        proc = subprocess.run([*CROSS_CC, "-ffreestanding", "-nostdlib", "-DTARGET_PI5", "-DTARGET_ROCK3A",
+        proc = subprocess.run([*CROSS_CC, "-ffreestanding", "-nostdlib", "-DTARGET_PI5", "-DTARGET_ROCK3A", *el2_defines(),
                                "-c", str(XLATE / "malum_el2.c"), "-o", os.devnull],
                               capture_output=True, text=True, check=False)
         self.assertNotEqual(proc.returncode, 0)

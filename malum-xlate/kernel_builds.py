@@ -47,6 +47,15 @@ class Shim:
     irq_done: int
     init_dist: int
     init_cpu: int
+    # XNU code and data the EL1 shim calls or reads (malum_el1_shim.c, passed as -D at compile time):
+    # phystokv() and its first instruction, rtclock_intr(), gInterruptController (the pointer sleh_irq
+    # loads at `irq`), and the GIC distributor/CPU-interface VA pointers pe_fiq_init stores.
+    phystokv: int = 0
+    phystokv_first: int = 0
+    rtclock_intr: int = 0
+    g_int_ctrl: int = 0
+    gicd_ptr: int = 0
+    gicc_ptr: int = 0
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,22 @@ class KernelBuild:
     kext_rw_max: int
     fairplay_text: tuple[int, int]  # FairPlayIOKit __TEXT_EXEC span (dead cipher bodies)
     fairplay_data: tuple[int, int]  # FairPlayIOKit __DATA span
+    # EL2 stub (malum_el2.c, passed as -D by malum_pack.py): the kernel entry (LC_UNIXTHREAD pc) and
+    # the data a secondary core reads before its MMU is on (ResetHandlerData, BootArgs, the bootstrap
+    # page tables, cpu_ttep), which EL2 cleans to PoC before PSCI CPU_ON.
+    entry: int = 0
+    reset_data: int = 0
+    boot_args_kva: int = 0
+    boot_pt: int = 0
+    cpu_ttep: int = 0
+
+    def el2_defines(self) -> list[str]:
+        values = {"MALUM_KERNEL_ENTRY_VA": self.entry, "MALUM_RESET_DATA_VA": self.reset_data,
+                  "MALUM_BOOT_ARGS_KVA": self.boot_args_kva, "MALUM_BOOT_PT_VA": self.boot_pt,
+                  "MALUM_CPU_TTEP_VA": self.cpu_ttep}
+        if not all(values.values()):
+            raise ValueError(f"kernel_builds: EL2 addresses missing for {self.build}")
+        return [f"-D{name}={value:#x}ULL" for name, value in values.items()]
 
 
 def _patch(label, va, expect, *words, skip=0, kind="exact"):
@@ -97,7 +122,9 @@ B26B131 = KernelBuild(
               iar=0xFFFFFE000A0A81B0, iar_orig=0xD538C814, eoir=0xFFFFFE000A0A81D0,
               eoir_orig=0xD518C834, irq=0xFFFFFE000A0A7E38, irq_orig=0xD0005EA8,
               irq_handle=0xFFFFFE000A0A7E40, irq_done=0xFFFFFE000A0A7E64,
-              init_dist=0xFFFFFE0007FB06CC, init_cpu=0xFFFFFE0007FB0730),
+              init_dist=0xFFFFFE0007FB06CC, init_cpu=0xFFFFFE0007FB0730,
+              phystokv=0xFFFFFE000A09E740, phystokv_first=0xF0FEC028, rtclock_intr=0xFFFFFE000A0B17E4,
+              g_int_ctrl=0xFFFFFE000AC7D8D0, gicd_ptr=0xFFFFFE000AC7D8F8, gicc_ptr=0xFFFFFE000AC7D900),
     csr_config=0xFFFFFE000794A3F8,
     csr_zero=0xFFFFFE000A84A814,
     csr_zero_expect=0xB903FA9F,
@@ -138,6 +165,8 @@ B26B131 = KernelBuild(
     kext_rw=0xFFFFFE000AD1E000, kext_rw_max=0x6000,
     fairplay_text=(0xFFFFFE0008C5B0D0, 0xFFFFFE0008DF73F4),
     fairplay_data=(0xFFFFFE000AD18210, 0xFFFFFE000AD24328),
+    entry=0xFFFFFE0009ED0480, reset_data=0xFFFFFE0007890000, boot_args_kva=0xFFFFFE00078A4C40,
+    boot_pt=0xFFFFFE00078A8000, cpu_ttep=0xFFFFFE0007930000,
 )
 
 B26C62 = KernelBuild(
@@ -153,7 +182,13 @@ B26C62 = KernelBuild(
               iar=0xFFFFFE000A0E351C, iar_orig=0xD538C814, eoir=0xFFFFFE000A0E353C,
               eoir_orig=0xD518C834, irq=0xFFFFFE000A0E31A4, irq_orig=0xD0006028,
               irq_handle=0xFFFFFE000A0E31AC, irq_done=0xFFFFFE000A0E31D0,
-              init_dist=0xFFFFFE0007FCA84C, init_cpu=0xFFFFFE0007FCA8B0),
+              init_dist=0xFFFFFE0007FCA84C, init_cpu=0xFFFFFE0007FCA8B0,
+              # Matched against 26B131 by masked instruction sequences (phystokv: 128 words, unique;
+              # rtclock_intr: 32 words), both +0x3b36c like the hook; gInterruptController from the
+              # ADRP+LDR at `irq`; gicd_ptr from the one LDR of it (pe_fiq_init), gicc_ptr = gicd_ptr + 8
+              # as in 26B131 (only read on GICv2/Pi, not on the ROCK's GICv3 path).
+              phystokv=0xFFFFFE000A0D9AAC, phystokv_first=0x90FEBEC8, rtclock_intr=0xFFFFFE000A0ECB50,
+              g_int_ctrl=0xFFFFFE000ACE9070, gicd_ptr=0xFFFFFE000ACE9098, gicc_ptr=0xFFFFFE000ACE90A0),
     csr_config=0xFFFFFE0007956858,
     csr_zero=0xFFFFFE000A88DA20,
     csr_zero_expect=0xB9085A9F,
@@ -196,11 +231,28 @@ B26C62 = KernelBuild(
     kext_rw=0xFFFFFE000AD8E270, kext_rw_max=0x6000,
     fairplay_text=(0xFFFFFE0008C88C60, 0xFFFFFE0008E24F84),
     fairplay_data=(0xFFFFFE000AD88480, 0xFFFFFE000AD94598),
+    # Entry from LC_UNIXTHREAD. The four data addresses come from the 26B131 ADRP+ADD/LDR sites that
+    # load them (start.s +0x38000, arm_init/pmap +0x3b36c/+0x4320c), matched by masked instruction
+    # sequences; every site of one object gave the same 26C62 target.
+    entry=0xFFFFFE0009F08480, reset_data=0xFFFFFE000789C000, boot_args_kva=0xFFFFFE00078B0C48,
+    boot_pt=0xFFFFFE00078B4000, cpu_ttep=0xFFFFFE000793C000,
 )
 
 BUILDS = {b.build: b for b in (B26B131, B26C62)}
 BY_VERSION = {b.version: b for b in BUILDS.values()}
 DEFAULT = B26C62  # new images are built as macOS 27.3; 27.2.1 is the one verified on the board
+
+
+def macho_entry(data: bytes) -> int | None:
+    """The pc of LC_UNIXTHREAD (arm64 thread state), or None."""
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    offset = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, offset)
+        if cmd == 0x5:
+            return struct.unpack_from("<Q", data, offset + 16 + 32 * 8)[0]
+        offset += size
+    return None
 
 
 def resolve(name: str | None = None) -> KernelBuild:

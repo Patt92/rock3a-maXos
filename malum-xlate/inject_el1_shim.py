@@ -181,7 +181,33 @@ def branch_target(pc: int, insn: int) -> int | None:
     return pc + imm * 4
 
 
-def compile_shim(work: Path, board: str = "pi5") -> tuple[bytes, dict[str, int]]:
+def shim_defines(build=None) -> list[str]:
+    """The XNU addresses malum_el1_shim.c calls or reads, for this kernel build."""
+    s = _build(build).shim
+    values = {"VMA2_PHYSTOKV_VA": s.phystokv, "VMA2_RTCLOCK_INTR": s.rtclock_intr, "VMA2_G_INT_CTRL": s.g_int_ctrl,
+              "VMA2_GICD_VA_PTR": s.gicd_ptr, "VMA2_GICC_VA_PTR": s.gicc_ptr}
+    if not all(values.values()):
+        raise RuntimeError(f"kernel_builds: shim addresses missing for {_build(build).build}")
+    return [f"-D{name}={value:#x}ULL" for name, value in values.items()]
+
+
+def check_shim_targets(kc: bytes, build) -> None:
+    """Refuse a kernel whose phystokv/gInterruptController are not where kernel_builds says."""
+    s = build.shim
+    if rd32(kc, s.phystokv) != s.phystokv_first:
+        raise RuntimeError(f"phystokv: {rd32(kc, s.phystokv):#010x} at {s.phystokv:#x}, expected {s.phystokv_first:#010x}")
+    if rd32(kc, s.rtclock_intr) not in (0xD503237F, 0xD503201F):  # PACIBSP, or NOP after malum_xlate
+        raise RuntimeError(f"rtclock_intr at {s.rtclock_intr:#x} does not start with PACIBSP")
+    adrp, ldr = rd32(kc, s.irq), rd32(kc, s.irq + 4)
+    if adrp == s.irq_orig:  # not yet patched: sleh_irq's ADRP+LDR must load gInterruptController
+        imm = (((adrp >> 5) & 0x7FFFF) << 2) | ((adrp >> 29) & 3)
+        imm -= (imm & (1 << 20)) << 1
+        target = (s.irq & ~0xFFF) + (imm << 12) + ((ldr >> 10) & 0xFFF) * 8
+        if (ldr & 0xFFC00000) != 0xF9400000 or target != s.g_int_ctrl:
+            raise RuntimeError(f"sleh_irq loads {target:#x}, kernel_builds says gInterruptController {s.g_int_ctrl:#x}")
+
+
+def compile_shim(work: Path, board: str = "pi5", build=None) -> tuple[bytes, dict[str, int]]:
     work.mkdir(parents=True, exist_ok=True)
     ld_script = work / "el1_shim.ld"
     ld_script.write_text(
@@ -198,7 +224,7 @@ SECTIONS {{
     subprocess.run(
         [
             "aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib", "-O2", "-Wall", "-Wextra",
-            *BOARD_SHIM_FLAGS[board],
+            *BOARD_SHIM_FLAGS[board], *shim_defines(build),
             "-mgeneral-regs-only", "-ffixed-x18", "-fno-pic", "-fno-stack-protector", "-static", "-no-pie",
             "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments", "-Wl,-T," + str(ld_script),
             str(SRC / "malum_el1_shim.c"), "-o", str(elf),
@@ -603,9 +629,10 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as exc:
             ap.error(str(exc))
 
-    shim, syms = compile_shim(args.work_dir, args.board)
     kc = bytearray(args.kc_in.read_bytes())
     build = kb.BUILDS[args.build] if args.build else kb.detect(bytes(kc))
+    check_shim_targets(bytes(kc), build)
+    shim, syms = compile_shim(args.work_dir, args.board, build)
     if args.reinject:
         old_end = check_injected(kc, build)
         kc[off(SHIM_VA):off(old_end)] = b"\0" * (old_end - SHIM_VA)

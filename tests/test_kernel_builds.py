@@ -82,6 +82,31 @@ class TestKernelBuilds(unittest.TestCase):
                 if any(lo <= addr < hi for lo, hi in slots):
                     self.assertIsNone(LIVE.match(m[2]), f"{build_id}: live symbol {m[2]} at {addr:#x}")
 
+    def test_el1_shim_and_el2_targets_are_per_build(self):
+        """The shim calls phystokv/rtclock_intr and reads gInterruptController; EL2 enters at the
+        LC_UNIXTHREAD pc and cleans the SMP hand-off data. 26C62 once got 26B131's addresses."""
+        import inject_el1_shim
+        for build_id, path in KERNELS.items():
+            with self.subTest(build=build_id):
+                data = path.read_bytes()
+                build = kb.BUILDS[build_id]
+                self.assertEqual(kb.macho_entry(data), build.entry)
+                inject_el1_shim.check_shim_targets(data, build)
+                for va in (build.reset_data, build.boot_args_kva, build.boot_pt, build.cpu_ttep,
+                           build.shim.g_int_ctrl, build.shim.gicd_ptr, build.shim.gicc_ptr):
+                    self.assertLess(va - kb.VIRT_BASE, len(data))
+        old, new = kb.BUILDS["26B131"], kb.BUILDS["26C62"]
+        for field in ("phystokv", "rtclock_intr", "g_int_ctrl", "gicd_ptr", "gicc_ptr"):
+            self.assertNotEqual(getattr(old.shim, field), getattr(new.shim, field), field)
+        for field in ("entry", "reset_data", "boot_args_kva", "boot_pt", "cpu_ttep"):
+            self.assertNotEqual(getattr(old, field), getattr(new, field), field)
+
+    def test_wrong_build_addresses_are_refused(self):
+        import inject_el1_shim
+        data = KERNELS["26C62"].read_bytes()
+        with self.assertRaises(RuntimeError):
+            inject_el1_shim.check_shim_targets(data, kb.BUILDS["26B131"])
+
 
 def _tlv(tag: int, value: bytes) -> bytes:
     n = len(value)
@@ -89,6 +114,15 @@ def _tlv(tag: int, value: bytes) -> bytes:
         return bytes([tag, n]) + value
     raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
     return bytes([tag, 0x80 | len(raw)]) + raw + value
+
+
+class TestBuildDefines(unittest.TestCase):
+    def test_every_build_has_shim_and_el2_addresses(self):
+        import inject_el1_shim
+        for build in kb.BUILDS.values():
+            with self.subTest(build=build.build):
+                self.assertEqual(len(inject_el1_shim.shim_defines(build)), 5)
+                self.assertEqual(len(build.el2_defines()), 5)
 
 
 class TestDefaultBuild(unittest.TestCase):

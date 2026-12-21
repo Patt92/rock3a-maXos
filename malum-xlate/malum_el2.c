@@ -46,7 +46,14 @@
 #define VMPIDR_CPU_SHIFT 0
 #endif
 
-#define KERNEL_ENTRY_PA (0x43004000ULL + (0x09ed0480ULL - 0x07004000ULL))
+/* Kernel addresses differ per macOS build: malum_pack.py passes them from kernel_builds.py. */
+#if !defined(MALUM_KERNEL_ENTRY_VA) || !defined(MALUM_RESET_DATA_VA) || !defined(MALUM_BOOT_ARGS_KVA) || \
+    !defined(MALUM_BOOT_PT_VA) || !defined(MALUM_CPU_TTEP_VA)
+#error "build the EL2 stub with malum_pack.py: the kernel addresses come from kernel_builds.py"
+#endif
+#define KC_PHYS_BASE 0x43004000ULL /* malum_pack.py KC_PA, loaded at VIRT_BASE 0xfffffe0007004000 */
+#define KVA_TO_PA(va) (KC_PHYS_BASE + ((va) - 0xfffffe0007004000ULL))
+#define KERNEL_ENTRY_PA KVA_TO_PA(MALUM_KERNEL_ENTRY_VA)
 #define BOOT_ARGS_PA    0x48280000ULL
 #define RAMDISK_PA 0x48400000ULL       /* malum_pack.py RD_PA */
 #define RAMDISK_STAGE_PA 0x08000000ULL /* malum_pack.py INITRD_STAGE_PA */
@@ -404,10 +411,10 @@ static void el2_clean_poc_range(uint64_t pa, uint64_t len) {
 }
 
 static void el2_flush_xnu_smp_handoff(void) {
-    const uint64_t reset_data_pa = 0x43890000ULL;
-    const uint64_t boot_args_pa  = 0x438a4c40ULL;
-    const uint64_t boot_pt_pa    = 0x438a8000ULL;
-    const uint64_t cpu_ttep_pa   = 0x43930000ULL;
+    const uint64_t reset_data_pa = KVA_TO_PA(MALUM_RESET_DATA_VA);
+    const uint64_t boot_args_pa  = KVA_TO_PA(MALUM_BOOT_ARGS_KVA);
+    const uint64_t boot_pt_pa    = KVA_TO_PA(MALUM_BOOT_PT_VA);
+    const uint64_t cpu_ttep_pa   = KVA_TO_PA(MALUM_CPU_TTEP_VA);
 
     el2_clean_poc_range(reset_data_pa, 0x100ULL);
     el2_clean_poc_range(boot_args_pa,  0x1000ULL);
@@ -765,7 +772,7 @@ void el2_main(void) {
     el2_check_ramdisk();
 #endif
 
-    uart_puts(EL2_TAG "Entering macOS 27.2.1 (26B131) EL1 @ ");
+    uart_puts(EL2_TAG "Entering macOS EL1 @ ");
     uart_hex(KERNEL_ENTRY_PA);
     uart_puts(" boot_args="); uart_hex(BOOT_ARGS_PA); uart_puts("\n");
     uart_puts("============================================================\n");
