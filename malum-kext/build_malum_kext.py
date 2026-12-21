@@ -23,17 +23,20 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
-VIRT_BASE = 0xfffffe0007004000
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "malum-xlate"))
+import kernel_builds as kb  # noqa: E402
+
+VIRT_BASE = kb.VIRT_BASE
 KEXT_RO_VA = 0xfffffe0008d00000
 KEXT_RO_MAX = 0x7f000
 KEXT_RX_VA = 0xfffffe0008d88000
 KEXT_RX_MAX = 0x6f000
 KEXT_RW_VA = 0xfffffe000ad1e000
 KEXT_RW_MAX = 0x6000
-HOOK_BL_VA = 0xfffffe000a474e8c
-HOOK_EXPECTED_INSN = 0x940d1847  # bl 0xfffffe000a7bafa8 (_IOFindBSDRoot)
+HOOK_BL_VA, HOOK_EXPECTED_INSN = kb.DEFAULT.kext_hook  # bsd_init -> _IOFindBSDRoot
 BRK_DEAD_INSN = 0xd429a980  # brk #0x4d4c
 
 SOURCES = [
@@ -360,6 +363,8 @@ def main() -> None:
                     default=Path(os.environ.get("MALUM_KC_IN", "build/work/vma2_arm64_e.img")))
     ap.add_argument("--build-dir", type=Path,
                     default=Path(os.environ.get("MALUM_BUILD_DIR", "build/malum-kext")))
+    ap.add_argument("--build", choices=sorted(kb.BUILDS), default=os.environ.get("MALUM_BUILD"),
+                    help="vma2 kernelcache build (default: detect from --kc-in)")
     ap.add_argument("--board", choices=sorted(BOARD_SOURCES), default="pi5",
                     help="driver suite: pi5 (Raspberry Pi 5) or rock3a (Radxa ROCK 3A, RK3568)")
     ap.add_argument("--compile-only", action="store_true",
@@ -370,7 +375,7 @@ def main() -> None:
                     help="Hand the RP1 xHCI controllers to Apple's USB stack (docs/APPLE-USB-STACK.md); "
                          "the boot image also needs apple_usb_dt.py")
     ap.add_argument("--ipsw", type=Path, default=os.environ.get("MALUM_IPSW") or None,
-                    help="rock3a: UniversalMac_27.2.1_26B131_Restore.ipsw, source of the boot logo "
+                    help="rock3a: the UniversalMac 26B131/26C62 IPSW, source of the boot logo "
                          "(gen_bootlogo.py; env MALUM_IPSW)")
     ap.add_argument("--brk-test-ro", action="store_true",
                     help="Keep .rodata in RX and fill the FairPlayIOKit RO slot with BRK #0x4d4c "
@@ -404,6 +409,13 @@ def main() -> None:
 
     build = args.build_dir
     build.mkdir(parents=True, exist_ok=True)
+    kbuild = kb.BUILDS[args.build] if args.build else None
+    if kbuild is None and not args.synthetic_kpi:
+        for source in (args.kc_ref, args.kc_in):
+            if source.is_file():
+                kbuild = kb.detect(source.read_bytes())
+                break
+    slots = kbuild or kb.DEFAULT
 
     # 1. Auto-generate KPI linker script and vtable slot header
     kpi_cmd = ["python3", str(here / "gen_vma2_kpi.py"), "--out-dir", str(build)]
@@ -412,6 +424,8 @@ def main() -> None:
     if not pi5:
         logo_cmd = ["python3", str(here / "gen_bootlogo.py"), "--out-dir", str(build)]
         logo_cmd += ["--synthetic"] if args.synthetic_kpi else ["--ipsw", str(args.ipsw)]
+        if kbuild is not None:
+            logo_cmd += ["--build", kbuild.build]
         subprocess.run(logo_cmd, check=True)
 
     # 2. Compile every C++20 translation unit with strict zero-warning flags and per-file opt policy
@@ -460,7 +474,8 @@ def main() -> None:
 
     # 3. Link into exact FairPlayIOKit RO (.rodata), RX (.text), and RW (.data + .bss) addresses
     ld_path = build / "pi5_kext.ld"
-    ld_path.write_text(generate_linker_script(build / "vma2_kpi_addrs.ld", brk_test_ro=args.brk_test_ro))
+    ld_path.write_text(generate_linker_script(build / "vma2_kpi_addrs.ld", brk_test_ro=args.brk_test_ro,
+                                             ro_va=slots.kext_ro, rx_va=slots.kext_rx, rw_va=slots.kext_rw))
 
     elf_name = "pi5_kext_SYNTHETIC_DO_NOT_DEPLOY.elf" if args.synthetic_kpi else "pi5_kext.elf"
     elf_path = build / elf_name
@@ -513,23 +528,24 @@ def main() -> None:
         rx_bin.unlink(missing_ok=True)
         rw_bin.unlink(missing_ok=True)
 
-    ro_span = syms["_ro_end"] - KEXT_RO_VA
-    rx_span = syms["_rx_end"] - KEXT_RX_VA
-    rw_span = syms["_rw_end"] - KEXT_RW_VA
+    ro_span = syms["_ro_end"] - slots.kext_ro
+    rx_span = syms["_rx_end"] - slots.kext_rx
+    rw_span = syms["_rw_end"] - slots.kext_rw
     entry_va = syms["ravyn_pi5_before_find_bsd_root"]
     vmm_hook_va = syms["ravyn_hv_vmm_present_hook"] if pi5 else None
 
-    validate_region_sizes(len(ro_bytes), ro_span, len(rx_bytes), rx_span, rw_span)
+    validate_region_sizes(len(ro_bytes), ro_span, len(rx_bytes), rx_span, rw_span,
+                          ro_max=slots.kext_ro_max, rx_max=slots.kext_rx_max, rw_max=slots.kext_rw_max)
 
-    ro_free = KEXT_RO_MAX - ro_span
-    rx_free = KEXT_RX_MAX - rx_span
-    rw_free = KEXT_RW_MAX - rw_span
+    ro_free = slots.kext_ro_max - ro_span
+    rx_free = slots.kext_rx_max - rx_span
+    rw_free = slots.kext_rw_max - rw_span
     mode_tag = " [BRK-TEST-RO]" if args.brk_test_ro else ""
     print(
         f"[{args.board.upper()}-KEXT] Built clean C++20 suite{mode_tag}: "
-        f"RX={rx_span}B/{KEXT_RX_MAX}B (+{rx_free}B free) @ {KEXT_RX_VA:#x} | "
-        f"RO={ro_span}B/{KEXT_RO_MAX}B (+{ro_free}B free) @ {KEXT_RO_VA:#x} | "
-        f"RW(data+bss)={rw_span}B/{KEXT_RW_MAX}B ({len(rw_bytes)}B init, +{rw_free}B free) @ {KEXT_RW_VA:#x} | "
+        f"RX={rx_span}B/{slots.kext_rx_max}B (+{rx_free}B free) @ {slots.kext_rx:#x} | "
+        f"RO={ro_span}B/{slots.kext_ro_max}B (+{ro_free}B free) @ {slots.kext_ro:#x} | "
+        f"RW(data+bss)={rw_span}B/{slots.kext_rw_max}B ({len(rw_bytes)}B init, +{rw_free}B free) @ {slots.kext_rw:#x} | "
         f"entry={entry_va:#x}"
     )
     if args.compile_only:
@@ -537,20 +553,24 @@ def main() -> None:
 
     # 5. Inject RO+RX payloads, zero+write RW payload, and patch bsd_init BL -> entry
     kc = bytearray(args.kc_in.read_bytes())
-    inject_kext_regions(kc, ro_bytes, rx_bytes, rw_bytes, rw_span, brk_test_ro=args.brk_test_ro)
+    kbuild = kbuild or kb.detect(bytes(kc))
+    hook_va, hook_expect = kbuild.kext_hook
+    inject_kext_regions(kc, ro_bytes, rx_bytes, rw_bytes, rw_span, brk_test_ro=args.brk_test_ro,
+                        ro_va=slots.kext_ro, ro_max=slots.kext_ro_max, rx_va=slots.kext_rx,
+                        rx_max=slots.kext_rx_max, rw_va=slots.kext_rw, rw_max=slots.kext_rw_max)
 
-    hook_off = HOOK_BL_VA - VIRT_BASE
+    hook_off = hook_va - VIRT_BASE
     cur_insn = struct.unpack_from("<I", kc, hook_off)[0]
-    new_insn = enc_bl(HOOK_BL_VA, entry_va)
+    new_insn = enc_bl(hook_va, entry_va)
     cur_is_kext_bl = False
     if (cur_insn & 0xfc000000) == 0x94000000:
         imm26 = cur_insn & 0x3ffffff
         if imm26 & (1 << 25):
             imm26 -= (1 << 26)
-        cur_target = HOOK_BL_VA + (imm26 << 2)
-        cur_is_kext_bl = (KEXT_RX_VA <= cur_target < KEXT_RX_VA + KEXT_RX_MAX)
-    if cur_insn not in (HOOK_EXPECTED_INSN, new_insn) and not cur_is_kext_bl:
-        raise RuntimeError(f"Unexpected instruction at {HOOK_BL_VA:#x}: {cur_insn:#010x}")
+        cur_target = hook_va + (imm26 << 2)
+        cur_is_kext_bl = (slots.kext_rx <= cur_target < slots.kext_rx + slots.kext_rx_max)
+    if cur_insn not in (hook_expect, new_insn) and not cur_is_kext_bl:
+        raise RuntimeError(f"Unexpected instruction at {hook_va:#x}: {cur_insn:#010x} != {hook_expect:#010x}")
     struct.pack_into("<I", kc, hook_off, new_insn)
 
     import gen_vma2_kpi
@@ -571,7 +591,7 @@ def main() -> None:
             if imm26 & (1 << 25):
                 imm26 -= (1 << 26)
             cur_target = vmm_target_va + (imm26 << 2)
-            cur_is_kext_b = KEXT_RX_VA <= cur_target < KEXT_RX_VA + KEXT_RX_MAX
+            cur_is_kext_b = slots.kext_rx <= cur_target < slots.kext_rx + slots.kext_rx_max
         if cur_vmm not in (0xD503237F, 0xD503245F, new_vmm) and not cur_is_kext_b:
             raise RuntimeError(f"Unexpected instruction at sysctl_hv_vmm_present {vmm_target_va:#x}: {cur_vmm:#010x}")
         struct.pack_into("<I", kc, vmm_off, new_vmm)
@@ -585,7 +605,7 @@ def main() -> None:
         import apple_usb_patches
         set_spec = gen_vma2_kpi.find_iodmacommand_set_specification(ref, kc_syms)
         for line in apple_usb_patches.apply(kc, ref, kc_syms, set_spec, syms,
-                                            KEXT_RX_VA, KEXT_RX_VA + KEXT_RX_MAX):
+                                            slots.kext_rx, slots.kext_rx + slots.kext_rx_max):
             print(f"[PI5-KEXT] apple-usb {line}")
         layout = {"msi_frame_va": hex(syms["ravyn_apple_usb_msi_frame"])}
         (build / "apple_usb.json").write_text(json.dumps(layout, indent=2) + "\n")
@@ -593,7 +613,7 @@ def main() -> None:
 
     args.kc_out.write_bytes(kc)
     print(
-        f"[PI5-KEXT] Injected {args.board} suite into {args.kc_out} | hook {HOOK_BL_VA:#x} -> {entry_va:#x}"
+        f"[KEXT] Injected {args.board} suite ({kbuild.build}) into {args.kc_out} | hook {hook_va:#x} -> {entry_va:#x}"
         + (f" | vmm_hook {vmm_target_va:#x} -> {vmm_hook_va:#x}" if pi5 else "")
     )
 

@@ -22,13 +22,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ipsw", type=Path, help="local UniversalMac_27.2.1_26B131_Restore.ipsw")
     ap.add_argument("--out", type=Path, default=Path("build/macos27-rootfs"), help="decrypted images")
     ap.add_argument("--cache", type=Path, default=Path("build/install"), help="download cache")
+    ap.add_argument("--build", choices=sorted(media.RELEASES), default=None,
+                    help="release to download without --ipsw (default: 26B131)")
     args = ap.parse_args(argv)
 
     if sys.platform != "darwin" or not Path("/usr/bin/aea").exists():
         sys.exit("extract_os_images.py needs macOS with /usr/bin/aea (use malum-install on a Mac)")
-    ipsw = media.check_ipsw(args.ipsw) if args.ipsw else media.download_ipsw(args.cache)
-    print(f"[IPSW] {ipsw} ({ipsw.stat().st_size:,} B, SHA-256 verified)", flush=True)
-    for name, digest in media.extract_images(ipsw, args.out).items():
+    if args.ipsw:
+        release = media.release_for_ipsw(args.ipsw)
+        ipsw = media.check_ipsw(args.ipsw, release)
+    else:
+        release = media.RELEASES[args.build or media.BUILD]
+        ipsw = media.download_ipsw(args.cache, release)
+    print(f"[IPSW] {ipsw} ({ipsw.stat().st_size:,} B, macOS {release['version']}, SHA-256 verified)", flush=True)
+    for name, digest in media.extract_images(ipsw, args.out, release).items():
         print(f"[IMAGE] {args.out / name} {digest}", flush=True)
     return 0
 

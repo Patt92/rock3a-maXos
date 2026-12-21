@@ -125,7 +125,7 @@ class TestIpswChecks(unittest.TestCase):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr("BuildManifest.plist", plistlib.dumps({"BuildIdentities": []}))
-        with zipfile.ZipFile(buf) as z, self.assertRaisesRegex(media.MediaError, "pinned 26B131 manifest"):
+        with zipfile.ZipFile(buf) as z, self.assertRaisesRegex(media.MediaError, "pinned 27.2.1 manifest"):
             media.manifest_identity(z)
 
     def test_lock_allows_one_run_per_cache(self) -> None:

@@ -31,6 +31,25 @@ import install_events as events
 
 BUILD = "26B131"
 VERSION = "27.2.1"
+# Pinned releases. A release without a URL must be supplied with --ipsw. Plaintext image digests
+# that are None could not be computed without a Mac yet; the AEA archive itself is still
+# authenticated by /usr/bin/aea and the BuildManifest, and the result is stamped for reruns.
+RELEASES = {
+    "26B131": {"version": "27.2.1", "url": wkms.IPSW_URL, "bytes": 25_595_954_706,
+               "digest": "sha256:233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f",
+               "manifest": "45be69d19a69efd09e7ccf75664e524117604dc8257a4e1a03e6462f952face2",
+               "images": {"OS": ("141-12228-174.dmg", "sha256:6a7a7d1e4ddf03760b976527e9ede8585dc4c1357ce5127e9079445d274efbc1"),
+                          "Cryptex1,SystemOS": ("141-12293-176.dmg",
+                                               "sha256:51af8c0b45364da2c0156bf552645ebbb453672f75686263c087c337bee299f9"),
+                          "Cryptex1,AppOS": ("141-12233-179.dmg", None)}},
+    "26C62": {"version": "27.3", "url": None, "bytes": 25_967_679_363,
+              "digest": "sha256:4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87",
+              "manifest": "3b4eb8111d79281024be86734bc0c92b6dffd9a7145017507db318837be50a50",
+              "images": {"OS": ("141-78788-086.dmg", None),
+                         "Cryptex1,SystemOS": ("141-78703-088.dmg", None),
+                         "Cryptex1,AppOS": ("141-78526-089.dmg", None)}},
+}
+
 IPSW_URL = wkms.IPSW_URL
 IPSW_NAME = IPSW_URL.rsplit("/", 1)[1]
 IPSW_BYTES = 25_595_954_706
@@ -39,12 +58,28 @@ MANIFEST_SHA256 = "45be69d19a69efd09e7ccf75664e524117604dc8257a4e1a03e6462f952fa
 IDENTITY = ("vma2macosap", "Customer Erase Install (IPSW)")
 # Manifest key -> (file build_nvme_image.py reads, digest of the decrypted image). AppOS is not
 # encrypted; None means the member is checked against the manifest's SHA-384.
-IMAGES = {
-    "OS": ("141-12228-174.dmg", "sha256:6a7a7d1e4ddf03760b976527e9ede8585dc4c1357ce5127e9079445d274efbc1"),
-    "Cryptex1,SystemOS": ("141-12293-176.dmg",
-                          "sha256:51af8c0b45364da2c0156bf552645ebbb453672f75686263c087c337bee299f9"),
-    "Cryptex1,AppOS": ("141-12233-179.dmg", None),
-}
+IMAGES = RELEASES[BUILD]["images"]
+
+
+def release_for_ipsw(path: Path) -> dict:
+    """Release whose BuildManifest describes this IPSW."""
+    with zipfile.ZipFile(path) as archive:
+        manifest = plistlib.loads(archive.read("BuildManifest.plist"))
+    build = str(manifest.get("ProductBuildVersion", ""))
+    release = RELEASES.get(build)
+    if release is None or manifest.get("ProductVersion") != release["version"]:
+        raise MediaError(f"{path.name}: macOS build {build or '?'} is not pinned; supported: "
+                         + ", ".join(f"{r['version']} ({k})" for k, r in RELEASES.items()))
+    return release
+
+
+def check_ipsw(path: Path, release: dict | None = None) -> Path:
+    r = release or RELEASES[BUILD]
+    if not path.is_file() or path.stat().st_size != r["bytes"]:
+        raise MediaError(f"{path} is not the {r['bytes']}-byte macOS {r['version']} IPSW")
+    if not verified(path, r["digest"], "IPSW"):
+        raise MediaError(f"{path} has the wrong SHA-256. It was left in place; delete it or pick another copy")
+    return path
 FIRMWARE_URL = "https://raw.githubusercontent.com/raspberrypi/firmware/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/"
 DTBS = {
     "bcm2712-rpi-5-b.dtb": "5dc2627ac581eb9f82366bc28011e1e70a7da41a63a10ecca908ab2719766945",
@@ -249,42 +284,38 @@ def ipsw_path(cache: Path) -> Path:
     return cache / "ipsw" / IPSW_NAME
 
 
-def check_ipsw(path: Path) -> Path:
-    if not path.is_file() or path.stat().st_size != IPSW_BYTES:
-        raise MediaError(f"{path} is not the {IPSW_BYTES}-byte macOS {VERSION} ({BUILD}) IPSW")
-    if not verified(path, IPSW_DIGEST, "IPSW"):
-        raise MediaError(f"{path} has the wrong SHA-256. It was left in place; delete it or pick another copy")
-    return path
-
-
-def download_ipsw(cache: Path) -> Path:
+def download_ipsw(cache: Path, release: dict | None = None) -> Path:
     """Download into the cache with curl, resuming a partial file, then verify."""
-    final = ipsw_path(cache)
+    r = release or RELEASES[BUILD]
+    if not r["url"]:
+        raise MediaError(f"no pinned download URL for macOS {r['version']}; pass --ipsw with your own copy")
+    final = cache / "ipsw" / Path(r["url"]).name
     if final.exists():
-        return check_ipsw(final)
+        return check_ipsw(final, r)
     final.parent.mkdir(parents=True, exist_ok=True)
     part = final.with_name(final.name + ".part")
-    if part.exists() and (part.is_symlink() or not part.is_file() or part.stat().st_size > IPSW_BYTES):
+    if part.exists() and (part.is_symlink() or not part.is_file() or part.stat().st_size > r["bytes"]):
         raise MediaError(f"{part} is not a partial download of this IPSW; delete it and run again")
-    need = IPSW_BYTES - (part.stat().st_size if part.exists() else 0)
+    need = r["bytes"] - (part.stat().st_size if part.exists() else 0)
     free = shutil.disk_usage(final.parent).free
     if need > free:
         raise MediaError(f"{need / 1e9:.1f} GB more is needed in {final.parent}, {free / 1e9:.1f} GB is free",
                          events.PREFLIGHT)
     if need:
-        events.CURRENT.info(STEP, f"Downloading macOS {VERSION} ({BUILD}), {need / 1e9:.1f} GB to go. "
+        events.CURRENT.info(STEP, f"Downloading macOS {r['version']} ({r['bytes']}), {need / 1e9:.1f} GB to go. "
                             "Interrupting is safe; the next run resumes.")
-        fetch(IPSW_URL, part, IPSW_BYTES, "Downloading the IPSW")
-    if part.stat().st_size != IPSW_BYTES or not verified(part, IPSW_DIGEST, "IPSW"):
+        fetch(r["url"], part, r["bytes"], "Downloading the IPSW")
+    if part.stat().st_size != r["bytes"] or not verified(part, r["digest"], "IPSW"):
         raise MediaError(f"{part} does not match the pinned SHA-256. Delete it and run again")
-    publish(part, final, IPSW_DIGEST)
+    publish(part, final, r["digest"])
     return final
 
 
-def manifest_identity(archive: zipfile.ZipFile) -> dict:
+def manifest_identity(archive: zipfile.ZipFile, release: dict | None = None) -> dict:
+    r = release or RELEASES[BUILD]
     data = archive.read("BuildManifest.plist")
-    if hashlib.sha256(data).hexdigest() != MANIFEST_SHA256:
-        raise MediaError("BuildManifest.plist does not match the pinned 26B131 manifest")
+    if hashlib.sha256(data).hexdigest() != r["manifest"]:
+        raise MediaError(f"BuildManifest.plist does not match the pinned {r['version']} manifest")
     found = [i["Manifest"] for i in plistlib.loads(data)["BuildIdentities"]
              if (i["Info"]["DeviceClass"], i["Info"]["Variant"]) == IDENTITY]
     if len(found) != 1:
@@ -381,22 +412,28 @@ def decrypt(src, total: int, key: bytes, out, label: str) -> str:
     return "sha256:" + plain.hexdigest()
 
 
-def extract_images(ipsw: Path, images: Path) -> dict:
+def extract_images(ipsw: Path, images: Path, release: dict | None = None) -> dict:
     """Write the OS, SystemOS and AppOS images into images/; returns {name: digest}."""
+    r = release or RELEASES[BUILD]
     images.mkdir(parents=True, exist_ok=True)
     result = {}
     with zipfile.ZipFile(ipsw) as archive:
-        manifest = manifest_identity(archive)
-        for key, (name, pinned) in IMAGES.items():
+        manifest = manifest_identity(archive, r)
+        for key, (name, pinned) in r["images"].items():
             info = archive.getinfo(manifest[key]["Info"]["Path"])
-            want = pinned or "sha384:" + manifest[key]["Digest"].hex()
+            encrypted = name.endswith(".aea")
+            if pinned:
+                want = pinned
+            elif not encrypted:
+                want = "sha384:" + manifest[key]["Digest"].hex()
+            else:
+                want = None  # plaintext pin not known for this build; the AEA archive is authenticated
             out, part = images / name, images / (name + ".part")
             if pinned and verified(out, want, name):
                 result[name] = want
                 continue
-            if not pinned and out.is_file() and _stamp(out).is_file() and \
-                    json.loads(_stamp(out).read_text()) == _identity(out, want):
-                result[name] = want
+            if want is None and out.is_file() and _stamp(out).is_file():
+                result[name] = "recorded:" + json.loads(_stamp(out).read_text())["digest"]
                 continue
             free = shutil.disk_usage(images).free
             if free < info.file_size * 1.1:
@@ -411,11 +448,14 @@ def extract_images(ipsw: Path, images: Path) -> dict:
                 else:
                     with archive.open(info) as src:
                         got = digest_stream(src, info.file_size, f"Extracting {name}", "sha384", dst.write)
-            if got != want:
+            if want is not None and got != want:
                 part.unlink()
                 raise MediaError(f"{name} from the IPSW has digest {got}, expected {want}")
-            publish(part, out, want)
-            result[name] = want
+            publish(part, out, want or got)
+            if want is None:
+                print(f"[WARN] {name}: no plaintext digest pinned for macOS {r['version']}; "
+                      f"the AEA archive was authenticated, recorded {got}", flush=True)
+            result[name] = want or got
     return result
 
 

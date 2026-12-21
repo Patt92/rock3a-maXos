@@ -12,7 +12,8 @@ import sys
 import unittest
 loader = unittest.TestLoader()
 patterns = ('rock3a*', 'apple_usb', 'usb_boot', 'platform_fdt', 'kext_layout', 'pack_and_docs',
-            'quiesce_policy', 'dwc3_quirks', 'nvme_host_memory', 'nvme_smart_uc', 'pcie2_diag', 'eth_tx')
+            'quiesce_policy', 'dwc3_quirks', 'nvme_host_memory', 'nvme_smart_uc', 'pcie2_diag', 'eth_tx',
+            'kernel_builds')
 suite = unittest.TestSuite()
 for pattern in patterns:
     group = loader.discover(sys.argv[1], pattern=f'test_{pattern}.py')

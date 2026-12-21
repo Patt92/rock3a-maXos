@@ -78,6 +78,11 @@ class TestConfig(unittest.TestCase):
             image.load_config(self.write(os="27.4"))
         self.assertIn("nicht portiert", str(raised.exception))
 
+    def test_accepts_the_27_3_build(self) -> None:
+        ipsw = fake_ipsw(self.dir / "UniversalMac_27.3.ipsw", "27.3", "26C62")
+        cfg = image.load_config(self.write(os="27.3", ipsw=str(ipsw), log=False))
+        self.assertEqual(cfg["os"], "27.3")
+
     def test_password_in_a_world_readable_file_is_refused(self) -> None:
         account = {**self.cfg["account"], "password": "secret"}
         with self.assertRaisesRegex(image.ConfigError, "chmod 600"):

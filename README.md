@@ -27,4 +27,5 @@ Host checks: `bash scripts/check-rock3a.sh` (no Apple files, no board, no sudo).
 
 The [board notes](docs/ROCK3A.md) record NVMe root, Ethernet, USB keyboard/mouse, HDMI,
 the boot logo and CPU-rendered WindowServer passes on a manually configured 26B131 installation.
-That is not a test of a fresh installation or a successful login.
+That is not a test of a fresh installation or a successful login. macOS 27.3 (26C62) builds
+through the same host tools up to the BOOT files; it has not been started on the board.

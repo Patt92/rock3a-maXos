@@ -291,7 +291,9 @@ def imports(objects, archives=()):
     undefined in one and defined in none (nor in the archives the bundle links), minus linker-provided ones."""
     defined = symbols('--defined-only', [*objects, *archives])
     iokit = IMAGES['IOKit'][1]
-    mali = {n for n in symbols('--undefined-only', [a for a in archives if a == MALI]) if re.fullmatch(iokit, n)}
+    mali = set()
+    if any(a == MALI for a in archives):
+        mali = {n for n in symbols('--undefined-only', [MALI]) if re.fullmatch(iokit, n)}
     return (symbols('--undefined-only', objects) | mali) - defined - {'___dso_handle'}
 
 

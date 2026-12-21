@@ -10,7 +10,7 @@ Instead, `csr_active_config` is patched directly into the translated `vma2` (`26
 
 | Site | Kernelcache VA (`26B131`) | Original | Patched | Purpose |
 |---|---|---|---|---|
-| `csr_active_config` global | `0xFFFFFE000794A3F8` (`CSR_ACTIVE_CONFIG_VA`) | `0x00000000` | `<csr_config>` (default `0x1FF7`) | Sets the active `csr_config_t` bitmask read by `csr_check()` |
+| `csr_active_config` global (26B131; 26C62: `0xFFFFFE0007956858`) | `0xFFFFFE000794A3F8` (`CSR_ACTIVE_CONFIG_VA`) | `0x00000000` | `<csr_config>` (default `0x1FF7`) | Sets the active `csr_config_t` bitmask read by `csr_check()` |
 | `csr_bootstrap` zero-store | `0xFFFFFE000A84A814` (`CSR_BOOTSTRAP_ZERO_VA`) | `0xB903FA9F` (`str wzr, [x20, #0x3f8]`) | `0xD503201F` (`nop`) | Prevents `csr_bootstrap` from clearing `csr_active_config` when `/chosen/asmb/lp-sip0` is absent (PR #12) |
 
 Related APFS root-authentication patches live immediately after `patch_csr_config()` in `one_time_patches()` (`malum-xlate/inject_el1_shim.py`):

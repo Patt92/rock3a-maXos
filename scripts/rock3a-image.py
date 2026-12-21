@@ -31,7 +31,9 @@ KEXT = ROOT / "malum-kext"
 BOOT = ROOT / "images/boot"
 WORK = ROOT / "build/rock3a-image"
 ROOTFS = ROOT / "build/macos27-rootfs"
-LOG_TOKEN = b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n"  # 32 bytes, config/rock3a-malum.cmd checks the size
+# 32 bytes; config/rock3a-malum.cmd only checks the size. The second line pads 26C62 to 32 bytes.
+LOG_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n",
+              "26C62": b"ROCK3A-MALUM-26C62-BOOT-V2-LOG\n\n"}
 # Metal bundles to install and trust: the mfcpu build first, then the earlier CPU compositor one.
 BUNDLES = ("build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle",
            "build/rock3a-metal-bundle/MalumRock3aMetal.bundle")
@@ -92,7 +94,8 @@ def build_boot(cfg: dict) -> None:
     ROOTFS.mkdir(parents=True, exist_ok=True)
     env = toolchain_env()
     env.update(MALUM_WORK_DIR=str(work), MALUM_DOWNLOADS_DIR=str(WORK / "downloads"),
-               MALUM_ROOTFS_DIR=str(ROOTFS), MALUM_IPSW=str(path_of(cfg["ipsw"])))
+               MALUM_ROOTFS_DIR=str(ROOTFS), MALUM_IPSW=str(path_of(cfg["ipsw"])),
+               MALUM_BUILD=SUPPORTED[cfg["os"]])
     ipsw = path_of(cfg["ipsw"])
     extract = WORK / "downloads/DeviceTree.vma2macosap.bin"
     if (work / "vma2_raw.img").is_file() and extract.is_file() and list(ROOTFS.glob("*.trustcache")):
@@ -117,7 +120,7 @@ def build_boot(cfg: dict) -> None:
         pack.append("--rock3a-verbose")
     run(pack, env)
     if cfg["log"]:
-        (BOOT / "R3ID.TXT").write_bytes(LOG_TOKEN)
+        (BOOT / "R3ID.TXT").write_bytes(LOG_TOKENS[SUPPORTED[cfg["os"]]])
         run([sys.executable, XLATE / "rock3a_boot_files.py", "--kc", work / "vma2_arm64_e.img",
              "--kernel", kernel, "--dtb", path_of(cfg["dtb"]), "--out", BOOT], env)
     else:
@@ -163,7 +166,8 @@ def build_image(cfg: dict) -> None:
     out = path_of(cfg["out"])
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, XLATE / "build_nvme_image.py", "--board", "rock3a", "--rootfs-dir", ROOTFS,
-           "--boot-dir", BOOT, "--out", out, "--size", cfg["size"]]
+           "--boot-dir", BOOT, "--out", out, "--size", cfg["size"],
+           "--build", SUPPORTED[cfg["os"]]]
     # Only the existing --account path creates a user and marks Setup Assistant complete.
     if cfg["skip_setup"]:
         record, kcpassword = account_record(cfg, WORK / "image")

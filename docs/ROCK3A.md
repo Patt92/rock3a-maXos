@@ -1,10 +1,35 @@
 # Radxa ROCK 3A (RK3568) port
 
 > [!WARNING]
-> **Source port, not a hardware-verified release.** Driver tests use fake registers and synthetic
-> kernel symbols. They prove neither electrical setup nor a successful boot. Keep a known-good
-> boot medium and use a spare SSD with no important data: the storage driver can write.
-> The [upstream security limitations](../README.md#security) also apply.
+> **Experimental port.** It boots and runs on one ROCK 3A (4 GB) in the configuration below. Other boards,
+> RAM sizes and firmware are untested. Keep a known-good boot medium and use an SSD with no important data:
+> the storage driver can write. The [upstream security limitations](../README.md#security) also apply.
+
+## Status (2026-12-21)
+
+Verified on the board (ROCK 3A, 4 GB, NVMe, U-Boot 2026.04 in SPI flash, macOS 27.2.1 `26B131`). Each item
+names its evidence; the dated sections further down are the chronological log behind it.
+
+| Area | State on hardware | Evidence |
+|---|---|---|
+| Boot | XNU reaches userspace from NVMe, 4 CPUs, stays up for hours (no watchdog in the live profile). | Runs 7–14 (2026-12-20), daily use since |
+| Ethernet | DHCP lease, SSH (root, key only); all deployments go over SSH. | `192.168.255.25` |
+| HDMI | 1920x1080, 60 Hz by default, 50 Hz with `rock3a_hdmi_hz=50` (VIC 31). Set up once at boot; no hotplug or EDID. | Monitor (run 8); PiKVM V3 at 50 Hz (2026-12-21) |
+| Display service | IOMobileFramebuffer for WindowServer, two-client swaps, RGBA16F desktop converted in the kernel. | Login window on screen, pointer moves |
+| Input | USB HID keyboard and mouse on the USB 3 host port; the OTG port in host mode with `rock3a_usb_otg=1`. | 2.4 GHz receiver; PiKVM USB gadget on OTG (2026-12-21) |
+| Login | Login window, password entry and login as `malum`. | User reports 2026-12-20/21 |
+| Metal | CPU back end (mfcpu) for WindowServer and apps; WindowServer passes on the Mali-G52 when the GPU path is on. | `GPU: … passes on the Mali-G52` lines; framebuffer dumps |
+| Mali-G52 | Power-up, MMU, compute and render jobs from WindowServer's own shaders (M1–M10). About a third of the glass and `fixed_frag_lph_cpf` passes still fail with 0x5b/0x51 and are drawn again on the CPU. | [Mali-G52](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) |
+| Login wallpaper | Full screen after the cached `Wallpaper.png` was created on the board. | PiKVM and framebuffer dump, 2026-12-21 |
+
+Not working or not checked: TSADC (`temp-`, `Rock3aCpuTempValid = No`), HDMI hotplug/EDID, USB SuperSpeed,
+the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, LEDs, 8 GB boards, macOS 27.3 on the board.
+
+Running configuration (2026-12-21): BOOT `build/rock3a-boot-mali51/BOOT-disk0s1.new.img` (`3b68b653…`, kernel
+`build/work-rock3a-gpufault`), Metal bundle `build/rock3a-metal-mali33` (`d7555e21…`), boot arguments
+`malum_rock3a=1 rock3a_bootfb=1 rock3a_present=1 rock3a_metal=1 rock3a_mfb=1 rock3a_mali=1 rock3a_hdmi_hz=50
+rock3a_usb_otg=1`. The GPU path is on only while `/private/tmp/malum_mali_on` exists (wiped at every boot);
+`/private/var/db/malum_mali_off` overrides it.
 
 ## What the ROCK 3A build contains
 
@@ -12,21 +37,22 @@
 |---|---|
 | U-Boot / EL2 | A55 affinity, UART2, 24 MHz check, firmware FDT and Group 1 GICv3 timer path. No XNU serial tty. |
 | NVMe | Polled PCIe3x2 on a link already trained by U-Boot. Checks power, clocks, reset, endpoint class and BAR0. Not a cold PCIe PHY initializer. |
-| Ethernet | [GMAC1](../malum-kext/rock3a/eth_dwmac_rk3568.cpp) in RGMII-ID mode with RTL8211F/VD at address 0. Polled BSD en0; DHCP and ping confirmed in run 12. SSH not tested. |
-| USB | [DWC3 host](../malum-kext/rock3a/xhci_host_rk3568.cpp) and shared xHCI HID and bulk-only mass storage after root selection. No EHCI/OHCI or UASP. |
-| HDMI | [VOP2 Smart0 → VP0 → DW-HDMI](../malum-kext/rock3a/display_rk3568.cpp), fixed 1080p60 boot framebuffer. No hotplug, audio, EDID mode selection or WindowServer display service. |
+| Ethernet | [GMAC1](../malum-kext/rock3a/eth_dwmac_rk3568.cpp) in RGMII-ID mode with RTL8211F/VD at address 0. Polled BSD en0 with DHCP and SSH. |
+| USB | [DWC3 host](../malum-kext/rock3a/xhci_host_rk3568.cpp) and shared xHCI HID and bulk-only mass storage after root selection, USB 2.0 speeds. The OTG controller only with `rock3a_usb_otg=1`. Live port state in `ioreg` (`UsbXhciN*`). No EHCI/OHCI or UASP. |
+| HDMI | [VOP2 Smart0 → VP0 → DW-HDMI](../malum-kext/rock3a/display_rk3568.cpp), 1080p60 or 1080p50 (`rock3a_hdmi_hz`). No hotplug, audio or EDID mode selection. |
+| Display service | [IOMobileFramebuffer](../malum-kext/rock3a/mfb_rk3568.cpp) (`rock3a_mfb=1`) for WindowServer, with the kernel's RGBA16F conversion. |
+| Metal | Plug-in with the [CPU shader back end](#cpu-shader-back-end-mfcpu) and the [Mali-G52 path](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) (`rock3a_metal=1`, `rock3a_mali=1`). |
 | Clock | [HYM8563](../malum-kext/rock3a/rtc_hym8563.cpp) at I2C5 address 0x51 via IORTC. No wake alarms. Invalid battery-backed dates use the existing time floor; this is not accurate wall time. |
-| Thermal | [Read-only TSADC](../malum-kext/rock3a/tsadc_rk3568.cpp), only when firmware already configured it. No thermal throttling, fan control or changes to hardware shutdown settings. |
+| Thermal | [Read-only TSADC](../malum-kext/rock3a/tsadc_rk3568.cpp), only when firmware already configured it (it does not on this board: `temp-`). No thermal throttling, fan control or changes to hardware shutdown settings. |
 | Halt/restart | The shared halt action requests GMAC and xHCI DMA stop and NVMe normal shutdown. Check logs for timeouts. |
 
-No Mali-G52 / Metal driver, Wi-Fi, Bluetooth, onboard audio or LED driver is included in this target.
+No Wi-Fi, Bluetooth, onboard audio or LED driver is included in this target.
 USB Bluetooth dongles (e.g. CSR `0a12:0001`) stay unused: the shared xHCI driver sets their
 configuration but binds no interface. `bluetoothd` (26B131) finds dongles only as `IOUSBHostDevice`
 nubs of Apple's USB stack (`bm3_usb`: class 0xE0/0xEF/0xFF, vendor 0x0a12 or 0x0a5c), which this
 target does not run, so it stays on the virtual `HIDShim` controller (`kern.hv_vmm_present=1`,
 transport PCIe). Its `Server.Coex` "ReTry Timer to ensure WiFi is up" lines every ~11 s come from the
 missing Wi-Fi, not from a dongle (same rate over every boot since 08:20, board log 2026-12-20).
-A visible boot console is not a macOS desktop.
 
 ## Local driver checks (Linux, no Git or Apple downloads needed)
 
@@ -1821,6 +1847,44 @@ Still open:
     ran on the Mali-G52. Undo: delete `/var/db/Wallpapers`.
   - Still open: a late in-place update of a layer's IOSurface is never redrawn in full here; on a Mac the
     hardware decoder finishes before the fence times out.
+
+## macOS 27.3 (26C62)
+
+The kernel-side toolchain supports 26C62 alongside 26B131. Everything version-specific lives in
+[`malum-xlate/kernel_builds.py`](../malum-xlate/kernel_builds.py); each entry carries the
+instruction expected at every site, so a mismatched kernel is refused instead of patched.
+
+Derivation (from the shipped kernelcache, no guessing):
+- `__TEXT_EXEC` 0xFB0000/0x28F8000 identifies the build; 26B131 uses 0xF94000/0x28D0000.
+- Exported and local symbols gave the anchors: `_corecrypto_kext_start` (+0x6c/0x41c/0x430),
+  `com_apple_driver_FairPlayIOKit::start` (+8), `_hw_crypt`, the `_aes_*` routines used by
+  `_hw_crypt`, `_IOFindBSDRoot` (the `bsd_init` call), and the per-kext Apple/GIC entry points.
+- Unexported sites were located by instruction neighbourhoods with PC-relative fields masked:
+  `sleh_synchronous` (hook, fallback and return blocks), `sleh_fiq`, `sleh_irq`,
+  `pe_fiq_init`, and the CSR bootstrap (`/chosen/asmb/lp-sip0` reference). The CSR global is the
+  ADRP target of the bootstrap's `str wzr` (`0x7956858` in 26C62).
+- The kext suite moved into free FairPlayIOKit cipher space after its live support functions
+  and around the EL1 shim: RO `0x8d29000` (0x57000), RX `0x8db5b90` (0x6f000),
+  RW `0xad8e270` (0x6000). FairPlay is still disabled through its start patch, so its cipher
+  bodies are dead; no live symbol starts inside these slots (host test).
+
+Host result for 26C62 (macOS 27.3 IPSW): 539,372 instructions translated (FIPS=3, FairPlay=1),
+the shim and 390 KPIs inject, the ROCK suite links with 67,705 B RO / 127,456 B RX / 9,552 B RW,
+and `malum_pack.py` emits a 78.87 MiB image from 10 TrustCaches (19,941 entries). The boot logo
+is the 26C62 `applelogo@2x~mac-USBc.im4p` (152x186, SHA-256 `0c927d54…`). The diagnostic BOOT
+profile uses the 32-byte token `ROCK3A-MALUM-26C62-BOOT-V2-LOG\n\n`.
+
+Deliberate behavior: for every supported build the image builder replaces
+`/usr/libexec/cc_fips_test` with `/usr/bin/true` and keeps the original as `cc_fips_test.orig`.
+The self-test hashes code pages that Malum translated, and launchd restarts when it fails, so the
+replacement is part of the port and not a limitation.
+
+Limitations:
+- Not started on the ROCK. Addresses are verified against the kernel bytes, not against hardware.
+- The macOS image step uses the 26C62 decrypted image names; plaintext digests for those images
+  are not pinned yet. The AEA archives are authenticated through the manifest and `/usr/bin/aea`,
+  and the computed digest is stamped for reruns.
+- Boot arguments, the board DeviceTree patch and the EL2 stub are unchanged.
 
 ## Not verified on hardware
 

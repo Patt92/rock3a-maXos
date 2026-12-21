@@ -1,5 +1,6 @@
 """scripts/rock3a-mlog.py against a simulated BOOT partition (no disk, no diskutil)."""
 import hashlib
+import json
 import plistlib
 import runpy
 import shutil
@@ -27,6 +28,7 @@ class TestMacTool(unittest.TestCase):
         shutil.copyfile(ROOT/'scripts/rock3a-logfix.py', self.pkg/'logfix.py')
         shutil.copyfile(ROOT/'scripts/rock3a-mlog-read.py', self.pkg/'reader.py')
         self.mod = runpy.run_path(str(ROOT/'scripts/rock3a-mlog.py'), init_globals={})
+        reader = runpy.run_path(str(ROOT/'scripts/rock3a-mlog-read.py'), init_globals={})
         lf = self.mod['LOGFIX']
         v2 = {'malum_rock3a.img': b'kernel v2', 'boot.scr': b'old scr', 'boot.cmd': b'old cmd',
               'rk3568-rock-3a.dtb': b'dtb', 'R3ID.TXT': lf['OLD'], 'INFO.TXT': b'info'}
@@ -39,8 +41,7 @@ class TestMacTool(unittest.TestCase):
         (self.root/'SHA256SUMS').write_bytes(fixed)
         (self.root/'cmdline.txt').write_text('root=PARTUUID='+GUID+'\n')
         files = {'NEW/malum_mlog.img': b'kernel mlog' * 100, 'NEW/boot.scr': b'new scr', 'NEW/boot.cmd': b'new cmd',
-                 'NEW/MLOGLAYOUT.JSON': (ROOT/'build/rock3a-boot-mlog/MLOGLAYOUT.JSON').read_bytes()
-                 if (ROOT/'build/rock3a-boot-mlog/MLOGLAYOUT.JSON').is_file() else b'{}',
+                 'NEW/MLOGLAYOUT.JSON': json.dumps(reader['DEFAULT_LAYOUT']).encode(),
                  'OLD/boot.scr': b'old scr', 'OLD/boot.cmd': b'old cmd'}
         for k, v in files.items():
             (self.pkg/k).write_bytes(v)

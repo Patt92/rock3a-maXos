@@ -30,6 +30,11 @@ import macos_account
 
 ROOTFS = Path(os.environ.get("MALUM_ROOTFS_DIR", "build/macos27-rootfs"))
 OS_DMG, SYSTEMOS_DMG, APPOS_DMG = "141-12228-174.dmg", "141-12293-176.dmg", "141-12233-179.dmg"
+# Decrypted image names per vma2 release (extract_os_images.py writes these).
+RELEASE_IMAGES = {
+    "26B131": (OS_DMG, SYSTEMOS_DMG, APPOS_DMG),
+    "26C62": ("141-78788-086.dmg", "141-78703-088.dmg", "141-78526-089.dmg"),
+}
 APFS_GROW_SRC = Path(__file__).with_name("apfs_grow.c")
 ISC_TYPE = "69646961-6700-11AA-AA11-00306543ECAC"
 ISC_BYTES = 2 << 30
@@ -344,6 +349,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-xart-role", action="store_true",
                     help="leave the xART role for a single-user pass on the Pi (the old flow)")
     ap.add_argument("--require-group", action="store_true", help="fail if System and Data can't be grouped")
+    ap.add_argument("--build", choices=sorted(RELEASE_IMAGES), default=os.environ.get("MALUM_BUILD", "26B131"),
+                    help="vma2 release whose decrypted images are in --rootfs-dir")
     ap.add_argument("--board", choices=sorted(BOOT_FILES), default="pi5",
                     help="boot files expected in --boot-dir: pi5 or rock3a (docs/ROCK3A.md)")
     ap.add_argument("--boot-dir", type=Path,
@@ -379,9 +386,10 @@ def main() -> None:
         sys.exit("--ntp-server must be a valid hostname or IPv4 address")
     if args.ip and args.ip.network.prefixlen == 32:
         sys.exit("--ip needs a prefix length, e.g. 10.0.2.250/24")
-    for name in (OS_DMG, SYSTEMOS_DMG, APPOS_DMG):
+    os_dmg, systemos_dmg, appos_dmg = RELEASE_IMAGES[args.build]
+    for name in (os_dmg, systemos_dmg, appos_dmg):
         if not (args.rootfs_dir / name).is_file():
-            sys.exit(f"missing {args.rootfs_dir / name}: run extract_ipsw.py --images --decrypt first")
+            sys.exit(f"missing {args.rootfs_dir / name}: run extract_os_images.py --ipsw <IPSW> first")
     if args.out.exists():
         sys.exit(f"{args.out} exists; remove it first")
     receipt = json.loads(args.receipt.read_text()) if args.receipt else None
@@ -394,7 +402,7 @@ def main() -> None:
     build_apfs_grow(grow, grow_xart)
     # Block-copy the OS image's container (sealed System volume intact) into an APFS partition of the
     # same size followed by free space, which resizeContainer then grows into.
-    os_ents = attach(args.rootfs_dir / OS_DMG, "-readonly", "-nomount")
+    os_ents = attach(args.rootfs_dir / os_dmg, "-readonly", "-nomount")
     try:
         src = apfs_partition(whole_disk(os_ents))
         src_bytes = plist("diskutil", "info", "-plist", src)["TotalSize"]
@@ -449,8 +457,8 @@ def main() -> None:
         run("cp", str(grow), str(sys_mnt / "usr/libexec/apfs_grow"))
         run("cp", str(grow_xart), str(sys_mnt / "usr/libexec/apfs_grow_xart"))
         preboot = mount(volume_with_role(c, "Preboot"))
-        copy_cryptex(args.rootfs_dir / SYSTEMOS_DMG, preboot / "Cryptexes/OS")
-        copy_cryptex(args.rootfs_dir / APPOS_DMG, preboot / "Cryptexes/App")
+        copy_cryptex(args.rootfs_dir / systemos_dmg, preboot / "Cryptexes/OS")
+        copy_cryptex(args.rootfs_dir / appos_dmg, preboot / "Cryptexes/App")
         grouped = group_system_data(grow, system)
         print(run("diskutil", "apfs", "list", cref), flush=True)
     finally:

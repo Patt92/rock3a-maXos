@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Static 1-to-1 same-PC ARMv8.3-A arm64e -> ARMv8.2-A Cortex-A76 translator
-for Apple macOS 27.2.1 (26B131) kernelcache.release.vma2 (little-endian ARM64, 16 KiB pages).
+for the Apple macOS 27.2.1 (26B131) and 27.3 (26C62) kernelcache.release.vma2 (little-endian ARM64, 16 KiB pages).
 
 Security note (AGENTS.md §4):
   Cortex-A76 lacks ARMv8.3-A FEAT_PAuth. Rewriting PAC*/AUT*/XPAC* to NOP/RET/BR/BLR
@@ -12,20 +12,20 @@ from __future__ import annotations
 import argparse
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 
-VMA2_VIRT_BASE = 0xFFFFFE0007004000
-VMA2_TEXT_EXEC_OFF = 0x00F94000
-VMA2_TEXT_EXEC_SIZE = 0x028D0000
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kernel_builds as kb
 
-CORECRYPTO_FIPS_PATCHES = (
-    (0xFFFFFE0009D25118, 0x35002040),
-    (0xFFFFFE0009D254C8, 0x35000280),
-    (0xFFFFFE0009D254DC, 0x35000200),
-)
-FAIRPLAY_START_VA = 0xFFFFFE0008C62A60
-FAIRPLAY_START_ORIG = 0xA9BE4FF4
+VMA2_VIRT_BASE = kb.VIRT_BASE
+_DEFAULT = kb.DEFAULT
+# Default-build aliases (tests and callers that do not pass a build).
+VMA2_TEXT_EXEC_OFF = _DEFAULT.text_exec_off
+VMA2_TEXT_EXEC_SIZE = _DEFAULT.text_exec_size
+CORECRYPTO_FIPS_PATCHES = _DEFAULT.fips
+FAIRPLAY_START_VA, FAIRPLAY_START_ORIG = _DEFAULT.fairplay
 
 
 def translate_insn(w: int) -> tuple[int, str | None]:
@@ -65,14 +65,25 @@ def translate_insn(w: int) -> tuple[int, str | None]:
 
 def translate_buffer(
     buf: bytearray,
-    text_exec_off: int = VMA2_TEXT_EXEC_OFF,
-    text_exec_sz: int = VMA2_TEXT_EXEC_SIZE,
+    text_exec_off: int | None = None,
+    text_exec_sz: int | None = None,
     apply_vma2_patches: bool = True,
+    build: "kb.KernelBuild | None" = None,
 ) -> dict[str, int]:
     """Translate ARM64e instructions in-place across [text_exec_off, text_exec_off + text_exec_sz).
 
     Validates offset/size alignment and buffer bounds before mutating anything.
     """
+    if build is None and (text_exec_off is None or text_exec_sz is None or apply_vma2_patches):
+        try:
+            build = kb.detect(bytes(buf))
+        except ValueError:
+            if text_exec_off is None or text_exec_sz is None:
+                raise
+    if text_exec_off is None:
+        text_exec_off = (build or _DEFAULT).text_exec_off
+    if text_exec_sz is None:
+        text_exec_sz = (build or _DEFAULT).text_exec_size
     if text_exec_off < 0 or text_exec_sz < 0:
         raise ValueError("text_exec offset and size must be non-negative")
     if (text_exec_off & 3) != 0 or (text_exec_sz & 3) != 0:
@@ -95,16 +106,27 @@ def translate_buffer(
         view.release()
 
     if apply_vma2_patches:
-        for va, exp in CORECRYPTO_FIPS_PATCHES:
+        if build is None:
+            raise ValueError("cannot identify the kernelcache build; pass build= or --build")
+        for va, exp in build.fips:
             off_p = va - VMA2_VIRT_BASE
-            if 0 <= off_p <= len(buf) - 4 and struct.unpack_from("<I", buf, off_p)[0] == exp:
-                struct.pack_into("<I", buf, off_p, 0xD503201F)
-                counts["fips"] += 1
+            if not 0 <= off_p <= len(buf) - 4:
+                raise ValueError(f"FIPS site {va:#x} is outside the kernelcache")
+            got = struct.unpack_from("<I", buf, off_p)[0]
+            if got != exp:
+                raise ValueError(f"FIPS site {va:#x}: {got:#010x} != {exp:#010x} (wrong build?)")
+            struct.pack_into("<I", buf, off_p, 0xD503201F)
+            counts["fips"] += 1
 
-        fp_off = FAIRPLAY_START_VA - VMA2_VIRT_BASE
-        if 0 <= fp_off <= len(buf) - 8 and struct.unpack_from("<I", buf, fp_off)[0] == FAIRPLAY_START_ORIG:
-            struct.pack_into("<II", buf, fp_off, 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
-            counts["fairplay"] += 1
+        va, exp = build.fairplay
+        fp_off = va - VMA2_VIRT_BASE
+        if not 0 <= fp_off <= len(buf) - 8:
+            raise ValueError(f"FairPlay site {va:#x} is outside the kernelcache")
+        got = struct.unpack_from("<I", buf, fp_off)[0]
+        if got != exp or struct.unpack_from("<I", buf, fp_off + 4)[0] != 0xA9017BFD:
+            raise ValueError(f"FairPlay site {va:#x}: unexpected prologue (wrong build?)")
+        struct.pack_into("<II", buf, fp_off, 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
+        counts["fairplay"] += 1
 
     return counts
 
@@ -114,8 +136,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Static ARM64e -> ARMv8.2-A translator for macOS 27.2.1 vma2")
     ap.add_argument("--in", dest="in_img", type=Path, default=work / "vma2_raw.img")
     ap.add_argument("--out", dest="out_img", type=Path, default=work / "vma2_arm64.img")
-    ap.add_argument("--text-exec-off", type=lambda s: int(s, 0), default=VMA2_TEXT_EXEC_OFF)
-    ap.add_argument("--text-exec-size", type=lambda s: int(s, 0), default=VMA2_TEXT_EXEC_SIZE)
+    ap.add_argument("--build", choices=sorted(kb.BUILDS), default=os.environ.get("MALUM_BUILD"),
+                    help="vma2 kernelcache build (default: detect from --in)")
+    ap.add_argument("--text-exec-off", type=lambda s: int(s, 0), default=None,
+                    help="override the build's __TEXT_EXEC file offset")
+    ap.add_argument("--text-exec-size", type=lambda s: int(s, 0), default=None,
+                    help="override the build's __TEXT_EXEC size")
     ap.add_argument("--no-vma2-patches", action="store_true", help="Skip corecrypto FIPS and FairPlayIOKit patches")
     args = ap.parse_args()
 
@@ -124,7 +150,10 @@ def main() -> None:
 
     t0 = time.time()
     buf = bytearray(args.in_img.read_bytes())
-    counts = translate_buffer(buf, args.text_exec_off, args.text_exec_size, not args.no_vma2_patches)
+    build = kb.BUILDS[args.build] if args.build else None
+    if build is None and (not args.no_vma2_patches or args.text_exec_off is None or args.text_exec_size is None):
+        build = kb.detect(bytes(buf))
+    counts = translate_buffer(buf, args.text_exec_off, args.text_exec_size, not args.no_vma2_patches, build)
 
     args.out_img.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = args.out_img.with_suffix(args.out_img.suffix + ".tmp")
@@ -136,7 +165,7 @@ def main() -> None:
     print(
         f"  RET={counts['ret']:,} ERET={counts['eret']:,} BR={counts['br']:,} BLR={counts['blr']:,} "
         f"NOP(PAC/AUT/XPAC)={counts['nop']:,} PACGA={counts['pacga']:,} SB/TLBI/SYS={counts['sb']:,} "
-        f"FIPS={counts['fips']} FairPlay={counts['fairplay']}"
+        f"FIPS={counts['fips']} FairPlay={counts['fairplay']} build={build.build if build else 'custom range'}"
     )
 
 

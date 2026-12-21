@@ -1,13 +1,16 @@
 # ROCK 3A · Profil einrichten und Logs abrufen
 
-**Stand: macOS 27.2.1 (26B131).** Profil und Logabruf lassen sich
+**Stand: macOS 27.2.1 (26B131) und 27.3 (26C62).** Jede der beiden Kernelversionen wird am
+`__TEXT_EXEC`-Layout erkannt; alle Patchstellen sind mit ihrem erwarteten Befehl hinterlegt, ein
+falscher Kernel wird abgelehnt statt verändert. Der 27.3-Pfad ist auf dem Host bis zu den
+BOOT-Dateien gebaut, aber **nicht auf dem ROCK gestartet**. Profil und Logabruf lassen sich
 unabhängig vom Image-Bau verwenden. Der Mac-Ablauf ist noch nicht durchgängig funktionsfähig.
 `check` ist **keine Freigabe zum Flashen**. Die Befehle unten schreiben nicht auf die NVMe.
 
 ## 1. Profil anlegen
 
 Im Projektordner mit Python 3.10 oder neuer. Für die Vorprüfung die eigene
-`UniversalMac_27.2.1_26B131_Restore.ipsw` in
+`UniversalMac_27.2.1_26B131_Restore.ipsw` oder `UniversalMac_27.3_26C62_Restore.ipsw` in
 `downloads/` legen. Liegt dort genau eine
 IPSW, schlägt der Assistent sie beim ersten Mal vor. Ein Profil lässt sich auch vorab anlegen.
 
@@ -22,7 +25,7 @@ z. B. `./rock3a-image --config config/labor.local.json configure` verwenden.
 
 | Einstellung | Verhalten |
 |---|---|
-| `os`, `ipsw` | `27.2.1` (26B131); muss zur IPSW passen. |
+| `os`, `ipsw` | `27.2.1` (26B131) oder `27.3` (26C62); muss zur IPSW passen. |
 | `verbose`, `graphics.present_test` | Textkonsole und die drei RGB-Kästchen mit Pfeil sind standardmäßig aus. |
 | `log` | Standard aus. **Diagnoseboot**, kein Logabruf: kann das Board per Watchdog neu starten und danach abschalten. Benötigt die passende `rk3568-rock-3a.dtb`. Aktuell kein vollständiges Diagnose-Image, siehe unten. |
 | `fetch_logs` | Standard aus. Erlaubt nur den **manuellen SSH-Abruf** von diesem Rechner. Keine automatische Verbindung. |
@@ -96,3 +99,27 @@ letzten maximal 1 MiB pro verfügbarer Grafik-Logdatei unter `/private/tmp/`, ke
 Jeder erfolgreiche Abruf erzeugt einen eigenen privaten Ordner in `logs/`. Diese Daten bleiben lokal;
 vor dem Teilen auf persönliche Inhalte prüfen. Keine Dateien gefunden oder Abruf fehlgeschlagen: Fehlermeldung
 statt eines leeren Ergebnisordners.
+
+## macOS 27.3 (26C62)
+
+Profil, Übersetzer, EL1-Shim, Treiberinjektion, Packer und BOOT-Dateien unterstützen 27.3:
+
+- **Erkennung:** Der Build wird aus `__TEXT_EXEC` (0xFB0000/0x28F8000) bestimmt. Die Werkzeuge
+  lesen ihre Adressen aus [kernel_builds.py](malum-xlate/kernel_builds.py) und prüfen die dort
+  erwartete Anweisung, bevor sie patchen.
+- **Kernel-Patches:** dieselben Integritäts- und Bring-up-Patches wie 26B131: corecrypto-FIPS-HMAC
+  (3 Stellen), FairPlayIOKit::start, SIP/CSR, APFS, AppleImage4, AppleKeyStore/xART, GICv2/GICv3
+  und der Treiberhook.
+- **Host-Ergebnis:** 539.372 Befehle übersetzt, FIPS=3, FairPlay=1; BOOT-Image 78,87 MiB aus 10
+  TrustCaches (19.941 Einträge). Die Treiber liegen in freien FairPlay-Cipher-Bereichen:
+  RO `0x8d29000`, RX `0x8db5b90`, RW `0xad8e270`.
+- **FIPS-Selbsttest (gewollt):** Der Image-Builder ersetzt `/usr/libexec/cc_fips_test` wie bei
+  26B131 durch `/usr/bin/true` und lässt das Original als `cc_fips_test.orig` liegen. Das ist
+  fester Bestandteil der Portierung, keine Einschränkung: Der Selbsttest prüft die von Malum
+  veränderten Codebytes; unverändert würde launchd nach ihm neu starten.
+- **Nicht getestet:** Start auf dem ROCK, HDMI, Login.
+- **Mac-Image:** `build_nvme_image.py --build 26C62` nutzt die 27.3-Imagedateien. Für die
+  entschlüsselten Images fehlen noch Klartext-Pins; die AEA-Dateien werden über Manifest und
+  `/usr/bin/aea` geprüft, das Ergebnis protokolliert und gestempelt.
+
+Details: [docs/ROCK3A.md](docs/ROCK3A.md#macos-273-26c62).

@@ -17,18 +17,31 @@ from __future__ import annotations
 import argparse
 import os
 import struct
+import sys
 import subprocess
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kernel_builds as kb
+
 SRC = Path(__file__).resolve().parent
 
-VIRT_BASE = 0xFFFFFE0007004000
+VIRT_BASE = kb.VIRT_BASE
+_DEFAULT = kb.DEFAULT
+BUILD = _DEFAULT
+
+
+def _build(build: "kb.KernelBuild | None") -> "kb.KernelBuild":
+    return build or BUILD
+
+
 SHIM_VA = 0xFFFFFE0008D80000
-SHIM_REGION = 0x8000  # 32 KiB inside FairPlayIOKit dead cipher body; pi5 kext RX starts right after
-HOOK_VA = 0xFFFFFE000A0A450C  # sleh_synchronous, ESR_EC == 0 callout (10 instruction slots)
+SHIM_REGION = 0x8000  # 32 KiB inside FairPlayIOKit dead cipher body; kext RX starts right after
+# Default-build aliases (tests and callers that do not pass a build).
+HOOK_VA = _DEFAULT.shim.hook  # sleh_synchronous, ESR_EC == 0 callout (10 instruction slots)
 HOOK_SLOTS = 10
-RET_OK_VA = 0xFFFFFE000A0A4C7C
-FALL_VA = 0xFFFFFE000A0A4534
+RET_OK_VA = _DEFAULT.shim.ret_ok
+FALL_VA = _DEFAULT.shim.fall
 TRAMP_STRIDE = 32
 TRAMP_COUNT = 4  # pe_fiq_init, sleh_fiq IAR0, sleh_fiq EOIR0, sleh_irq
 
@@ -37,17 +50,17 @@ SS_FAR_OFF = 0x118
 SS_ESR_OFF = 0x120
 
 # Hook sites: (site VA, original instruction, kind)
-PE_VA, PE_ORIG = 0xFFFFFE000A7F7B24, 0xD53800A8  # pe_fiq_init: mrs x8, mpidr_el1
-IAR_VA, IAR_ORIG = 0xFFFFFE000A0A81B0, 0xD538C814  # sleh_fiq: mrs x20, icc_iar0_el1
-EOIR_VA, EOIR_ORIG = 0xFFFFFE000A0A81D0, 0xD518C834  # sleh_fiq: msr icc_eoir0_el1, x20
-IRQ_VA, IRQ_ORIG = 0xFFFFFE000A0A7E38, 0xD0005EA8  # sleh_irq
-INIT_DIST_VA = 0xFFFFFE0007FB06CC  # AppleARMGICv2::initSharedInterface + 4
-INIT_CPU_VA = 0xFFFFFE0007FB0730  # AppleARMGICv2::initBankedInterface + 4
+PE_VA, PE_ORIG = _DEFAULT.shim.pe, _DEFAULT.shim.pe_orig  # pe_fiq_init: mrs x8, mpidr_el1
+IAR_VA, IAR_ORIG = _DEFAULT.shim.iar, _DEFAULT.shim.iar_orig  # sleh_fiq: mrs x20, icc_iar0_el1
+EOIR_VA, EOIR_ORIG = _DEFAULT.shim.eoir, _DEFAULT.shim.eoir_orig  # sleh_fiq: msr icc_eoir0_el1, x20
+IRQ_VA, IRQ_ORIG = _DEFAULT.shim.irq, _DEFAULT.shim.irq_orig  # sleh_irq
+INIT_DIST_VA = _DEFAULT.shim.init_dist  # AppleARMGICv2::initSharedInterface + 4
+INIT_CPU_VA = _DEFAULT.shim.init_cpu  # AppleARMGICv2::initBankedInterface + 4
 
 # XNU SIP (csr_active_config, bsd/sys/csr.h) addresses in vma2 26B131
-CSR_ACTIVE_CONFIG_VA = 0xFFFFFE000794A3F8
-CSR_BOOTSTRAP_ZERO_VA = 0xFFFFFE000A84A814
-CSR_BOOTSTRAP_ZERO_ORIG = 0xB903FA9F  # str wzr, [x20, #0x3f8]
+CSR_ACTIVE_CONFIG_VA = _DEFAULT.csr_config
+CSR_BOOTSTRAP_ZERO_VA = _DEFAULT.csr_zero
+CSR_BOOTSTRAP_ZERO_ORIG = _DEFAULT.csr_zero_expect  # str wzr, [x20, #page offset]
 NOP_INSN = 0xD503201F
 
 CSR_ALLOW_UNTRUSTED_KEXTS = 1 << 0              # 0x0001
@@ -101,7 +114,7 @@ BOARD_SHIM_FLAGS = {
 
 # AppleARMGICv3 per-CPU interface init (26B131): Group 0 writes that Non-secure EL1 must not make
 # when EL3 owns Group 0 (msr ICC_BPR0_EL1, xzr / msr ICC_IGRPEN0_EL1, x8).
-GICV3_GROUP0_WRITES = ((0xFFFFFE0007FAFFAC, 0xD518C87F), (0xFFFFFE0007FAFFCC, 0xD518CCC8))
+GICV3_GROUP0_WRITES = _DEFAULT.gicv3_group0
 
 
 # LowResetVectorBase (26B131) finds a waking core's cpu_data by comparing MPIDR Aff0 with
@@ -109,11 +122,12 @@ GICV3_GROUP0_WRITES = ((0xFFFFFE0007FAFFAC, 0xD518C87F), (0xFFFFFE0007FAFFCC, 0x
 # matches (GICv3 SGI routing needs it). Aff0 is 0 on every core, so each secondary took CPU 0's
 # cpu_data and stacks and corrupted CPU 0 (run 6: "panic(cpu 0)" at pc = a kprintf format string).
 # The rock3a mask keeps Aff1 instead: and x0, x15, #0xff -> and x0, x15, #0xff00.
-RESET_VECTOR_CPU_MASK = (0xFFFFFE0009ED0414, 0x92401DE0, 0x92781DE0)
+RESET_VECTOR_CPU_MASK = _DEFAULT.reset_vector
 
 
-def patch_gicv3_ns_only(kc: bytearray, allow_already_patched: bool) -> None:
-    for va, orig, new in (*((va, orig, NOP_INSN) for va, orig in GICV3_GROUP0_WRITES), RESET_VECTOR_CPU_MASK):
+def patch_gicv3_ns_only(kc: bytearray, allow_already_patched: bool, build=None) -> None:
+    b = _build(build)
+    for va, orig, new in (*((va, orig, NOP_INSN) for va, orig in b.gicv3_group0), b.reset_vector):
         got = rd32(kc, va)
         if got == orig:
             wr32(kc, va, new)
@@ -214,27 +228,30 @@ SECTIONS {{
     return shim, syms
 
 
-def hook_block(syms: dict[str, int]) -> list[int]:
+def hook_block(syms: dict[str, int], build=None) -> list[int]:
     """sleh_synchronous EC=0 callout: 0 -> return to EL0, 2 -> dispatch the data abort that the
     shim wrote into the saved state (reload esr/far into w20/x21, which the FALL_VA path uses),
     anything else -> normal EC=0 handling."""
-    va = HOOK_VA
+    b = _build(build)
+    va = b.shim.hook
     return [
         0xAA1303E0,  # mov x0, x19            (saved state)
         0x2A1403E1,  # mov w1, w20            (esr)
         enc_bl(va + 8, syms["ravyn_arm64e_el1_shim"]),
-        enc_cbz_w0(va + 12, RET_OK_VA),
+        enc_cbz_w0(va + 12, b.shim.ret_ok),
         0x7100081F,  # cmp w0, #2
-        enc_bne(va + 20, FALL_VA),
+        enc_bne(va + 20, b.shim.fall),
         0xB9400000 | ((SS_ESR_OFF // 4) << 10) | (19 << 5) | 20,  # ldr w20, [x19, #esr]
         0xF9400000 | ((SS_FAR_OFF // 8) << 10) | (19 << 5) | 21,  # ldr x21, [x19, #far]
-        enc_b(va + 32, FALL_VA),
+        enc_b(va + 32, b.shim.fall),
         0xD503201F,  # nop (unused slot)
     ]
 
 
-def install(kc: bytearray, shim: bytes, syms: dict[str, int]) -> None:
+def install(kc: bytearray, shim: bytes, syms: dict[str, int], build=None) -> None:
     """Write shim, trampolines and the seven redirections. Callers verify site state first."""
+    b = _build(build)
+    sh = b.shim
     kc[off(SHIM_VA):off(SHIM_VA) + len(shim)] = shim
     tramp = (SHIM_VA + len(shim) + 63) & ~63
     pe_t, iar_t, eoir_t, irq_t = (tramp + i * TRAMP_STRIDE for i in range(TRAMP_COUNT))
@@ -242,9 +259,9 @@ def install(kc: bytearray, shim: bytes, syms: dict[str, int]) -> None:
         pe_t: [
             enc_bl(pe_t, syms["ravyn_gicv2_pe_fiq_init"]),
             enc_cbz_w0(pe_t + 4, pe_t + 12),  # GICv3 (0): run original instruction
-            enc_b(pe_t + 8, 0xFFFFFE000A7F7C88),  # GICv2: pe_fiq_init epilogue
+            enc_b(pe_t + 8, sh.pe_epilogue),  # GICv2: pe_fiq_init epilogue
             PE_ORIG,
-            enc_b(pe_t + 16, PE_VA + 4),
+            enc_b(pe_t + 16, sh.pe + 4),
         ],
         iar_t: [
             0xF81F0FFE,  # str x30, [sp, #-16]!
@@ -263,42 +280,44 @@ def install(kc: bytearray, shim: bytes, syms: dict[str, int]) -> None:
         irq_t: [
             enc_bl(irq_t, syms["ravyn_gicv2_sleh_irq_hook"]),
             0xB4000040,  # cbz x0, +8 -> already handled
-            enc_b(irq_t + 8, 0xFFFFFE000A0A7E40),  # handleInterrupt (x0 = interrupt controller)
-            enc_b(irq_t + 12, 0xFFFFFE000A0A7E64),  # handled in the hook
+            enc_b(irq_t + 8, sh.irq_handle),  # handleInterrupt (x0 = interrupt controller)
+            enc_b(irq_t + 12, sh.irq_done),  # handled in the hook
         ],
     }
     for base, code in trampolines.items():
         kc[off(base):off(base) + TRAMP_STRIDE] = b"\0" * TRAMP_STRIDE
         for i, insn in enumerate(code):
             wr32(kc, base + i * 4, insn)
-    wr32(kc, PE_VA, enc_b(PE_VA, pe_t))
-    wr32(kc, IAR_VA, enc_bl(IAR_VA, iar_t))
-    wr32(kc, EOIR_VA, enc_bl(EOIR_VA, eoir_t))
-    wr32(kc, IRQ_VA, enc_b(IRQ_VA, irq_t))
-    wr32(kc, INIT_DIST_VA, enc_b(INIT_DIST_VA, syms["ravyn_gicv2_init_dist"]))
-    wr32(kc, INIT_CPU_VA, enc_b(INIT_CPU_VA, syms["ravyn_gicv2_init_cpu"]))
-    for i, insn in enumerate(hook_block(syms)):
-        wr32(kc, HOOK_VA + i * 4, insn)
+    wr32(kc, sh.pe, enc_b(sh.pe, pe_t))
+    wr32(kc, sh.iar, enc_bl(sh.iar, iar_t))
+    wr32(kc, sh.eoir, enc_bl(sh.eoir, eoir_t))
+    wr32(kc, sh.irq, enc_b(sh.irq, irq_t))
+    wr32(kc, sh.init_dist, enc_b(sh.init_dist, syms["ravyn_gicv2_init_dist"]))
+    wr32(kc, sh.init_cpu, enc_b(sh.init_cpu, syms["ravyn_gicv2_init_cpu"]))
+    for i, insn in enumerate(hook_block(syms, b)):
+        wr32(kc, sh.hook + i * 4, insn)
 
 
-def check_fresh(kc: bytearray) -> None:
-    for va, exp in ((PE_VA, PE_ORIG), (IAR_VA, IAR_ORIG), (EOIR_VA, EOIR_ORIG), (IRQ_VA, IRQ_ORIG)):
+def check_fresh(kc: bytearray, build=None) -> None:
+    sh = _build(build).shim
+    for va, exp in ((sh.pe, sh.pe_orig), (sh.iar, sh.iar_orig), (sh.eoir, sh.eoir_orig), (sh.irq, sh.irq_orig)):
         got = rd32(kc, va)
         if got != exp:
             raise RuntimeError(f"unexpected original instruction at {va:#x}: {got:#010x} != {exp:#010x}")
 
 
-def check_injected(kc: bytearray) -> int:
+def check_injected(kc: bytearray, build=None) -> int:
+    sh = _build(build).shim
     """Verify every site branches into the shim region; return the end of the old trampolines."""
     lo, hi = SHIM_VA, SHIM_VA + SHIM_REGION
-    for va in (PE_VA, IAR_VA, EOIR_VA, IRQ_VA, INIT_DIST_VA, INIT_CPU_VA, HOOK_VA + 8):
+    for va in (sh.pe, sh.iar, sh.eoir, sh.irq, sh.init_dist, sh.init_cpu, sh.hook + 8):
         tgt = branch_target(va, rd32(kc, va))
         if tgt is None or not lo <= tgt < hi:
             raise RuntimeError(f"site {va:#x} does not branch into the shim region; refusing --reinject")
-    old_hook = [rd32(kc, HOOK_VA + i * 4) for i in range(HOOK_SLOTS)]
+    old_hook = [rd32(kc, sh.hook + i * 4) for i in range(HOOK_SLOTS)]
     if old_hook[0:2] != [0xAA1303E0, 0x2A1403E1]:
         raise RuntimeError("sleh_synchronous hook block is not a shim hook; refusing --reinject")
-    old_tramps = [branch_target(va, rd32(kc, va)) for va in (PE_VA, IAR_VA, EOIR_VA, IRQ_VA)]
+    old_tramps = [branch_target(va, rd32(kc, va)) for va in (sh.pe, sh.iar, sh.eoir, sh.irq)]
     if old_tramps != [old_tramps[0] + i * TRAMP_STRIDE for i in range(TRAMP_COUNT)]:
         raise RuntimeError(f"unexpected old trampoline layout {[hex(t) for t in old_tramps]}")
     return old_tramps[-1] + TRAMP_STRIDE
@@ -319,7 +338,7 @@ HALT_PSCI_BYTES = struct.pack(f"<{len(HALT_PSCI)}I", *HALT_PSCI)
 HALT_STRINGS = (b"MACH Reboot\n\0", b"CPU halted\n\0")
 
 
-TEXT_EXEC_OFF, TEXT_EXEC_SIZE = 0x00F94000, 0x028D0000  # malum_xlate.py VMA2_TEXT_EXEC_*
+TEXT_EXEC_OFF, TEXT_EXEC_SIZE = _DEFAULT.text_exec_off, _DEFAULT.text_exec_size
 
 
 def find_function_by_strings(kc: bytes, needles: tuple[bytes, ...],
@@ -408,7 +427,8 @@ HW_CRYPT_CALLS = {  # nop slot -> corecrypto AES-256 routine
 }
 
 
-def assemble_hw_crypt(work: Path) -> bytes:
+def assemble_hw_crypt(work: Path, build=None) -> bytes:
+    b = _build(build)
     obj, binf = work / "hw_crypt.o", work / "hw_crypt.bin"
     subprocess.run(["aarch64-linux-gnu-as", "-march=armv8.5-a", str(SRC / "hw_crypt.S"), "-o", str(obj)], check=True)
     subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", str(obj), str(binf)], check=True)
@@ -418,8 +438,8 @@ def assemble_hw_crypt(work: Path) -> bytes:
     code = bytearray(binf.read_bytes())
     if len(code) > HW_CRYPT_SIZE:
         raise RuntimeError(f"hw_crypt.S is {len(code)} B, max {HW_CRYPT_SIZE}")
-    for sym, target in HW_CRYPT_CALLS.items():
-        struct.pack_into("<I", code, syms[sym], enc_bl(HW_CRYPT_VA + syms[sym], target))
+    for sym, target in b.hw_crypt_calls:
+        struct.pack_into("<I", code, syms[sym], enc_bl(b.hw_crypt + syms[sym], target))
     return bytes(code) + b"\x1f\x20\x03\xd5" * ((HW_CRYPT_SIZE - len(code)) // 4)
 
 
@@ -479,30 +499,31 @@ def format_csr_flags(value: int) -> str:
     return ",".join(names)
 
 
-def read_csr_config(kc: bytes | bytearray) -> int:
+def read_csr_config(kc: bytes | bytearray, build=None) -> int:
     """Read the patched csr_active_config global from a vma2 kernelcache."""
-    return struct.unpack_from("<I", kc, off(CSR_ACTIVE_CONFIG_VA))[0]
+    return struct.unpack_from("<I", kc, off(_build(build).csr_config))[0]
 
 
-def patch_csr_config(kc: bytearray, csr_config: int, *, reinject: bool = False) -> None:
+def patch_csr_config(kc: bytearray, csr_config: int, *, reinject: bool = False, build=None) -> None:
     """Set csr_active_config and ensure csr_bootstrap does not zero it."""
     if not (0 <= csr_config <= 0xFFFFFFFF):
         raise ValueError(f"CSR value out of 32-bit range: {csr_config:#x}")
-    got = rd32(kc, CSR_BOOTSTRAP_ZERO_VA)
+    b = _build(build)
+    got = rd32(kc, b.csr_zero)
     if reinject:
         if got != NOP_INSN:
             raise RuntimeError(
-                f"unexpected instruction at csr_bootstrap {CSR_BOOTSTRAP_ZERO_VA:#x}: "
+                f"unexpected instruction at csr_bootstrap {b.csr_zero:#x}: "
                 f"{got:#010x} != {NOP_INSN:#010x} (expected prior NOP patch)"
             )
     else:
-        if got != CSR_BOOTSTRAP_ZERO_ORIG:
+        if got != b.csr_zero_expect:
             raise RuntimeError(
-                f"unexpected instruction at csr_bootstrap {CSR_BOOTSTRAP_ZERO_VA:#x}: "
-                f"{got:#010x} != {CSR_BOOTSTRAP_ZERO_ORIG:#010x}"
+                f"unexpected instruction at csr_bootstrap {b.csr_zero:#x}: "
+                f"{got:#010x} != {b.csr_zero_expect:#010x}"
             )
-        wr32(kc, CSR_BOOTSTRAP_ZERO_VA, NOP_INSN)
-    struct.pack_into("<I", kc, off(CSR_ACTIVE_CONFIG_VA), csr_config)
+        wr32(kc, b.csr_zero, NOP_INSN)
+    struct.pack_into("<I", kc, off(b.csr_config), csr_config)
 
 
 def one_time_patches(
@@ -510,59 +531,33 @@ def one_time_patches(
     halt_va: int,
     hw_crypt: bytes,
     csr_config: int = CSR_BASELINE,
+    build=None,
 ) -> None:
     """Boot patches applied once to a fresh kernelcache (not shim relocation)."""
-    def patch(va: int, expect: int, new_words: tuple[int, ...]) -> None:
-        got = rd32(kc, va)
-        if got != expect:
-            raise RuntimeError(f"unexpected instruction at {va:#x}: {got:#010x} != {expect:#010x}")
-        struct.pack_into(f"<{len(new_words)}I", kc, off(va), *new_words)
-
-    # Deferred IPIs on AppleARMGICv2: cbnz w2, panic -> nop (immediate SGI #1); cancelDeferredIPI -> ret
-    patch(0xFFFFFE0007FB0574, 0x35000242, (0xD503201F,))
-    wr32(kc, 0xFFFFFE0007FB1408, 0xD65F03C0)
-    # Standard ARM GICv2m MSI_TYPER (bit 31 clear) accepted by AppleVirtualPlatformPCIEMSIController
-    patch(0xFFFFFE0008AACA64, 0x36F80468, (0xD503201F,))
-    # IOPCIDevice::extendedFindPCICapability: always walk the real capability list
-    patch(0xFFFFFE000952D1B8, 0xB40002C9, (0x14000016,))
-    # SECURITY: SIP configuration (default csr_active_config = 0x1ff7; bit 3 / 0x8 stays off because
-    # debug=0x14e otherwise hangs boot), sealed-root hash authentication off, and the mandatory sealed
-    # root snapshot lookup skipped. csr_bootstrap zeroes csr_active_config before reading
-    # /chosen/asmb/lp-sip0 (absent here), so patch_csr_config NOPs that store as well.
-    patch_csr_config(kc, csr_config, reinject=False)
-    patch(0xFFFFFE0009BCC3EC, 0xD503237F, (0x52800000, 0xD65F03C0))
-    patch(0xFFFFFE0009BD431C, 0x360016C0, (0xD503201F,))
-    # __darwin_trap_ignition_get_blob: return ENOENT instead of waiting forever for an AVP/SEP blob
-    patch(0xFFFFFE000844C74C, 0xD503237F, (0x52800040, 0xD65F03C0))
-    # SECURITY: cs_validate_page accepts pages the shim rewrote in place (it would otherwise mark them
-    # tainted and fail with EBADMACHO). This also hides any other modification of those pages.
-    patch(0xFFFFFE000A52FE20, 0x340003C0, (0x1400001E,))
-    # waitQuiet timeouts shortened (di_root_ramfile_init -1 -> ~1 s, post-mountroot 30 s -> ~1 s)
-    patch(0xFFFFFE000A7BD7C0, 0x92800001, (0xD2A80001,))
-    patch(0xFFFFFE000A7E811C, 0xD2958001, (0xD2A80001, 0xD503201F, 0xD503201F))
-    # Skip blocking SecureRootName/xART callback and ARV rootvp check (ephemeral RestoreRamDisk)
-    patch(0xFFFFFE000A474EDC, 0x940D1D9F, (0xD503201F,))
-    patch(0xFFFFFE000A475128, 0x35004168, (0xD503201F,))
-    # AppleKeyStore::secureRoot -> false: late_init otherwise blocks holding the workloop, hanging every IOServiceOpen
-    patch(0xFFFFFE00089AE00C, 0xD503237F, (0x52800000, 0xD65F03C0))
-    # AppleVPKeyStore _avp_late_init: skip the unbounded wait for AppleVirtualPlatformSealedRegisters (no Pi equivalent)
-    patch(0xFFFFFE00089A86A8, 0xF0FF52A0, (enc_b(0xFFFFFE00089A86A8, 0xFFFFFE00089A878C),))
-    # AppleVPKeyStore _xart_{seed,seed_storage,seed_status,locker}_call: callPlatformFunction waitForFunction 1 -> 0
-    for va in (0xFFFFFE00089A8B48, 0xFFFFFE00089A8BDC, 0xFFFFFE00089A8C70, 0xFFFFFE00089A8D04):
-        patch(va, 0x52800022, (0x52800002,))
-    # SECURITY: AppleVirtualPlatformXART keeps xART seeds in memory only, with an all-zero derivation key:
-    # skip initialize_key, load and save, which wait forever for IOAESAccelerator and AppleNVMeEAN (absent
-    # on BCM2712) under the xART gate and hang every AppleKeyStore client
-    for va, expect in ((0xFFFFFE0008AAE410, 0x97FFFC78), (0xFFFFFE0008AAE428, 0x97FFFCD0),
-                       (0xFFFFFE0008AAE4C8, 0x97FFFD7D)):
-        patch(va, expect, (0xD503201F,))
-    # AppleImage4::start: skip kmod_expert_finalize, which waits forever for IOAESAccelerator under the expert
-    # lock, so AppleImage4 registers and IOKit can go quiet (InterfaceNamer otherwise times out after 240 s)
-    patch(0xFFFFFE000844379C, 0x94003509, (0xD503201F,))
+    b = _build(build)
+    for patch in b.boot_patches:
+        got = rd32(kc, patch.va)
+        if patch.expect is not None:
+            if patch.kind == "bl":
+                if got >> 26 != 0b100101:
+                    raise RuntimeError(f"{patch.label}: {got:#010x} at {patch.va:#x} is not a BL")
+            elif got != patch.expect:
+                raise RuntimeError(
+                    f"{patch.label}: unexpected instruction at {patch.va:#x}: "
+                    f"{got:#010x} != {patch.expect:#010x}"
+                )
+        words = (enc_b(patch.va, patch.va + patch.skip),) if patch.skip else patch.words
+        struct.pack_into(f"<{len(words)}I", kc, off(patch.va), *words)
+    # SIP configuration (csr_active_config + the bootstrap store that would zero it)
+    patch_csr_config(kc, csr_config, reinject=False, build=b)
     # SECURITY: AppleVPKeyStore _hw_crypt waits forever for IOAESAccelerator; replace it with software
     # AES keyed by a fixed UID baked into hw_crypt.S, so keybag protection is not device-unique
-    patch(HW_CRYPT_VA, 0xD503245F, struct.unpack(f"<{len(hw_crypt) // 4}I", hw_crypt))
-    patch(halt_va, 0xD503237F, HALT_PSCI)  # pacibsp
+    if rd32(kc, b.hw_crypt) != 0xD503245F:
+        raise RuntimeError(f"_hw_crypt at {b.hw_crypt:#x} does not start with bti c")
+    struct.pack_into(f"<{len(hw_crypt) // 4}I", kc, off(b.hw_crypt), *struct.unpack(f"<{len(hw_crypt) // 4}I", hw_crypt))
+    if rd32(kc, halt_va) != 0xD503237F:
+        raise RuntimeError(f"halt_all_cpus at {halt_va:#x} does not start with pacibsp")
+    struct.pack_into(f"<{len(HALT_PSCI)}I", kc, off(halt_va), *HALT_PSCI)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -571,6 +566,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kc-in", type=Path, default=work_default / "vma2_arm64.img")
     ap.add_argument("--kc-out", type=Path, default=work_default / "vma2_arm64_e.img")
     ap.add_argument("--work-dir", type=Path, default=work_default)
+    ap.add_argument("--build", choices=sorted(kb.BUILDS), default=os.environ.get("MALUM_BUILD"),
+                    help="vma2 kernelcache build (default: detect from --kc-in)")
     ap.add_argument("--board", choices=sorted(BOARD_SHIM_FLAGS), default="pi5",
                     help="interrupt-controller model: pi5 (GIC-400 / VMApple GICv3) or rock3a (RK3568 GICv3, "
                          "Group 1 Non-secure only)")
@@ -608,39 +605,43 @@ def main(argv: list[str] | None = None) -> None:
 
     shim, syms = compile_shim(args.work_dir, args.board)
     kc = bytearray(args.kc_in.read_bytes())
+    build = kb.BUILDS[args.build] if args.build else kb.detect(bytes(kc))
     if args.reinject:
-        old_end = check_injected(kc)
+        old_end = check_injected(kc, build)
         kc[off(SHIM_VA):off(old_end)] = b"\0" * (old_end - SHIM_VA)
-        install(kc, shim, syms)
-        halt_va, halt_patched = ensure_halt_psci(kc, allow_already_patched=True)
+        install(kc, shim, syms, build)
+        halt_va, halt_patched = ensure_halt_psci(kc, text_off=build.text_exec_off,
+                                                text_size=build.text_exec_size, allow_already_patched=True)
         print(f"[EL1-SHIM] halt_all_cpus @ {halt_va:#x}: {'patched' if halt_patched else 'already patched'} (PSCI)")
         if csr_override is not None:
-            patch_csr_config(kc, csr_override, reinject=True)
+            patch_csr_config(kc, csr_override, reinject=True, build=build)
         if args.board == "rock3a":
-            patch_gicv3_ns_only(kc, allow_already_patched=True)
+            patch_gicv3_ns_only(kc, allow_already_patched=True, build=build)
         elif (any(rd32(kc, va) == NOP_INSN for va, _ in GICV3_GROUP0_WRITES)
-              or rd32(kc, RESET_VECTOR_CPU_MASK[0]) == RESET_VECTOR_CPU_MASK[2]):
+              or rd32(kc, build.reset_vector[0]) == build.reset_vector[2]):
             raise RuntimeError("kernelcache was injected for rock3a; reinject with --board rock3a or start fresh")
-        active_csr = read_csr_config(kc)
+        active_csr = read_csr_config(kc, build)
     else:
         active_csr = CSR_BASELINE if csr_override is None else csr_override
-        check_fresh(kc)
-        install(kc, shim, syms)
+        check_fresh(kc, build)
+        install(kc, shim, syms, build)
         one_time_patches(
             kc,
-            find_function_by_strings(bytes(kc), HALT_STRINGS),
-            assemble_hw_crypt(args.work_dir),
+            find_function_by_strings(bytes(kc), HALT_STRINGS, text_off=build.text_exec_off,
+                                     text_size=build.text_exec_size),
+            assemble_hw_crypt(args.work_dir, build),
             csr_config=active_csr,
+            build=build,
         )
         if args.board == "rock3a":
-            patch_gicv3_ns_only(kc, allow_already_patched=False)
+            patch_gicv3_ns_only(kc, allow_already_patched=False, build=build)
 
     tmp = args.kc_out.with_name(args.kc_out.name + ".tmp")
     tmp.write_bytes(kc)
     os.replace(tmp, args.kc_out)
     tramp = (SHIM_VA + len(shim) + 63) & ~63
     print(f"[EL1-SHIM] {len(shim)} B @ {SHIM_VA:#x}, trampolines @ {tramp:#x}, "
-          f"board={args.board}, csr={active_csr:#x} ({format_csr_flags(active_csr)}), "
+          f"build={build.build}, board={args.board}, csr={active_csr:#x} ({format_csr_flags(active_csr)}), "
           f"{'reinjected' if args.reinject else 'injected'} -> {args.kc_out}")
 
 

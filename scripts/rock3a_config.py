@@ -21,8 +21,9 @@ import macos_account
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / 'config/rock3a-image.json'
 EXAMPLE = ROOT / 'config/rock3a-image.example.json'
+import kernel_builds as kb
 
-SUPPORTED = {"27.2.1": "26B131"}
+SUPPORTED = {b.version: b.build for b in kb.BUILDS.values()}
 
 
 class ConfigError(ValueError):

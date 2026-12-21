@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Extract the vma2 (VirtualMac2,1) boot inputs from a local macOS 27.2.1 (26B131) IPSW.
+"""Extract the vma2 (VirtualMac2,1) boot inputs from a local macOS 27.2.1 (26B131) or
+27.3 (26C62) IPSW; the build is detected from the kernelcache layout.
 
 Writes the kernelcache Mach-O and DeviceTree to the downloads directory, the kernelcache again as
 WORK/vma2_raw.img (the malum_xlate.py input), and the vma2 TrustCaches to the rootfs directory.
@@ -23,6 +24,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kernel_builds as kb
 from malum_xlate import VMA2_TEXT_EXEC_OFF, VMA2_TEXT_EXEC_SIZE, VMA2_VIRT_BASE
 
 DOWNLOADS = Path(os.environ.get("MALUM_DOWNLOADS_DIR", "build/downloads/macos27-27.2.1-26B131"))
@@ -135,7 +138,7 @@ def unwrap_im4p(data: bytes) -> bytes:
     return payload
 
 
-def check_flat_layout(macho: bytes) -> list[tuple[str, int, int, int]]:
+def check_flat_layout(macho: bytes, build: "kb.KernelBuild | None" = None) -> list[tuple[str, int, int, int]]:
     """Require the file layout the xlate/inject/pack tools assume: fileoff == vmaddr - VMA2_VIRT_BASE
     for every file-backed segment, and __TEXT_EXEC exactly where malum_xlate.py expects it."""
     if len(macho) < 32:
@@ -157,14 +160,16 @@ def check_flat_layout(macho: bytes) -> list[tuple[str, int, int, int]]:
             segs.append((name.rstrip(b"\0").decode("latin1"), vmaddr, fileoff, filesize))
         p += size
 
+    if build is None:
+        build = kb.detect(macho)
     for name, vmaddr, fileoff, filesize in segs:
-        if filesize and fileoff != vmaddr - VMA2_VIRT_BASE:
-            raise ValueError(f"segment {name}: fileoff {fileoff:#x} != vmaddr {vmaddr:#x} - VMA2_VIRT_BASE")
+        if filesize and fileoff != vmaddr - kb.VIRT_BASE:
+            raise ValueError(f"segment {name}: fileoff {fileoff:#x} != vmaddr {vmaddr:#x} - VIRT_BASE")
     text_exec = [(fo, fs) for name, _, fo, fs in segs if name == "__TEXT_EXEC"]
-    if text_exec != [(VMA2_TEXT_EXEC_OFF, VMA2_TEXT_EXEC_SIZE)]:
+    if text_exec != [(build.text_exec_off, build.text_exec_size)]:
         raise ValueError(
-            f"__TEXT_EXEC {text_exec} does not match malum_xlate.py "
-            f"({VMA2_TEXT_EXEC_OFF:#x}, {VMA2_TEXT_EXEC_SIZE:#x}); this is not the 26B131 vma2 kernelcache"
+            f"__TEXT_EXEC {text_exec} does not match the {build.build} layout "
+            f"({build.text_exec_off:#x}, {build.text_exec_size:#x})"
         )
     return segs
 
@@ -295,11 +300,12 @@ def main() -> None:
         kc_im4p = extract_member(ipsw, manifest_path(manifest, "KernelCache"),
                                  args.downloads_dir / "kernelcache.release.vma2")
         kc = unwrap_im4p(kc_im4p.read_bytes())
-        segs = check_flat_layout(kc)
+        build = kb.detect(kc)
+        segs = check_flat_layout(kc, build)
         write_atomic(args.downloads_dir / "kernelcache.release.vma2.macho", kc)
         write_atomic(args.work_dir / "vma2_raw.img", kc)
-        print(f"[KC] {len(kc):,} B Mach-O, {len(segs)} segments, __TEXT_EXEC at {VMA2_TEXT_EXEC_OFF:#x} "
-              f"-> {args.work_dir / 'vma2_raw.img'}", flush=True)
+        print(f"[KC] {len(kc):,} B Mach-O, {len(segs)} segments, macOS {build.version} ({build.build}), "
+              f"__TEXT_EXEC at {build.text_exec_off:#x} -> {args.work_dir / 'vma2_raw.img'}", flush=True)
 
         dt_member = manifest_path(manifest, "DeviceTree")
         dt_im4p = extract_member(ipsw, dt_member, args.downloads_dir / Path(dt_member).name)

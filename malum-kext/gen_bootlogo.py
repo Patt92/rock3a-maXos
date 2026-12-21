@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate <out_dir>/bootlogo_mask.h (ROCK 3A boot logo coverage mask) from the user's own IPSW.
 
-Input: Firmware/all_flash/applelogo@2x~mac-USBc.im4p of UniversalMac_27.2.1_26B131_Restore.ipsw,
-pinned by SHA-256. Nothing from Apple is stored in the repository; the header lives in the build
+Input: Firmware/all_flash/applelogo@2x~mac-USBc.im4p of the 26B131 or 26C62 IPSW,
+pinned per build by SHA-256. Nothing from Apple is stored in the repository; the header lives in the build
 directory only. --synthetic writes a placeholder disc for compile-only checks without an IPSW.
 
 Payload format, as observed in 26B131 (both applelogo files):
@@ -25,9 +25,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "malum-xlate"))
 from extract_ipsw import unwrap_im4p  # noqa: E402
+import kernel_builds as kb  # noqa: E402
 
-MEMBER = "Firmware/all_flash/applelogo@2x~mac-USBc.im4p"
-MEMBER_SHA256 = "ea667655f90bcfcea308d4f0d5b9169d019b66b7351c4984e611514ccd73e1f6"
+MEMBER = kb.DEFAULT.bootlogo_member
+MEMBER_SHA256 = kb.DEFAULT.bootlogo_sha256
 LOGO_SIZE = (152, 186)
 HEADER_SIZE = 0x40
 MAX_PIXELS = 512 * 512
@@ -92,12 +93,13 @@ def decode_iboot_grey(payload: bytes) -> tuple[int, int, bytes]:
     return width, height, bytes(coverage)
 
 
-def logo_from_ipsw(ipsw: Path) -> tuple[int, int, bytes]:
+def logo_from_ipsw(ipsw: Path, build: "kb.KernelBuild | None" = None) -> tuple[int, int, bytes]:
+    b = build or kb.DEFAULT
     with zipfile.ZipFile(ipsw) as z:
-        im4p = z.read(MEMBER)
+        im4p = z.read(b.bootlogo_member)
     digest = hashlib.sha256(im4p).hexdigest()
-    if digest != MEMBER_SHA256:
-        raise ValueError(f"{MEMBER}: SHA-256 {digest} is not the pinned 26B131 logo")
+    if digest != b.bootlogo_sha256:
+        raise ValueError(f"{b.bootlogo_member}: SHA-256 {digest} is not the pinned {b.build} logo")
     width, height, coverage = decode_iboot_grey(unwrap_im4p(im4p))
     if (width, height) != LOGO_SIZE:
         raise ValueError(f"logo is {width}x{height}, expected {LOGO_SIZE}")
@@ -126,16 +128,19 @@ def render_header(width: int, height: int, coverage: bytes, source: str) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--build", choices=sorted(kb.BUILDS), default=os.environ.get("MALUM_BUILD"),
+                    help="IPSW build whose logo is used (default: 26B131)")
     src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--ipsw", type=Path, help="UniversalMac_27.2.1_26B131_Restore.ipsw")
+    src.add_argument("--ipsw", type=Path, help="the UniversalMac 26B131/26C62 IPSW")
     src.add_argument("--synthetic", action="store_true", help="placeholder disc, compile checks only")
     args = ap.parse_args()
+    build = kb.BUILDS[args.build] if args.build else kb.DEFAULT
     if args.synthetic:
         width, height, coverage = synthetic_logo()
         source = "a synthetic placeholder (compile checks only)"
     else:
-        width, height, coverage = logo_from_ipsw(args.ipsw)
-        source = f"{MEMBER} (SHA-256 {MEMBER_SHA256[:16]}...)"
+        width, height, coverage = logo_from_ipsw(args.ipsw, build)
+        source = f"{build.bootlogo_member} ({build.build}, SHA-256 {build.bootlogo_sha256[:16]}...)"
     args.out_dir.mkdir(parents=True, exist_ok=True)
     out = args.out_dir / "bootlogo_mask.h"
     tmp = out.with_suffix(".h.tmp")
