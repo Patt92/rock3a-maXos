@@ -48,6 +48,24 @@ void records() {
     CHECK(decode(words, sizeof words, r) && !r.desktop && r.cursor_changed && !r.pointer.surface);
     words[0x98 / 4] = 0;
     CHECK(!decode(words, sizeof words, r));
+
+    // 26C62 (macOS 27.3): the first two records WindowServer submitted on the board, 0x40 bytes later.
+    uint32_t c62[record_bytes_26c62 / 4]{};
+    CHECK(record_shift(sizeof c62) == 0x40 / 4 && record_shift(record_bytes) == 0 && record_shift(0x700) < 0);
+    c62[0xd8 / 4] = 1;
+    c62[0xdc / 4] = 4;
+    c62[0xf4 / 4] = c62[0x154 / 4] = kWidth;
+    c62[0xf8 / 4] = c62[0x158 / 4] = kHeight;
+    c62[0x18c / 4] = 0x80000007u;  // desktop, cursor and layer 2, plus the new flag bit
+    c62[0x190 / 4] = 0x80000006u;  // cursor and layer 2 disabled
+    CHECK(decode(c62, sizeof c62, r) && r.ticket == 1 && r.desktop == 4 && r.cursor_changed && !r.pointer.surface);
+    c62[0xd8 / 4] = 2;
+    c62[0x18c / 4] = 1;
+    c62[0x190 / 4] = 0;
+    CHECK(decode(c62, sizeof c62, r) && r.ticket == 2 && r.desktop == 4 && !r.cursor_changed);
+    c62[0x18c / 4] = 5;  // layer 2 updated and visible: still outside the supported subset
+    CHECK(!decode(c62, sizeof c62, r));
+    CHECK(!decode(c62, record_bytes, r) || r.ticket != 2);
     Layout l{kWidth, kHeight, kStride, bytes, bytes, bgra, 4, 0};
     CHECK(l.valid(false) && !l.valid(true));
     auto bad = l;

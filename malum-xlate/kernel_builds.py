@@ -90,6 +90,10 @@ class KernelBuild:
     # EL2 stub (malum_el2.c, passed as -D by malum_pack.py): the kernel entry (LC_UNIXTHREAD pc) and
     # the data a secondary core reads before its MMU is on (ResetHandlerData, BootArgs, the bootstrap
     # page tables, cpu_ttep), which EL2 cleans to PoC before PSCI CPU_ON.
+    # IOMobileFramebufferLegacy caches the display width/height at this instance offset (the ROCK 3A
+    # framebuffer fills it in); mfb_site is one load of it, checked by verify().
+    mfb_cached_size: int = 0
+    mfb_site: tuple[int, int] = (0, 0)
     entry: int = 0
     reset_data: int = 0
     boot_args_kva: int = 0
@@ -165,6 +169,7 @@ B26B131 = KernelBuild(
     kext_rw=0xFFFFFE000AD1E000, kext_rw_max=0x6000,
     fairplay_text=(0xFFFFFE0008C5B0D0, 0xFFFFFE0008DF73F4),
     fairplay_data=(0xFFFFFE000AD18210, 0xFFFFFE000AD24328),
+    mfb_cached_size=0x1BF0, mfb_site=(0xFFFFFE00086AC5F8, 0xB95BF000),
     entry=0xFFFFFE0009ED0480, reset_data=0xFFFFFE0007890000, boot_args_kva=0xFFFFFE00078A4C40,
     boot_pt=0xFFFFFE00078A8000, cpu_ttep=0xFFFFFE0007930000,
 )
@@ -234,6 +239,9 @@ B26C62 = KernelBuild(
     # Entry from LC_UNIXTHREAD. The four data addresses come from the 26B131 ADRP+ADD/LDR sites that
     # load them (start.s +0x38000, arm_init/pmap +0x3b36c/+0x4320c), matched by masked instruction
     # sequences; every site of one object gave the same 26C62 target.
+    # The Legacy instance grew from <= 0x2000 to 0x23a0 bytes; every 26B131 access of +0x1bf0 that
+    # matches 26C62 code uses +0x21b0.
+    mfb_cached_size=0x21B0, mfb_site=(0xFFFFFE00086D18EC, 0xB961B000),
     entry=0xFFFFFE0009F08480, reset_data=0xFFFFFE000789C000, boot_args_kva=0xFFFFFE00078B0C48,
     boot_pt=0xFFFFFE00078B4000, cpu_ttep=0xFFFFFE000793C000,
 )
@@ -317,7 +325,8 @@ def verify(data: bytes, build: KernelBuild) -> list[str]:
     checks.append(("fairplay", *build.fairplay))
     s = build.shim
     checks += [("pe", s.pe, s.pe_orig), ("iar", s.iar, s.iar_orig), ("eoir", s.eoir, s.eoir_orig),
-               ("irq", s.irq, s.irq_orig), ("csr_zero", build.csr_zero, build.csr_zero_expect)]
+               ("irq", s.irq, s.irq_orig), ("csr_zero", build.csr_zero, build.csr_zero_expect),
+               ("mfb_cached_size", *build.mfb_site)]
     for label, va, exp in checks:
         try:
             got = word(data, va)

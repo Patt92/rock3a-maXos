@@ -48,7 +48,7 @@ std::map<std::string, uint64_t> nums;
 std::map<std::string, OSObject *> props;
 std::string node_name, log_text;
 unsigned registered, detached, restored, submitted, task_refs, ports_released, async_refs, rejected_submit,
-    locks_live, class_size = 0x1c00;
+    locks_live, class_size = 0x23a0; // 26C62's IOMobileFramebufferLegacy
 uint32_t uid = 88;
 int kext_error, ws_task, ws_other, finder;
 bool start_ok = true, close_during_submit, av_family = true;
@@ -224,9 +224,9 @@ int kpi_OSMetaClass_postModLoad(void *) {
 void kpi_OSMetaClass_ctor(OSMetaClass *, const char *name, const OSMetaClass *super, unsigned size) {
     const std::string n = name;
     if (n == "AppleCLCD2")
-        CHECK(super == &kpi_gMetaClass_IOMobileFramebufferLegacy && size == 0x2000);
+        CHECK(super == &kpi_gMetaClass_IOMobileFramebufferLegacy && size == 0x2800);
     else if (n == "MalumRock3aMobileFramebuffer")
-        CHECK(super && super != &kpi_gMetaClass_IOMobileFramebufferLegacy && size == 0x2000);
+        CHECK(super && super != &kpi_gMetaClass_IOMobileFramebufferLegacy && size == 0x2800);
     else
         CHECK(n.rfind("IOMobileFramebuffer", 0) == 0 && super == &kpi_gMetaClass_IOUserClient);
 }
@@ -357,7 +357,8 @@ void published() {
     CHECK(nums["CursorPlane"] == cursor::layer && nums["external"] == 1 && nums["primary"] == 0);
     CHECK(nums["DisplayID"] == 0xabc && nums["DisplayCount"] == 1);
     auto *base = reinterpret_cast<uint8_t *>(node);
-    CHECK(*reinterpret_cast<uint32_t *>(base + 0x1bf0) == 1920 && *reinterpret_cast<uint32_t *>(base + 0x1bf4) == 1080);
+    CHECK(*reinterpret_cast<uint32_t *>(base + MALUM_MFB_CACHED_SIZE) == 1920 &&
+          *reinterpret_cast<uint32_t *>(base + MALUM_MFB_CACHED_SIZE + 4) == 1080);
     CHECK(props["IOMFBNumLayers"]->dict["MaxNumLayers"]->number == 2);
     CHECK(props["IOMFBScalingLimits"]->dict["RGBLayer_MinScaleFraction"]->number == 1);
     CHECK(props["IOMFBMaxSrcPixels"]->dict["MaxSrcBufferWidth"]->number == 1920);
@@ -521,7 +522,7 @@ int main(int argc, char **argv) {
         kext_error = 5;
         failure("unavailable");
     } else if (mode == "too-large") {
-        class_size = 0x2001;
+        class_size = 0x2801;
         failure("unavailable");
     } else if (mode == "start-fails") {
         start_ok = false;

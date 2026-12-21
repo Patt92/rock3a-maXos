@@ -462,6 +462,8 @@ def main() -> None:
         "-Werror",
         f"-I{here}",
         f"-I{build}",
+        # Per-build instance offsets in Apple classes the suite fills in (kernel_builds.py).
+        f"-DMALUM_MFB_CACHED_SIZE={slots.mfb_cached_size:#x}u",
     ]
     shared = set(SOURCES) & set(ROCK3A_SOURCES)
     board_dir = here.parent / "old/malum-kext" if pi5 else here / "rock3a"

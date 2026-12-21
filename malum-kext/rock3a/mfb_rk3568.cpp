@@ -17,8 +17,14 @@ namespace ravyn::display::rock3a::mfb {
 namespace {
 using namespace present;
 using Dtor = void (*)(void *);
-constexpr uint32_t kInstance = 0x2000u;  // Pi value; Legacy caches width/height at +0x1bf0/+0x1bf4
-constexpr uint32_t kCachedSize = 0x1bf0u;
+// Room for IOMobileFramebufferLegacy (26B131 <= 0x2000, 26C62 0x23a0 bytes); start() checks the real size.
+constexpr uint32_t kInstance = 0x2800u;
+#ifndef MALUM_MFB_CACHED_SIZE
+#error "build with build_malum_kext.py: the Legacy width/height offset comes from kernel_builds.py"
+#endif
+// Legacy caches the display width/height here (26B131 +0x1bf0, 26C62 +0x21b0).
+constexpr uint32_t kCachedSize = MALUM_MFB_CACHED_SIZE;
+static_assert(kCachedSize + 8u <= kInstance, "cached size outside the instance");
 constexpr uint32_t client_bytes = 0x400u;
 constexpr uint32_t kGamma = 0xc0cu;
 constexpr uint32_t kTiming = modes::kTimingIdBase, kColor = modes::kColorIdBase;
@@ -196,10 +202,23 @@ void note_rejection(IOReturn rc, uint32_t size) noexcept {
         klog("[ROCK3A-MFB] swap not shown rc=0x%x size=0x%x (rejection %u)\n", static_cast<uint32_t>(rc), size, n);
 }
 
+// Diagnostics: the first two swap records of a size this decoder does not know, as words.
+void dump_record(const void *data, uint32_t size) noexcept {
+    static uint32_t dumps = 0u;
+    if (!data || present::record_shift(size) >= 0 || (reinterpret_cast<uintptr_t>(data) & 3u) ||
+        __atomic_add_fetch(&dumps, 1u, __ATOMIC_RELAXED) > 2u)
+        return;
+    const auto *w = static_cast<const uint32_t *>(data);
+    for (uint32_t o = 0; o + 32u <= size; o += 32u)
+        klog("[ROCK3A-MFB] rec %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", o, w[o / 4], w[o / 4 + 1],
+             w[o / 4 + 2], w[o / 4 + 3], w[o / 4 + 4], w[o / 4 + 5], w[o / 4 + 6], w[o / 4 + 7]);
+}
+
 // SwapSubmit. The ticket is claimed and completed even when the record is outside the supported
 // subset, like the Pi single-output path: WindowServer keeps running and the log shows why.
 IOReturn swap(void *self, Session &s, IOExternalMethodArguments &a) noexcept {
     if (!a.structureInput) return kIOReturnBadArgument;
+    dump_record(a.structureInput, a.structureInputSize);
     kpi_IOLockLock(s.lock);
     if (s.closed) {
         kpi_IOLockUnlock(s.lock);
@@ -212,8 +231,9 @@ IOReturn swap(void *self, Session &s, IOExternalMethodArguments &a) noexcept {
         note_refusal(task_owns, allowed);
         return kIOReturnNotPrivileged;
     }
-    const bool record = a.structureInputSize == record_bytes && !(reinterpret_cast<uintptr_t>(a.structureInput) & 3u);
-    const uint32_t ticket = record ? static_cast<const uint32_t *>(a.structureInput)[0x98 / 4] : s.swaps.issued;
+    const int shift = record_shift(a.structureInputSize);
+    const bool record = shift >= 0 && !(reinterpret_cast<uintptr_t>(a.structureInput) & 3u);
+    const uint32_t ticket = record ? static_cast<const uint32_t *>(a.structureInput)[shift + 0x98 / 4] : s.swaps.issued;
     if (!s.swaps.claim(ticket)) {
         kpi_IOLockUnlock(s.lock);
         return kIOReturnNotReady;
@@ -242,6 +262,19 @@ IOReturn swap(void *self, Session &s, IOExternalMethodArguments &a) noexcept {
     if (rc != kIOReturnSuccess) note_rejection(rc, a.structureInputSize);
     if (closed) retire(self);
     return kIOReturnSuccess;
+}
+
+// The first call of each selector with its result. IOMobileFramebuffer.framework calls new selectors on
+// newer macOS releases while it enumerates displays; WindowServer itself only logs a 30 s timeout.
+void note_selector(uint32_t selector, const IOExternalMethodArguments &a, IOReturn rc) noexcept {
+    static uint64_t seen[4] = {};
+    if (selector < 256u) {
+        const uint64_t bit = 1ull << (selector & 63u);
+        if (__atomic_fetch_or(&seen[selector >> 6], bit, __ATOMIC_RELAXED) & bit) return;
+    }
+    klog("[ROCK3A-MFB] selector %u rc=0x%x: scalars in %u out %u, struct in 0x%x out 0x%x\n", selector,
+         static_cast<uint32_t>(rc), a.scalarInputCount, a.scalarOutputCount, a.structureInputSize,
+         a.structureOutputSize);
 }
 
 IOReturn dispatch(void *self, Session &s, uint32_t selector, IOExternalMethodArguments &a) noexcept {
@@ -397,6 +430,7 @@ IOReturn external(void *self, uint32_t selector, IOExternalMethodArguments *args
     kpi_IOLockLock(s.lock);
     const IOReturn rc = s.closed ? kIOReturnNotOpen : dispatch(self, s, selector, *args);
     kpi_IOLockUnlock(s.lock);
+    note_selector(selector, *args, rc);
     return rc;
 }
 
@@ -405,6 +439,8 @@ IOReturn open5(void *self, task_t task, void *security, uint32_t type, OSDiction
     if (!reply) return kIOReturnBadArgument;
     *reply = nullptr;
     if (!service || self != service) return kIOReturnUnsupported;
+    static uint32_t opens = 0u;
+    if (__atomic_add_fetch(&opens, 1u, __ATOMIC_RELAXED) <= 8u) klog("[ROCK3A-MFB] open type %u\n", type);
     return clients.open(service, reply, [&](IOService *object) {
         if (!kpi_IOUserClient_initWithTask4(object, task, security, type, props)) return false;
         auto &s = session(object);

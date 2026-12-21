@@ -10,6 +10,13 @@ inline constexpr uint32_t bgra = 0x42475241u;
 // 'RGhA': the RGBA16Float "CA Framebuffer" WindowServer composites into on the ROCK 3A.
 inline constexpr uint32_t rgha = 0x52476841u;
 inline constexpr uint32_t record_bytes = 0x6e0;
+// 26C62 (macOS 27.3) sends 0x830 bytes: the same fields 0x40 bytes later, and the update/disable masks may
+// carry bit 31. Returns the word offset of the 26B131 layout inside the record, or -1 for an unknown size.
+inline constexpr uint32_t record_bytes_26c62 = 0x830;
+inline constexpr uint32_t mask_flag = 0x80000000u;
+constexpr int record_shift(uint32_t size) noexcept {
+    return size == record_bytes ? 0 : size == record_bytes_26c62 ? 0x40 / 4 : -1;
+}
 
 // WindowServer stores gamma-encoded extended sRGB in RGBA16Float (see the RGBA16F read in
 // malum-metal/compositor/mfws.c): clamp to [0,1] and round to 8 bits, with no transfer step.
@@ -67,10 +74,12 @@ struct Request {
 };
 
 inline bool decode(const void *data, uint32_t size, Request &out) noexcept {
-    if (!data || size != record_bytes || (reinterpret_cast<uintptr_t>(data) & 3u)) return false;
-    const auto *r = static_cast<const uint32_t *>(data);
-    const uint32_t updates = r[0x14c / 4], disabled = r[0x150 / 4];
-    if (!updates || (updates & ~3u) || (updates & disabled & 1u)) return false;
+    const int shift = record_shift(size);
+    if (!data || shift < 0 || (reinterpret_cast<uintptr_t>(data) & 3u)) return false;
+    const auto *r = static_cast<const uint32_t *>(data) + shift;
+    const uint32_t updates = r[0x14c / 4] & ~mask_flag, disabled = r[0x150 / 4] & ~mask_flag;
+    // Layers beyond the desktop and cursor are only accepted when they are disabled.
+    if (!updates || (updates & ~disabled & ~3u) || (updates & disabled & 1u)) return false;
     Request next{r[0x98 / 4], 0, bool(updates & cursor::mask), {}};
     if (updates & 1u) {
         next.desktop = r[0x9c / 4];

@@ -86,7 +86,10 @@ class TestRock3aDisplay(unittest.TestCase):
             exe = Path(td) / 'mfb'
             subprocess.run([sys.executable, kext / 'gen_vma2_kpi.py', '--synthetic', '--out-dir', td],
                            check=True, timeout=30)
-            subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-Wall', '-Wextra', '-Werror',
+            sys.path.insert(0, str(tests.parent / 'malum-xlate'))
+            import kernel_builds
+            cached = f'-DMALUM_MFB_CACHED_SIZE={kernel_builds.DEFAULT.mfb_cached_size:#x}u'
+            subprocess.run([cxx, '-std=c++20', '-O2', '-DNDEBUG', '-Wall', '-Wextra', '-Werror', cached,
                             '-I', td, '-I', kext, tests / 'rock3a_mfb_driver.cpp',
                             kext / 'rock3a/mfb_rk3568.cpp', '-o', exe], check=True, timeout=60)
             for case in ('clients', 'no-ioav', 'no-family', 'too-large', 'start-fails'):
