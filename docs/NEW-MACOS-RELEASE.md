@@ -88,6 +88,11 @@ These are checked only by WindowServer on the board.
 - **EL0 saved state** ([`el0_translate.h`](../malum-xlate/el0_translate.h)): the NEON save area offset 0x140
   and its spill at the EL0 exception entry. Unchanged on 27.3; recheck the `stp q0, q1, [x0, #0x140]`.
 
+- **Force-enabled daemons.** `launchctl print system/<label>` shows `properties = force-enabled` for services
+  that ignore `disabled.plist` (27.3: `mobileactivationd`). Those need the `/usr/bin/true` replacement in
+  `build_nvme_image.py`. Crash reports land in `/Library/Logs/DiagnosticReports`; the `.ips` JSON names the
+  faulting frame, and `log show --predicate 'process == "<name>"'` usually has the reason just before it.
+
 ## 5. Bring-up order on the board
 
 Make a fresh image with the new release, keep the previous SSD, and work through this list over SSH and

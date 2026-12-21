@@ -163,6 +163,10 @@ class TestFipsStub(unittest.TestCase):
         self.assertIn('fips = sys_mnt / "usr/libexec/cc_fips_test"', source)
         self.assertIn('run("mv", str(fips), f"{fips}.orig")', source)
         self.assertIn('run("cp", str(sys_mnt / "usr/bin/true"), str(fips))', source)
+        # 27.3 force-enables mobileactivationd, which crashes without a SEP.
+        self.assertIn('activation = sys_mnt / "usr/libexec/mobileactivationd"', source)
+        self.assertIn('run("cp", str(sys_mnt / "usr/bin/true"), str(activation))', source)
+        self.assertIn("com.apple.mobileactivationd", source)  # still disabled for 26B131
         readme = (self.ROOT / "malum-xlate" / "README.md").read_text()
         self.assertIn("replaces `/usr/libexec/cc_fips_test` with `/usr/bin/true`", readme)
 

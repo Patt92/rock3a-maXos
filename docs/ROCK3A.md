@@ -1940,7 +1940,9 @@ Details in [NEW-MACOS-RELEASE.md](NEW-MACOS-RELEASE.md).
 Limitations:
 - Plaintext digests for the decrypted 26C62 images are not pinned yet. The AEA archives are
   authenticated through the manifest and `/usr/bin/aea`, and the computed digest is stamped for reruns.
-- `mobileactivationd` crashes in a loop (SIGTRAP) and `lsd` runs at high load; the login window works.
+- `mobileactivationd` is force-enabled on 27.3 and aborts without a SEP (`Failed to retrieve OIC: 2`);
+  images since this change replace it with `/usr/bin/true`. `DumpPanic` aborts once per boot because no
+  NVMe panic-log namespace service exists. `lsd` runs at high load after boot.
 
 ## Hardware assumptions: what the boots showed
 

@@ -503,6 +503,14 @@ def main() -> None:
         fips = sys_mnt / "usr/libexec/cc_fips_test"
         run("mv", str(fips), f"{fips}.orig")
         run("cp", str(sys_mnt / "usr/bin/true"), str(fips))
+        # macOS 27.3 force-enables mobileactivationd, so disabled.plist (IDLE_DAEMONS) no longer stops it.
+        # Without a SEP it cannot read the OS identity certificate ("Failed to retrieve OIC: 2") and calls
+        # os_crash on every launch. /usr/bin/true exits cleanly instead: its clients get an error, as when
+        # the service was disabled.
+        activation = sys_mnt / "usr/libexec/mobileactivationd"
+        if activation.is_file():
+            run("mv", str(activation), f"{activation}.orig")
+            run("cp", str(sys_mnt / "usr/bin/true"), str(activation))
         run("cp", str(grow), str(sys_mnt / "usr/libexec/apfs_grow"))
         run("cp", str(grow_xart), str(sys_mnt / "usr/libexec/apfs_grow_xart"))
         preboot = mount(volume_with_role(c, "Preboot"))
