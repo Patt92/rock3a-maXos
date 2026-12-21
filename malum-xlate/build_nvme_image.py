@@ -27,6 +27,7 @@ from pathlib import Path
 import apfs_xart
 import gpt
 import macos_account
+import ssh_keys
 
 ROOTFS = Path(os.environ.get("MALUM_ROOTFS_DIR", "build/macos27-rootfs"))
 OS_DMG, SYSTEMOS_DMG, APPOS_DMG = "141-12228-174.dmg", "141-12293-176.dmg", "141-12233-179.dmg"
@@ -194,7 +195,8 @@ def sha256(path: Path) -> str:
 
 # Files the board's boot firmware needs on BOOT. The ROCK 3A's boot.scr reads the APFS
 # partition's GUID itself (config/rock3a-boot.cmd); cmdline.txt is written for both boards.
-BOOT_FILES = {"pi5": ("kernel_2712.img", "config.txt"), "rock3a": ("malum_rock3a.img", "boot.scr")}
+BOOT_FILES = {"pi5": ("kernel_2712.img", "config.txt"),
+              "rock3a": ("rock-boot.img", "boot.scr", "rk3568-rock-3a.dtb")}
 
 
 def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | None, board: str = "pi5") -> dict:
@@ -214,6 +216,8 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
             for name in names:
                 run("cp", "-X", str(boot_dir / name), str(mnt / name))
             (mnt / "cmdline.txt").write_text(boot_command(CMDLINE_TEMPLATE.read_text(), root_guid))
+            if "R3ID.TXT" in names:
+                (mnt / "R3LOG").mkdir()  # the logged ROCK 3A boot writes its run files here; FAT cannot grow /
             files = {name: sha256(mnt / name) for name in names + ["cmdline.txt"]}
             if receipt is not None:
                 receipt["boot_files"] = files
@@ -327,10 +331,10 @@ def copy_cryptex(dmg: Path, dest: Path) -> None:
 
 
 def read_public_key(path: Path) -> str:
-    key = path.read_text().strip()
-    if "\n" in key or not key.startswith(("ssh-", "ecdsa-", "sk-")):
-        sys.exit(f"{path} is not a single OpenSSH public key")
-    return key
+    try:
+        return ssh_keys.authorized_keys(path.read_text())
+    except (UnicodeError, ValueError) as exc:
+        sys.exit(f"{path}: {exc}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -349,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-xart-role", action="store_true",
                     help="leave the xART role for a single-user pass on the Pi (the old flow)")
     ap.add_argument("--require-group", action="store_true", help="fail if System and Data can't be grouped")
-    ap.add_argument("--build", choices=sorted(RELEASE_IMAGES), default=os.environ.get("MALUM_BUILD", "26B131"),
+    ap.add_argument("--build", choices=sorted(RELEASE_IMAGES), default=os.environ.get("MALUM_BUILD", "26C62"),
                     help="vma2 release whose decrypted images are in --rootfs-dir")
     ap.add_argument("--board", choices=sorted(BOOT_FILES), default="pi5",
                     help="boot files expected in --boot-dir: pi5 or rock3a (docs/ROCK3A.md)")

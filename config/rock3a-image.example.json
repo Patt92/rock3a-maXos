@@ -1,30 +1,36 @@
 {
-  "os": "27.2.1",
-  "ipsw": "downloads/UniversalMac_27.2.1_26B131_Restore.ipsw",
+  "os": "27.3",
+  "ipsw": "downloads/UniversalMac_27.3_26C62_Restore.ipsw",
   "dtb": "downloads/rk3568-rock-3a.dtb",
-  "out": "images/malum-rock3a.img",
+  "out": "images/rock3a.img",
   "size": "48g",
-  "hostname": "malum-rock3a",
+  "hostname": "rock3a",
   "timezone": "Europe/Berlin",
   "verbose": false,
   "log": false,
   "fetch_logs": false,
   "skip_setup": true,
   "account": {
-    "name": "malum",
-    "password": "",
+    "name": "user",
+    "full_name": "User",
+    "password": "Test",
     "auto_login": false
   },
   "ssh": {
-    "enabled": false,
+    "enabled": true,
     "authorized_keys": "downloads/authorized_keys",
-    "root": false
+    "root": true
   },
   "graphics": {
     "bootfb": true,
     "present": true,
     "mfb": true,
     "metal": true,
+    "mali": true,
+    "hdmi_hz": 50,
     "present_test": false
+  },
+  "usb": {
+    "otg_host": true
   }
 }

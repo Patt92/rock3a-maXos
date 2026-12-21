@@ -310,7 +310,7 @@ class TestNvmeBuilderToolPaths(unittest.TestCase):
 
 class TestRock3aMalumProfile(unittest.TestCase):
     def test_flat_boot_layout_and_uboot_contract(self) -> None:
-        text = (REPO_ROOT / "config" / "rock3a-malum.cmd").read_text()
+        text = (REPO_ROOT / "config" / "rock3a-boot.cmd").read_text()
         for needle in ("setenv malum_addr 0x10080000", "setenv malum_fdt 0x0a000000",
                        "/@KERNEL_NAME@", "/rk3568-rock-3a.dtb", "/R3ID.TXT",
                        "fatwrite", "root=PARTUUID=", "booti ${malum_addr} - ${malum_fdt}"):
@@ -336,12 +336,6 @@ class TestRock3aMalumProfile(unittest.TestCase):
                            env={**os.environ, "SOURCE_DATE_EPOCH": "0"}, capture_output=True)
             self.assertEqual(boot_scr.build(cmd.read_bytes()), ref.read_bytes())
 
-    def test_script_uses_fixed_nvme_and_keeps_booti_in_place(self) -> None:
-        text = (REPO_ROOT / "config" / "rock3a-boot.cmd").read_text()
-        for needle in ("pci enum", "nvme scan", "part uuid nvme 0:2", "load nvme 0:1",
-                       "setenv malum_addr 0x10080000", "booti ${malum_addr}"):
-            self.assertIn(needle, text)
-        self.assertNotIn("distro_bootpart", text)  # never inherit another boot's device
 
 
 class TestRock3aFramebuffer(unittest.TestCase):

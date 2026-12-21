@@ -31,24 +31,3 @@ class ExternalDTB(unittest.TestCase):
             with self.assertRaises(ValueError):
                 INSTALL(root, data, lambda: None)
 
-    def test_uboot_flow(self):
-        script = (ROOT/'config/rock3a-armbian.cmd').read_text()
-        stubs = '''setenv() { printf -v "$1" '%s' "$2"; }
-part() { echo "part $*"; malum_root=ABC; [ "$FAIL" != uuid ]; }
-load() { echo "load $*"; [ "$FAIL" != "$4" ]; }
-fdt() { echo "fdt $*"; [ "$FAIL" != "$1" ]; }
-booti() { echo "booti $* $bootargs $fdt_high"; }
-'''
-        path = '/dtb/rockchip/rk3568-rock-3a.dtb'
-        for fault in ('', 'uuid', '/malum_rock3a.img', path, 'addr', 'resize'):
-            with self.subTest(fault=fault):
-                r = subprocess.run(['/bin/bash', '-c', stubs+script], capture_output=True, text=True,
-                                   env={'devtype': 'nvme', 'devnum': '1', 'distro_bootpart': '1', 'FAIL': fault})
-                if fault:
-                    self.assertNotEqual(r.returncode, 0)
-                    self.assertNotIn('booti ', r.stdout)
-                else:
-                    self.assertEqual(r.returncode, 0)
-                    self.assertIn('part uuid nvme 1:2 malum_root', r.stdout)
-                    self.assertIn('load nvme 1:1 0x0a000000 '+path, r.stdout)
-                    self.assertIn('booti 0x10080000 - 0x0a000000 root=PARTUUID=ABC 0xffffffffffffffff', r.stdout)

@@ -1,125 +1,154 @@
-# ROCK 3A · Profil einrichten und Logs abrufen
+# ROCK 3A · Set up a profile and fetch logs
 
-**Stand: macOS 27.2.1 (26B131) und 27.3 (26C62).** Jede der beiden Kernelversionen wird am
-`__TEXT_EXEC`-Layout erkannt; alle Patchstellen sind mit ihrem erwarteten Befehl hinterlegt, ein
-falscher Kernel wird abgelehnt statt verändert. Der 27.3-Pfad ist auf dem Host bis zu den
-BOOT-Dateien gebaut, aber **nicht auf dem ROCK gestartet**. Profil und Logabruf lassen sich
-unabhängig vom Image-Bau verwenden. Der Mac-Ablauf ist noch nicht durchgängig funktionsfähig.
-`check` ist **keine Freigabe zum Flashen**. Die Befehle unten schreiben nicht auf die NVMe.
+**Supported: macOS 27.3 (26C62, the default for new images) and 27.2.1 (26B131).** Each kernel is
+recognised by its `__TEXT_EXEC` layout; every patch site is stored with the instruction it expects, so a
+wrong kernel is refused instead of modified. **27.2.1 is the version that runs on the ROCK** (see
+[docs/ROCK3A.md](docs/ROCK3A.md#status-2026-12-21)). The 27.3 path is built on the host up to the BOOT
+files but has **not been started on the ROCK yet**. Profiles and log fetching work independently of the
+image build. The Mac flow does not work end to end yet. `check` is **not a go-ahead to flash**. The
+commands below do not write to the NVMe.
 
-## 1. Profil anlegen
+## 1. Create a profile
 
-Im Projektordner mit Python 3.10 oder neuer. Für die Vorprüfung die eigene
-`UniversalMac_27.2.1_26B131_Restore.ipsw` oder `UniversalMac_27.3_26C62_Restore.ipsw` in
-`downloads/` legen. Liegt dort genau eine
-IPSW, schlägt der Assistent sie beim ersten Mal vor. Ein Profil lässt sich auch vorab anlegen.
+From the project folder, with Python 3.10 or newer. For the preflight check, put your own
+`UniversalMac_27.3_26C62_Restore.ipsw` (or `UniversalMac_27.2.1_26B131_Restore.ipsw`) into `downloads/`.
+If exactly one IPSW is there, the assistant suggests it on first use. A profile can also be created in
+advance.
 
 ```bash
 ./rock3a-image configure
 ```
 
-Enter übernimmt die Vorgabe. Ein vorhandenes Profil wird nur nach Bestätigung ersetzt.
-Der Assistent schreibt `config/rock3a-image.json` mit Rechten `0600`; für ein zweites Profil
-z. B. `./rock3a-image --config config/labor.local.json configure` verwenden.
-`--config` steht immer **vor** dem Unterbefehl. Relative Pfade im Profil beziehen sich auf das Projekt.
+Enter keeps the default. An existing profile is only replaced after confirmation. The assistant writes
+`config/rock3a-image.json` with mode `0600`; for a second profile use e.g.
+`./rock3a-image --config config/lab.local.json configure`. `--config` always goes **before** the
+subcommand. Relative paths in a profile are relative to the project.
 
-| Einstellung | Verhalten |
-|---|---|
-| `os`, `ipsw` | `27.2.1` (26B131) oder `27.3` (26C62); muss zur IPSW passen. |
-| `verbose`, `graphics.present_test` | Textkonsole und die drei RGB-Kästchen mit Pfeil sind standardmäßig aus. |
-| `log` | Standard aus. **Diagnoseboot**, kein Logabruf: kann das Board per Watchdog neu starten und danach abschalten. Benötigt die passende `rk3568-rock-3a.dtb`. Aktuell kein vollständiges Diagnose-Image, siehe unten. |
-| `fetch_logs` | Standard aus. Erlaubt nur den **manuellen SSH-Abruf** von diesem Rechner. Keine automatische Verbindung. |
-| `ssh.enabled`, `ssh.root` | Standard aus. Für neue Images genau **einen öffentlichen** OpenSSH-Schlüssel ohne Optionen angeben, z. B. `downloads/authorized_keys`. Kein privater Schlüssel. Aus bedeutet: keine Aktivierung durch den Installer; kein Abschalten bestehender Dienste. |
-| `skip_setup` | **`true` (Standard):** Admin vorab anlegen, Ersteinrichtung überspringen. **`false`:** kein Konto, keine Passwortabfrage beim Build und kein Auto-Login. Das Konto soll beim ersten Start im macOS-Assistenten entstehen. Dafür ist ein funktionierender WindowServer nötig; auf dem ROCK nicht verifiziert. |
-| `account.name`, `account.auto_login` | Nur bei `skip_setup: true`. Der Assistent speichert kein Passwort. Die Eingabe erfolgt beim Image-Schritt, sofern `MALUM_PASSWORD` nicht gesetzt ist. Auto-Login aus lassen: das Passwort wäre wiederherstellbar und bliebe auch im Build-Ordner. |
-| `graphics.metal` | Fordert das Gerät an. Baut kein Bundle und konfiguriert WindowServer nicht vollständig. |
+### Defaults for a fresh setup
 
-Bei `skip_setup: false` bleiben `account.password` leer und `account.auto_login` aus.
-Der Profilname wird nicht verwendet. Benutzer-SSH entfällt; Root-SSH wird nicht automatisch aktiviert.
+[`config/rock3a-image.example.json`](config/rock3a-image.example.json) is the template and also supplies
+every value a profile leaves out. It reproduces the configuration that runs on the board today:
 
-## 2. Voraussetzungen prüfen
+| Setting | Default | Behaviour |
+|---|---|---|
+| `os`, `ipsw` | `27.3`, `downloads/UniversalMac_27.3_26C62_Restore.ipsw` | `27.3` (26C62) or `27.2.1` (26B131); must match the IPSW. |
+| `skip_setup` | `true` | Create the admin account in advance and skip Setup Assistant. With `false` there is no account, no password and no auto-login; the account is made in the macOS assistant on first boot (needs a working WindowServer). |
+| `account.name`, `account.full_name` | `user`, `User` | Short name (lowercase letter, then lowercase letters, digits or `_`; macOS does not allow `User` as a short name) and the name the login window shows. |
+| `account.password` | `Test` | **Default first-boot password, documented here, so not a secret: change it after the first login.** `MALUM_PASSWORD` overrides it at the image step. Any other password in a profile requires the profile file to be yours and `chmod 600`; the assistant never stores one. |
+| `account.auto_login` | `false` | Leave it off: the password would be recoverable from `/etc/kcpassword` and stays in the build folder. |
+| `ssh.enabled`, `ssh.root`, `ssh.authorized_keys` | `true`, `true`, `downloads/authorized_keys` | sshd on, keys installed for **root**. The file is in Git and holds the project's public keys in `authorized_keys` format; options such as `from="192.168.0.0/16",restrict,pty` are kept. Private keys are refused. Off means the installer neither enables nor disables sshd. |
+| `graphics.bootfb`, `present`, `mfb` | `true` | Boot framebuffer, IOSurface presentation and the IOMobileFramebuffer WindowServer uses. |
+| `graphics.metal` | `true` | Metal device for WindowServer and apps. Installs and trusts the Metal bundle the build finds (see below); the image step does not build it. |
+| `graphics.mali` | `true` | Loads the Mali-G52 driver (`rock3a_mali=1`). WindowServer renders on the GPU only while `/private/tmp/malum_mali_on` exists, which is wiped at every boot (`/private/var/db/malum_mali_off` overrides). |
+| `graphics.hdmi_hz` | `50` | 1920x1080 at `60` Hz, or `50` Hz for capture devices that stop there (PiKVM V1–V3 on a Raspberry Pi 4). Both run the same 148.5 MHz pixel clock. |
+| `usb.otg_host` | `true` | Puts the OTG USB 3 port in host mode (`rock3a_usb_otg=1`); a PiKVM's keyboard/mouse gadget works there. **This drives 5 V onto the port: never connect it to another computer while this is on.** |
+| `verbose`, `graphics.present_test` | `false` | Text console and the three RGB boxes with an arrow are off. |
+| `log` | `false` | **Diagnostic boot**, not log fetching: may restart the board through the watchdog and then switch it off. Same kernel and script; only the token file `R3ID.TXT` differs. |
+| `dtb` | `downloads/rk3568-rock-3a.dtb` | The board tree the boot script loads (committed, Armbian 26.11.3). |
+| `fetch_logs` | `false` | Only allows **manual SSH fetching** from this computer. No automatic connection. |
+
+The resulting XNU boot arguments are `malum_rock3a=1 rock3a_bootfb=1 rock3a_present=1 rock3a_mfb=1
+rock3a_metal=1 rock3a_mali=1 rock3a_hdmi_hz=50 rock3a_usb_otg=1`.
+
+### Metal bundle
+
+A fresh clone contains no Metal bundle. Build it once before the BOOT and image steps (needs the macOS SDK
+in `build/MacOSX.sdk` and the CPU back end and Mali libraries, see
+[docs/ROCK3A.md](docs/ROCK3A.md#cpu-shader-back-end-mfcpu)):
+
+```bash
+python3 scripts/build-rock3a-metal-bundle.py --out build/rock3a-metal/MalumRock3aMetal.bundle
+```
+
+`./rock3a-image` takes the first bundle it finds in `build/rock3a-metal/`, `build/rock3a-metal-mfcpu/`,
+`build/rock3a-metal-bundle/` and adds its CDHashes to the BOOT trust cache; WindowServer only loads a
+trusted bundle.
+
+## 2. Check the prerequisites
 
 ```bash
 ./rock3a-image check
 ```
 
-Prüft Profil, IPSW-Version, lokale Werkzeuge und freien Platz. Für den Mac sind Apple Silicon,
-Xcode Command Line Tools, LLVM mit LLD und die macOS-APFS-Werkzeuge nötig. Der Planwert für
-einen frischen Lauf beträgt zusätzlich zur IPSW 40 GB für Zwischendaten plus die Image-Größe.
-`48g` sind 48 GiB (51,54 GB); dafür mindestens eine 64-GB-SSD mit 512-Byte-Logiksektoren einplanen.
-Das Zielformat ist ein komplettes GPT-Rohimage (`.img`), keine ISO. `images/boot/` ist **kein** Plattenimage.
+Checks the profile, IPSW version, local tools and free space. On a Mac you need Apple silicon, the Xcode
+Command Line Tools, LLVM with LLD and the macOS APFS tools. Plan for 40 GB of intermediate data plus the
+image size, in addition to the IPSW. `48g` is 48 GiB (51.54 GB); plan for an SSD of at least 64 GB with
+512-byte logical sectors. The output is a complete raw GPT image (`.img`), not an ISO. `images/boot/` is
+**not** a disk image.
 
-**Noch offen:** `image` und `all` übergeben `sudo` fehlerhaft. Im Diagnoseprofil stimmen die
-Kernelnamen nicht überein, die DTB wird nicht mitkopiert und das Verzeichnis `R3LOG` nicht angelegt.
-Ein frischer Klon enthält auch kein fertiges Metal-Bundle. Deshalb hier kein Schreibbefehl für die SSD.
-[Board, U-Boot und Treiber](docs/ROCK3A.md) · [Vorlage](config/rock3a-image.example.json)
+**Still open:** `image` and `all` pass `sudo` incorrectly. Hence no SSD write command here.
 
-## 3. Bauumgebung: Mac bevorzugt
+BOOT holds `rock-boot.img`, `boot.scr`/`boot.cmd` from the single boot script
+[`config/rock3a-boot.cmd`](config/rock3a-boot.cmd), the board DTB `rk3568-rock-3a.dtb` and, with `log`, the
+token `R3ID.TXT` and an empty `R3LOG/`. The DTB ([provenance](THIRD_PARTY_NOTICES.md#rock-3a-device-tree))
+and the public SSH keys are in Git, so a fresh clone needs only the IPSW in `downloads/` (plus the Metal
+bundle build below).
+[Board, U-Boot and drivers](docs/ROCK3A.md) · [Template](config/rock3a-image.example.json)
 
-Der vollständige Ablauf (Kernel/BOOT **und** APFS-Image) ist für einen Apple-silicon-Mac mit
-Xcode Command Line Tools und Homebrew-LLVM gedacht. macOS bringt `/usr/bin/aea` und
-`libcompression` mit; für die IPSW-Extraktion ist nichts weiter nötig.
+## 3. Build host: a Mac is preferred
 
-**Linux baut nur die Kernel-/BOOT-Hälfte.** Offene TODOs für Linux-Builds:
+The complete flow (kernel/BOOT **and** APFS image) is meant for an Apple silicon Mac with the Xcode Command
+Line Tools and Homebrew LLVM. macOS ships `/usr/bin/aea` and `libcompression`; nothing else is needed to
+extract the IPSW.
 
-- **liblzfse:** Für eine frische IPSW-Extraktion braucht Linux `liblzfse` (z. B. Paket
-  `liblzfse1`) oder `MALUM_LZFSE_SO` auf die Bibliothek. Ohne sie meldet `check` den Befund und
-  `extract_ipsw.py` bricht ab. Auf dem Mac entfällt das.
-- **Profilwechsel in `images/boot`:** Der Ordner wird beim Bauen nicht geleert. Vor einem
-  `boot` mit anderem `log`-Schalter den Ordner selbst leeren; TODO: profilgenaues Aufräumen.
-- **Mac-Image:** `image`/`all` (APFS) bleibt macOS vorbehalten; unter Linux nur `check`,
-  `configure`, `boot` und `logs`.
+**Linux builds only the kernel/BOOT half.** Open items for Linux builds:
 
-## 4. Logs abrufen – zwei unabhängige Wege
+- **liblzfse:** A fresh IPSW extraction on Linux needs `liblzfse` (e.g. package `liblzfse1`) or
+  `MALUM_LZFSE_SO` pointing at the library. Without it `check` reports the finding and `extract_ipsw.py`
+  stops. Not needed on the Mac.
+- **Profile changes in `images/boot`:** the folder is not emptied by a build. Before a `boot` with a
+  different `log` setting, empty the folder yourself; TODO: profile-aware clean-up.
+- **Mac image:** `image`/`all` (APFS) are macOS only; on Linux only `check`, `configure`, `boot` and
+  `logs`.
 
-**BOOT:** Vorhandene RAM-Abzüge vom bereits eingehängten BOOT-Volume lesen, gern schreibgeschützt.
-Kein Profil, SSH, `sudo` oder früheres Mac-Paket nötig. Statt des Volumes geht auch ein lokaler Dump-Ordner.
+## 4. Fetching logs: two independent ways
+
+**BOOT:** Read existing RAM dumps from an already mounted BOOT volume, preferably read-only. No profile,
+SSH, `sudo` or earlier Mac package needed. A local dump folder works instead of the volume as well.
 
 ```bash
 ./rock3a-image logs --boot /Volumes/BOOT
 ```
 
-Liest `PANIC.BIN`, `MLOG.BIN` und das Paar `MSGHDR.BIN` / `MSGBUF.BIN` aus `R3LOG/` oder direkt
-aus dem angegebenen Ordner. Der Kernelpuffer benötigt die zugehörige `MLOGLAYOUT.JSON` dort oder
-im BOOT-Hauptverzeichnis. Der Abruf entfernt keine Marker und bereitet **keinen** neuen Diagnoselauf vor.
+Reads `PANIC.BIN`, `MLOG.BIN` and the pair `MSGHDR.BIN` / `MSGBUF.BIN` from `R3LOG/` or directly from the
+given folder. The kernel buffer needs the matching `MLOGLAYOUT.JSON` there or in the BOOT root. Fetching
+removes no markers and does **not** prepare a new diagnostic run.
 
-**SSH:** Im Profil `fetch_logs` einschalten. Das Board muss bereits erreichbar und sein Hostschlüssel
-lokal bekannt sein. Die private Beispiel-IP durch die Adresse des eigenen Boards ersetzen.
+**SSH:** Turn on `fetch_logs` in the profile. The board must already be reachable and its host key known
+locally. Replace the private example IP with your board's address.
 
 ```bash
 ./rock3a-image logs --ssh 192.168.1.50
 ```
 
-Bei `skip_setup: false` den tatsächlichen Benutzernamen mit `--user` angeben. Sonst ist der
-Standard `account.name`. Bei Bedarf `--user`, `--identity`, `--known-hosts` und `--host-alias`
-angeben. OpenSSH verwendet keine benutzerspezifische SSH-Konfiguration und fragt nicht interaktiv nach
-Passwörtern. Geschützte Schlüssel vorab im lokalen Agenten entsperren. Der SSH-Abruf liest nur die
-letzten maximal 1 MiB pro verfügbarer Grafik-Logdatei unter `/private/tmp/`, keine RAM-Dumps.
+The user is `root` when the profile installs the keys for root (the default), otherwise `account.name`;
+with `skip_setup: false` and no root key, give the real user name with `--user`. Add
+`--identity`, `--known-hosts` and `--host-alias` as needed. OpenSSH uses no per-user SSH configuration
+and never asks for passwords interactively; unlock protected keys in the local agent first. SSH fetching
+reads only the last 1 MiB at most of each available graphics log under `/private/tmp/`, no RAM dumps.
 
-Jeder erfolgreiche Abruf erzeugt einen eigenen privaten Ordner in `logs/`. Diese Daten bleiben lokal;
-vor dem Teilen auf persönliche Inhalte prüfen. Keine Dateien gefunden oder Abruf fehlgeschlagen: Fehlermeldung
-statt eines leeren Ergebnisordners.
+Each successful fetch creates its own private folder in `logs/`. The data stays local; check it for
+personal content before sharing. If no files are found or the fetch fails, you get an error message instead
+of an empty result folder.
 
 ## macOS 27.3 (26C62)
 
-Profil, Übersetzer, EL1-Shim, Treiberinjektion, Packer und BOOT-Dateien unterstützen 27.3:
+Profile, translator, EL1 shim, driver injection, packer and BOOT files support 27.3:
 
-- **Erkennung:** Der Build wird aus `__TEXT_EXEC` (0xFB0000/0x28F8000) bestimmt. Die Werkzeuge
-  lesen ihre Adressen aus [kernel_builds.py](malum-xlate/kernel_builds.py) und prüfen die dort
-  erwartete Anweisung, bevor sie patchen.
-- **Kernel-Patches:** dieselben Integritäts- und Bring-up-Patches wie 26B131: corecrypto-FIPS-HMAC
-  (3 Stellen), FairPlayIOKit::start, SIP/CSR, APFS, AppleImage4, AppleKeyStore/xART, GICv2/GICv3
-  und der Treiberhook.
-- **Host-Ergebnis:** 539.372 Befehle übersetzt, FIPS=3, FairPlay=1; BOOT-Image 78,87 MiB aus 10
-  TrustCaches (19.941 Einträge). Die Treiber liegen in freien FairPlay-Cipher-Bereichen:
-  RO `0x8d29000`, RX `0x8db5b90`, RW `0xad8e270`.
-- **FIPS-Selbsttest (gewollt):** Der Image-Builder ersetzt `/usr/libexec/cc_fips_test` wie bei
-  26B131 durch `/usr/bin/true` und lässt das Original als `cc_fips_test.orig` liegen. Das ist
-  fester Bestandteil der Portierung, keine Einschränkung: Der Selbsttest prüft die von Malum
-  veränderten Codebytes; unverändert würde launchd nach ihm neu starten.
-- **Nicht getestet:** Start auf dem ROCK, HDMI, Login.
-- **Mac-Image:** `build_nvme_image.py --build 26C62` nutzt die 27.3-Imagedateien. Für die
-  entschlüsselten Images fehlen noch Klartext-Pins; die AEA-Dateien werden über Manifest und
-  `/usr/bin/aea` geprüft, das Ergebnis protokolliert und gestempelt.
+- **Detection:** the build is identified from `__TEXT_EXEC` (0xFB0000/0x28F8000). The tools read their
+  addresses from [kernel_builds.py](malum-xlate/kernel_builds.py) and check the expected instruction
+  before patching.
+- **Kernel patches:** the same integrity and bring-up patches as 26B131: corecrypto FIPS HMAC (3 sites),
+  FairPlayIOKit::start, SIP/CSR, APFS, AppleImage4, AppleKeyStore/xART, GICv2/GICv3 and the driver hook.
+- **Host result:** 539,372 instructions translated, FIPS=3, FairPlay=1; BOOT image 78.87 MiB from 10 trust
+  caches (19,941 entries). The drivers live in free FairPlay cipher space: RO `0x8d29000`, RX
+  `0x8db5b90`, RW `0xad8e270`.
+- **FIPS self-test (deliberate):** as for 26B131, the image builder replaces `/usr/libexec/cc_fips_test`
+  with `/usr/bin/true` and keeps the original as `cc_fips_test.orig`. This is part of the port, not a
+  limitation: the self-test checks the code bytes Malum changed, and launchd would restart after it fails.
+- **Not tested:** booting on the ROCK, HDMI, login, the Metal bundle on 27.3.
+- **Mac image:** `build_nvme_image.py --build 26C62` uses the 27.3 image files. Plaintext pins for the
+  decrypted images are still missing; the AEA files are verified through the manifest and `/usr/bin/aea`,
+  and the result is logged and stamped.
 
 Details: [docs/ROCK3A.md](docs/ROCK3A.md#macos-273-26c62).

@@ -32,7 +32,7 @@ DISKUTIL = '/usr/sbin/diskutil'
 # In the Mac package the helper is logfix.py; in the project tree it is rock3a-logfix.py.
 LOGFIX = runpy.run_path(str(HERE/'logfix.py' if (HERE/'logfix.py').is_file() else HERE/'rock3a-logfix.py'))
 KERNEL = 'malum_mlog.img'
-# The log build's boot.scr writes every run file into this directory (see config/rock3a-malum.cmd).
+# The log build's boot.scr writes every run file into this directory (see config/rock3a-boot.cmd).
 LOGDIR = 'R3LOG'
 RUN_FILES = ('U1START.TXT', 'U2KERNEL.TXT', 'U3RAM.DTB', 'U4BOOTI.TXT', 'U0WDT24.TXT', 'U0WDTFST.TXT',
              'U0WDTOFF.TXT', 'U5RETURN.TXT', 'U6REBOOT.TXT', 'U7RAMOK.TXT', 'E0PANIC.TXT', 'E1MSGBUF.TXT', 'E2MSGHDR.TXT',

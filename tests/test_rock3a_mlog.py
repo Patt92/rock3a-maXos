@@ -156,7 +156,7 @@ class TestLayout(unittest.TestCase):
         self.assertLessEqual(b.MLOG_PA + b.MLOG_SIZE, b.SCRATCH_PA)
         # boot.scr: r3buf 0x09000000, FDT 0x0a000000 (+64 KiB), image from 0x10080000 below 0x30000000.
         self.assertGreaterEqual(b.MLOG_PA, 0x10080000 + 96 * 1024 * 1024)
-        text = (ROOT / "config/rock3a-malum.cmd").read_text()
+        text = (ROOT / "config/rock3a-boot.cmd").read_text()
         self.assertIn(f"mw.l {b.MLOG_PA:#x} 0 {b.MLOG_SIZE // 4:x}", text)
         self.assertIn(f"{b.MLOG_PA:#x} /R3LOG/MLOG.BIN {b.MLOG_SIZE:x}", text)
         self.assertIn(f"itest.l *{b.MLOG_PA + 0x10:#x} -eq {b.MLOG_UBOOT_STAMP[0]:#x}", text)
@@ -315,7 +315,7 @@ class TestReader(unittest.TestCase):
 
     def test_panic_region_matches_boot_script(self):
         b = board_rock3a
-        text = (ROOT / "config/rock3a-malum.cmd").read_text()
+        text = (ROOT / "config/rock3a-boot.cmd").read_text()
         self.assertIn(f"{b.PANIC_PA:#x} /R3LOG/PANIC.BIN {b.PANIC_SIZE:x}", text)
 
     def test_layout_json_roundtrip(self):

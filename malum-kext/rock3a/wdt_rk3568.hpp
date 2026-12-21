@@ -1,6 +1,6 @@
 #pragma once
 /* ROCK 3A log build: keep the U-Boot-armed DesignWare watchdog (0xfe600000) from resetting the
- * board for a chosen time, then let it expire so U-Boot saves the RAM logs (config/rock3a-malum.cmd).
+ * board for a chosen time, then let it expire so U-Boot saves the RAM logs (config/rock3a-boot.cmd).
  *
  * Registers (Linux drivers/watchdog/dw_wdt.c): CR 0x00 (bit 0 enable, bit 1 interrupt-first mode),
  * TORR 0x04, CCVR 0x08, CRR 0x0c (writing 0x76 restarts the counter and clears the interrupt).

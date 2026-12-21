@@ -31,6 +31,13 @@ class TestRecord(unittest.TestCase):
         self.assertEqual((rec["uid"], rec["gid"], rec["home"]), (["501"], ["20"], ["/Users/cam"]))
         self.assertNotIn(SECRET.encode(), plistlib.dumps(rec, fmt=plistlib.FMT_BINARY))
 
+    def test_display_name(self) -> None:
+        self.assertEqual(acct.record("cam", SECRET)["realname"], ["cam"])
+        self.assertEqual(acct.record("user", SECRET, realname="User")["realname"], ["User"])
+        for bad in ("a\nb", "x" * 65):
+            with self.assertRaises(ValueError):
+                acct.record("user", SECRET, realname=bad)
+
     def test_names_and_passwords(self) -> None:
         for bad in ("root", "admin", "Cam", "1cam", "c am", "a" * 32, ""):
             with self.assertRaises(ValueError, msg=bad):

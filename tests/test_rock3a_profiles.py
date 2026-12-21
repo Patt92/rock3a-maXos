@@ -47,24 +47,29 @@ class ProfileTests(LocalTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         original = self.path.read_bytes()
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
-        self.assertEqual(json.loads(original)['account']['password'], '')
+        self.assertEqual(json.loads(original)['account']['password'], config.default_password())
         result = self.cli('configure', answers='new.ipsw\n' + '\n' * 30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_dialog_switches_independent(self):
-        answers = ['', '', '', '', '', 'j', 'lab', 'n', 'n', 'j', 'n', 'j', 'n', 'n', 'j']
+        # ipsw, out, size, host, zone, skip, name, full name, auto-login, ssh, verbose, log, fetch, bootfb,
+        # metal, 50 Hz, OTG host, save
+        answers = ['', '', '', '', '', 'j', 'lab', 'Lab', 'n', 'n', 'j', 'n', 'j', 'n', 'n', 'n', 'n', 'j']
         result = self.cli('configure', answers='\n'.join(answers) + '\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
         self.assertTrue(cfg['verbose'] and cfg['fetch_logs'])
-        self.assertFalse(cfg['log'] or cfg['ssh']['enabled'] or any(cfg['graphics'].values()))
-        self.assertEqual(cfg['account']['name'], 'lab')
+        self.assertFalse(cfg['log'] or cfg['ssh']['enabled'] or cfg['usb']['otg_host'])
+        self.assertFalse(any(v for k, v in cfg['graphics'].items() if k != 'hdmi_hz'))
+        self.assertEqual(cfg['graphics']['hdmi_hz'], 60)
+        self.assertEqual((cfg['account']['name'], cfg['account']['full_name']), ('lab', 'Lab'))
 
     def test_setup_dialog_drops_auto_login_without_promoting_user_ssh(self):
         self.path.write_text('{"account":{"auto_login":true},"ssh":{"enabled":true}}')
         self.assertTrue(config.read_profile(self.path)['skip_setup'])  # legacy profile
-        result = self.cli('configure', answers='\n' * 5 + 'n\n' + '\n' * 9 + 'j\n')
+        # skip_setup no, then no root SSH; the rest keeps the defaults; save
+        result = self.cli('configure', answers='\n' * 5 + 'n\n' + 'n\n' + '\n' * 11 + 'j\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
         self.assertFalse(cfg['skip_setup'])
@@ -74,7 +79,7 @@ class ProfileTests(LocalTest):
 
     def test_setup_rejects_conflicting_account_options(self):
         for options in ({'account': {'auto_login': True}}, {'account': {'password': 'fixture'}},
-                        {'ssh': {'enabled': True}}):
+                        {'ssh': {'enabled': True, 'root': False}}):
             with self.subTest(options=options), self.assertRaises(config.ConfigError):
                 config.validate_settings(config.merge(config.defaults(), {'skip_setup': False, **options}))
         with self.assertRaises(config.ConfigError):
@@ -97,15 +102,17 @@ class ProfileTests(LocalTest):
                 self.path.write_text(raw)
                 config.read_profile(self.path)
         for changes in ({'size': '0g'}, {'size': '23g'}, {'out': '/dev/disk1'}, {'out': 'images/boot/a.img'},
-                        {'graphics': {'bootfb': False}}, {'ssh': {'root': True}}):
+                        {'graphics': {'bootfb': False}}, {'ssh': {'enabled': False, 'root': True}},
+                        {'graphics': {'hdmi_hz': 55}}, {'graphics': {'metal': False}},
+                        {'account': {'full_name': ''}}):
             with self.subTest(changes=changes), self.assertRaises(config.ConfigError):
                 config.validate_settings(config.merge(config.defaults(), changes))
 
     def test_preflight_has_no_build_side_effect(self):
         ipsw = self.folder / 'test.ipsw'
         with zipfile.ZipFile(ipsw, 'w') as archive:
-            archive.writestr('BuildManifest.plist', plistlib.dumps({'ProductVersion': '27.2.1',
-                                                                    'ProductBuildVersion': '26B131'}))
+            archive.writestr('BuildManifest.plist', plistlib.dumps({'ProductVersion': '27.3',
+                                                                    'ProductBuildVersion': '26C62'}))
         cfg = config.defaults()
         cfg.update(ipsw=str(ipsw), out=str(self.folder / 'out/test.img'))
         config.save_profile(self.path, cfg)
@@ -118,15 +125,18 @@ class ProfileTests(LocalTest):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(config.check(profile, None, self.folder), 0)
             self.assertFalse((self.folder / 'out').exists())
-            (self.folder / 'malum_mlog.img').touch()
+            (self.folder / 'R3ID.TXT').touch()  # a logging profile's BOOT files, this profile logs nothing
             self.assertNotEqual(config.check(profile, None, self.folder), 0)
 
     @unittest.skipUnless(Path('/usr/bin/ssh-keygen').is_file(), 'needs OpenSSH')
-    def test_single_public_key_only(self):
+    def test_public_keys_only(self):
         pub = b'ssh-ed25519 ' + base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + bytes(range(32))) + b' test\n'
-        self.path.write_bytes(pub)
-        config.public_key(self.path)
-        for bad in (pub * 2, b'ssh-ed25519 invalid', b'not a public key', b''):
+        restricted = b'from="192.168.0.0/16,10.0.0.0/8",restrict,pty ' + pub
+        for good in (pub, pub * 2, restricted + b'# comment\n' + pub):
+            self.path.write_bytes(good)
+            config.public_key(self.path)
+        for bad in (b'ssh-ed25519 invalid', b'not a public key', b'', b'-----BEGIN OPENSSH ' + b'PRIVATE' + b' KEY-----\n',
+                    pub.replace(b' test', b'\0'), b'restrict\n'):
             self.path.write_bytes(bad)
             with self.assertRaises(config.ConfigError):
                 config.public_key(self.path)
@@ -175,12 +185,17 @@ class LogTests(LocalTest):
             self.assertFalse(list(self.out.iterdir()))
 
     def test_setup_requires_explicit_log_user(self):
-        self.path.write_text('{"skip_setup":false,"fetch_logs":true}')
+        self.path.write_text('{"skip_setup":false,"fetch_logs":true,"ssh":{"enabled":false,"root":false}}')
         self.args.ssh = '192.168.1.50'
         with self.assertRaisesRegex(ValueError, '--user'):
             logs.ssh_client(self.args)
         self.args.user = 'lab'
         self.assertEqual(logs.ssh_client(self.args)[-1], 'lab@192.168.1.50')
+
+    def test_root_keys_mean_the_root_user(self):
+        self.path.write_text('{"fetch_logs":true}')  # the template installs the keys for root
+        self.args.ssh = '192.168.1.50'
+        self.assertEqual(logs.ssh_client(self.args)[-1], 'root@192.168.1.50')
 
     def test_no_ssh_without_opt_in_or_valid_target(self):
         self.args.boot = None
@@ -198,7 +213,7 @@ class LogTests(LocalTest):
             command.assert_not_called()
 
     def test_ssh_only_copies_nonempty_logs_and_fails_closed(self):
-        self.path.write_text('{"fetch_logs":true,"account":{"name":"lab"}}')
+        self.path.write_text('{"fetch_logs":true,"account":{"name":"lab"},"ssh":{"root":false}}')
         self.args.boot = None
         self.args.ssh = '192.168.1.50'
         ok = sp.CompletedProcess([], 0, b'diagnostic')

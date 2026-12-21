@@ -200,7 +200,7 @@ B26C62 = KernelBuild(
 
 BUILDS = {b.build: b for b in (B26B131, B26C62)}
 BY_VERSION = {b.version: b for b in BUILDS.values()}
-DEFAULT = B26B131
+DEFAULT = B26C62  # new images are built as macOS 27.3; 27.2.1 is the one verified on the board
 
 
 def resolve(name: str | None = None) -> KernelBuild:

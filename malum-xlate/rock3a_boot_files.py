@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Render the ROCK 3A boot script (config/rock3a-malum.cmd) for one packed kernel image.
+"""Render the ROCK 3A boot script (config/rock3a-boot.cmd) for one packed kernel image.
+
+Writes boot.scr, boot.cmd, MLOGLAYOUT.JSON and a copy of the board DTB (rk3568-rock-3a.dtb, the name the
+script loads) into the output directory.
 
 Besides the file sizes the script needs where XNU keeps its kernel message buffer, so the next boot
 after a watchdog reset can save it (MSGHDR.BIN, MSGBUF.BIN). XNU's `struct msgbuf` is statically
@@ -7,7 +10,7 @@ initialised in __DATA as {MSG_MAGIC 0x063061, size, bufx 0, bufr 0, bufc}; bufc 
 whose low 30 bits are the target's offset from the kernelcache base. The flat kernel image is copied
 to KC_PA unchanged (malum_pack.py), so a file offset is also the physical offset from KC_PA.
 
-Usage: rock3a_boot_files.py --kc KC.img --kernel malum_mlog.img --dtb rk3568-rock-3a.dtb --out DIR
+Usage: rock3a_boot_files.py --kc KC.img --kernel rock-boot.img --dtb downloads/rk3568-rock-3a.dtb --out DIR
 """
 from __future__ import annotations
 
@@ -27,7 +30,8 @@ KC_PA = 0x43004000            # malum_pack.py: the kernelcache is copied flat to
 KC_VA = 0xFFFFFE0007004000    # vma2 kernelcache base (first segment); VA - KC_VA == file offset
 MSG_MAGIC = 0x063061
 HDR_DUMP_LEN = 0x2000         # MSGHDR.BIN: two pages, the struct may straddle a page boundary
-TEMPLATE = HERE.parent / "config" / "rock3a-malum.cmd"
+TEMPLATE = HERE.parent / "config" / "rock3a-boot.cmd"
+DTB_NAME = "rk3568-rock-3a.dtb"  # the name config/rock3a-boot.cmd loads
 
 
 def find_msgbuf(kc: bytes) -> dict:
@@ -102,6 +106,9 @@ def main() -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "boot.cmd").write_text(text)
     (a.out / "boot.scr").write_bytes(boot_scr.build(text.encode()))
+    dtb = a.dtb.read_bytes()
+    if (a.out / DTB_NAME).resolve() != a.dtb.resolve():
+        (a.out / DTB_NAME).write_bytes(dtb)
     (a.out / "MLOGLAYOUT.JSON").write_text(json.dumps(layout(msgbuf), indent=1, sort_keys=True) + "\n")
     print(f"msgbuf: struct {msgbuf['struct_pa']:#x}, buffer {msgbuf['buf_pa']:#x} ({msgbuf['size']:#x} bytes)")
     print("boot.scr", hashlib.sha256((a.out / "boot.scr").read_bytes()).hexdigest())

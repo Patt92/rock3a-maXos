@@ -92,19 +92,20 @@ def _tlv(tag: int, value: bytes) -> bytes:
 
 
 class TestDefaultBuild(unittest.TestCase):
-    def test_27_2_1_stays_the_default(self):
+    def test_27_3_is_the_default(self):
         import json
         import os
         from unittest import mock
         import build_nvme_image
         import install_media
         cfg = json.loads((ROOT / "config/rock3a-image.example.json").read_text())
-        self.assertEqual(cfg["os"], "27.2.1")
-        self.assertEqual((kb.DEFAULT.build, kb.DEFAULT.version), ("26B131", "27.2.1"))
+        self.assertEqual(cfg["os"], "27.3")
+        self.assertEqual((kb.DEFAULT.build, kb.DEFAULT.version), ("26C62", "27.3"))
+        # the download helper keeps the release it has a pinned URL for; the ROCK image passes --build itself
         self.assertEqual((install_media.BUILD, install_media.VERSION), ("26B131", "27.2.1"))
         env = {k: v for k, v in os.environ.items() if k != "MALUM_BUILD"}
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(build_nvme_image.build_parser().parse_args([]).build, "26B131")
+            self.assertEqual(build_nvme_image.build_parser().parse_args([]).build, "26C62")
 
 
 class TestTrustCacheContainers(unittest.TestCase):

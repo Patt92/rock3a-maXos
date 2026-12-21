@@ -17,6 +17,7 @@ from xml.parsers.expat import ExpatError
 from pathlib import Path
 
 import macos_account
+import ssh_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / 'config/rock3a-image.json'
@@ -32,6 +33,16 @@ class ConfigError(ValueError):
 
 def defaults() -> dict:
     return json.loads(EXAMPLE.read_text())
+
+
+def default_password() -> str:
+    """The documented first-boot password of the template (change it after the first login)."""
+    return defaults()['account']['password']
+
+
+def stored_password(cfg: dict) -> bool:
+    """A password other than the template's default is a secret and needs a private profile file."""
+    return bool(cfg['account']['password']) and cfg['account']['password'] != default_password()
 
 
 def merge(base: dict, override: dict, path: str = '') -> dict:
@@ -69,7 +80,7 @@ def read_profile(path: Path) -> dict:
         cfg = merge(defaults(), json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_fields))
     except (UnicodeError, json.JSONDecodeError) as error:
         raise ConfigError(f'{path}: {error}') from None
-    if cfg['account']['password'] and (stat.S_IMODE(path.stat().st_mode) != 0o600 or path.stat().st_uid != os.getuid()):
+    if stored_password(cfg) and (stat.S_IMODE(path.stat().st_mode) != 0o600 or path.stat().st_uid != os.getuid()):
         raise ConfigError(f'{path}: Passwort im Profil erfordert eigenen Besitz und chmod 600')
     return cfg
 
@@ -104,6 +115,8 @@ def validate_settings(cfg: dict) -> None:
     if out.resolve().is_relative_to((ROOT / 'images/boot').resolve()):
         raise ConfigError('Das Plattenimage darf nicht in images/boot liegen')
     account = cfg['account']
+    if not account['full_name'].strip() or len(account['full_name']) > 64:
+        raise ConfigError('account.full_name: 1 bis 64 Zeichen')
     if cfg['skip_setup']:
         try:
             macos_account.check_name(account['name'])
@@ -113,7 +126,7 @@ def validate_settings(cfg: dict) -> None:
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
     else:
-        if account['auto_login'] or account['password']:
+        if account['auto_login'] or stored_password(cfg):
             raise ConfigError('Mit Ersteinrichtung: account.auto_login ausschalten und account.password leer lassen.')
         if cfg['ssh']['enabled'] and not cfg['ssh']['root']:
             raise ConfigError('Ohne vorab angelegtes Konto ist kein Benutzer-SSH möglich. SSH ausschalten.')
@@ -124,22 +137,24 @@ def validate_settings(cfg: dict) -> None:
         raise ConfigError('graphics.present benötigt graphics.bootfb')
     if (gfx['mfb'] or gfx['present_test']) and not gfx['present']:
         raise ConfigError('graphics.mfb und graphics.present_test benötigen graphics.present')
+    if gfx['mali'] and not gfx['metal']:
+        raise ConfigError('graphics.mali benötigt graphics.metal')
+    if gfx['hdmi_hz'] not in (50, 60):
+        raise ConfigError('graphics.hdmi_hz: 60 oder 50')
 
 
 def public_key(path: Path) -> None:
     if not path.is_file() or path.is_symlink():
         raise ConfigError(f'SSH ist an, aber {path} fehlt oder ist ein Link')
-    if path.stat().st_size > 16384:
-        raise ConfigError('Schlüsseldatei zu groß')
-    raw = path.read_bytes().strip()
-    if len(raw.splitlines()) != 1 or not raw.startswith((b'ssh-', b'ecdsa-', b'sk-')) or b'\0' in raw:
-        raise ConfigError('Der Installer akzeptiert genau einen öffentlichen OpenSSH-Schlüssel ohne Optionen')
-    raw.decode('utf-8')
-    # Only feed a public-key line, never a private key or the path to one.
-    result = subprocess.run(['/usr/bin/ssh-keygen', '-l', '-f', '-'], input=raw + b'\n',
+    try:
+        keys = ssh_keys.authorized_keys(path.read_bytes().decode('utf-8'))
+    except (UnicodeError, ValueError) as exc:
+        raise ConfigError(f'{path}: {exc}') from None
+    # ssh-keygen reads the authorized_keys format, options included; only public key lines reach it.
+    result = subprocess.run(['/usr/bin/ssh-keygen', '-l', '-f', '-'], input=keys.encode() + b'\n',
                             capture_output=True, timeout=10)
-    if result.returncode:
-        raise ConfigError('Ungültiger öffentlicher SSH-Schlüssel')
+    if result.returncode or len(result.stdout.splitlines()) != len(keys.splitlines()):
+        raise ConfigError(f'{path}: ungültiger öffentlicher SSH-Schlüssel')
 
 
 def ipsw_identity(path: Path) -> tuple[str, str]:
@@ -165,8 +180,8 @@ def load_config(path: Path) -> dict:
     version, build = ipsw_identity(ipsw)
     if (version, build) != (cfg['os'], SUPPORTED[cfg['os']]):
         raise ConfigError(f"{ipsw.name}: macOS {version} ({build}), Profil: {cfg['os']}")
-    if cfg['log'] and not path_of(cfg['dtb']).is_file():
-        raise ConfigError(f"Diagnose benötigt die Board-DTB: {cfg['dtb']}")
+    if not path_of(cfg['dtb']).is_file():
+        raise ConfigError(f"Board-DTB fehlt: {cfg['dtb']}")
     if cfg['ssh']['enabled']:
         public_key(path_of(cfg['ssh']['authorized_keys']))
     return cfg
@@ -193,8 +208,8 @@ def save_profile(path: Path, cfg: dict) -> None:
             path.resolve() == CONFIG.resolve() or
             (path.resolve().parent == ROOT / 'config' and path.match('*.local.json'))):
         raise ConfigError('Im Projekt nur config/rock3a-image.json oder config/*.local.json verwenden')
-    if cfg['account']['password']:
-        raise ConfigError('Der Assistent speichert keine Passwörter')
+    if stored_password(cfg):
+        raise ConfigError('Der Assistent speichert keine Passwörter (außer dem Standardpasswort der Vorlage)')
     validate_settings(cfg)
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
@@ -219,7 +234,10 @@ def summary(cfg):
     print(f"Automatische Anmeldung: {mode(account['auto_login'])} · SSH: {mode(ssh['enabled'])}" +
           (f" ({'root' if ssh['root'] else account['name']}, {ssh['authorized_keys']})" if ssh['enabled'] else ''))
     print(f"Verbose: {mode(cfg['verbose'])} · Diagnose mit Watchdog: {mode(cfg['log'])} · SSH-Logabruf: {mode(cfg['fetch_logs'])}")
-    print('Grafik: ' + ', '.join(f'{key}={mode(value)}' for key, value in gfx.items()))
+    print('Grafik: ' + ', '.join(f'{key}={value if key == "hdmi_hz" else mode(value)}' for key, value in gfx.items()))
+    print(f"USB-OTG-Port als Host (5 V am Port): {mode(cfg['usb']['otg_host'])}")
+    if cfg['skip_setup'] and account['password'] == default_password():
+        print(f"Standardpasswort der Vorlage für {account['name']}: nach dem ersten Login ändern.")
     if account['auto_login']:
         print('Achtung: Auto-Login speichert das Passwort reversibel. Der Builder behält eine lokale Kopie.')
 
@@ -236,25 +254,31 @@ def configure(path: Path) -> None:
     if path_of(cfg['ipsw']).is_file():
         version, build = ipsw_identity(path_of(cfg['ipsw']))
         if SUPPORTED.get(version) != build:
-            raise ConfigError(f'macOS {version} ({build}) nicht unterstützt; erwartet 27.2.1 (26B131)')
+            raise ConfigError(f'macOS {version} ({build}) nicht unterstützt; erwartet: ' +
+                              ', '.join(f'{v} ({b})' for v, b in SUPPORTED.items()))
         cfg['os'] = version
     for key, label in [('out', 'Zieldatei'), ('size', 'Image-Größe'), ('hostname', 'Hostname'), ('timezone', 'Zeitzone')]:
         cfg[key] = ask(label, cfg[key])
     account, ssh, gfx = cfg['account'], cfg['ssh'], cfg['graphics']
     cfg['skip_setup'] = yn('macOS-Ersteinrichtung überspringen und Admin vorab anlegen?', cfg['skip_setup'])
-    if account['password']:
+    if stored_password(cfg):
         if not yn('Gespeichertes Passwort beim Speichern aus diesem Profil entfernen?', False):
             print('Nicht gespeichert.')
             return
         account['password'] = ''
     if cfg['skip_setup']:
-        print('Das Passwort wird beim Image-Schritt abgefragt, sofern MALUM_PASSWORD nicht gesetzt ist.')
-        account['name'] = ask('Lokales Administratorkonto', account['name'])
+        if account['password']:
+            print(f'Standardpasswort der Vorlage ({account["password"]}); MALUM_PASSWORD ersetzt es beim Image-Schritt.')
+        else:
+            print('Das Passwort wird beim Image-Schritt abgefragt, sofern MALUM_PASSWORD nicht gesetzt ist.')
+        account['name'] = ask('Lokales Administratorkonto (Kurzname, klein)', account['name'])
+        account['full_name'] = ask('Anzeigename', account['full_name'])
         account['auto_login'] = yn('Automatisch anmelden (Passwort wiederherstellbar!)?', account['auto_login'])
         ssh['enabled'] = yn('SSH im Image anfordern?', ssh['enabled'])
         ssh['root'] = ssh['enabled'] and yn('Schlüssel für root statt für das Konto?', ssh['root'])
     else:
         account['auto_login'] = False
+        account['password'] = ''
         print('Konto erst im macOS-Assistenten einrichten. Benutzer-SSH und Auto-Login sind aus.')
         ssh['enabled'] = yn('Root-SSH ausdrücklich anfordern?', ssh['enabled'] and ssh['root'])
         ssh['root'] = ssh['enabled']
@@ -269,6 +293,10 @@ def configure(path: Path) -> None:
     gfx['present'] = gfx['bootfb'] and yn('Bildausgabe über IOSurface?', gfx['present'])
     gfx['mfb'] = gfx['present'] and yn('IOMobileFramebuffer?', gfx['mfb'])
     gfx['metal'] = yn('Metal-Gerät anfordern?', gfx['metal'])
+    gfx['mali'] = gfx['metal'] and yn('Mali-G52-Treiber laden (GPU-Pfad bleibt pro Boot ein Opt-in)?', gfx['mali'])
+    gfx['hdmi_hz'] = 50 if yn('HDMI mit 50 statt 60 Hz (z. B. PiKVM V1–V3)?', gfx['hdmi_hz'] == 50) else 60
+    cfg['usb']['otg_host'] = yn('OTG-Port als USB-Host (legt 5 V an; nie mit einem zweiten Rechner verbinden)?',
+                                cfg['usb']['otg_host'])
     gfx['present_test'] = gfx['present'] and yn('RGB-Test mit Pfeil beim Start?', gfx['present_test'])
     cfg = merge(defaults(), cfg)
     validate_settings(cfg)
@@ -341,8 +369,7 @@ def check(cfg: dict, bundle: Path | None, boot: Path) -> int:
     if cfg['log']:
         issues.append('Diagnoseprofil: Installer und BOOT erwarten verschiedene Dateinamen; DTB und R3LOG fehlen im Ablauf.')
     if boot.is_dir():
-        expected = 'malum_mlog.img' if cfg['log'] else 'malum_rock3a.img'
-        if any(f.name != expected for f in boot.glob('*.img')):
+        if any(f.name != 'rock-boot.img' for f in boot.glob('*.img')) or (boot / 'R3ID.TXT').exists() != cfg['log']:
             issues.append('images/boot enthält ein anderes Profil. Keine Dateien wurden entfernt.')
     for item in issues:
         print('Prüfen:', item, file=sys.stderr)

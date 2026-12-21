@@ -34,14 +34,18 @@ def check_password(secret: str) -> str:
     return secret
 
 
-def record(name: str, secret: str, salt: bytes | None = None) -> dict:
-    """The dslocal user record, with a SALTED-SHA512-PBKDF2 ShadowHash."""
+def record(name: str, secret: str, salt: bytes | None = None, realname: str | None = None) -> dict:
+    """The dslocal user record, with a SALTED-SHA512-PBKDF2 ShadowHash. realname is the display name
+    (the login window's), the short name when omitted."""
     check_name(name)
     check_password(secret)
+    realname = realname or name
+    if not realname.isprintable() or len(realname) > 64:
+        raise ValueError("the display name must be printable and at most 64 characters")
     salt = salt if salt is not None else os.urandom(32)
     shadow = {"salt": salt, "iterations": PBKDF2_ITERATIONS,
               "entropy": hashlib.pbkdf2_hmac("sha512", secret.encode(), salt, PBKDF2_ITERATIONS, 128)}
-    return dict(name=[name], realname=[name], uid=[str(UID)], gid=[str(GID)], home=["/Users/" + name],
+    return dict(name=[name], realname=[realname], uid=[str(UID)], gid=[str(GID)], home=["/Users/" + name],
                 shell=["/bin/zsh"], generateduid=[str(uuid4()).upper()], passwd=["********"],
                 authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
                 ShadowHashData=[plistlib.dumps({"SALTED-SHA512-PBKDF2": shadow}, fmt=plistlib.FMT_BINARY)])

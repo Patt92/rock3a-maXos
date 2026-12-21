@@ -31,11 +31,14 @@ KEXT = ROOT / "malum-kext"
 BOOT = ROOT / "images/boot"
 WORK = ROOT / "build/rock3a-image"
 ROOTFS = ROOT / "build/macos27-rootfs"
-# 32 bytes; config/rock3a-malum.cmd only checks the size. The second line pads 26C62 to 32 bytes.
+# 32 bytes; config/rock3a-boot.cmd only checks the size. The second line pads 26C62 to 32 bytes.
 LOG_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n",
               "26C62": b"ROCK3A-MALUM-26C62-BOOT-V2-LOG\n\n"}
-# Metal bundles to install and trust: the mfcpu build first, then the earlier CPU compositor one.
-BUNDLES = ("build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle",
+# Metal bundles to install and trust, first match wins: the current build (CPU back end and Mali-G52 path,
+# `python3 scripts/build-rock3a-metal-bundle.py --out build/rock3a-metal/MalumRock3aMetal.bundle`), then
+# earlier ones.
+BUNDLES = ("build/rock3a-metal/MalumRock3aMetal.bundle",
+           "build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle",
            "build/rock3a-metal-bundle/MalumRock3aMetal.bundle")
 
 sys.path.insert(0, str(XLATE))
@@ -57,8 +60,14 @@ def boot_args(cfg: dict) -> str:
             args.append("rock3a_mfb=1")
     if graphics["metal"]:
         args.append("rock3a_metal=1")
+    if graphics["mali"]:
+        args.append("rock3a_mali=1")
+    if graphics["hdmi_hz"] == 50:
+        args.append("rock3a_hdmi_hz=50")
     if graphics["present_test"]:
         args.append("rock3a_present_test=1")
+    if cfg["usb"]["otg_host"]:
+        args.append("rock3a_usb_otg=1")
     return " ".join(args)
 
 
@@ -70,8 +79,11 @@ def metal_bundle() -> Path | None:
     return None
 
 
+KERNEL = "rock-boot.img"  # one name for both profiles; R3ID.TXT on BOOT turns the RAM log on
+
+
 def kernel_name(cfg: dict) -> str:
-    return "malum_mlog.img" if cfg["log"] else "malum_rock3a.img"
+    return KERNEL
 
 
 def run(cmd: list, env: dict | None = None, sudo: bool = False) -> None:
@@ -119,12 +131,14 @@ def build_boot(cfg: dict) -> None:
     if cfg["verbose"]:
         pack.append("--rock3a-verbose")
     run(pack, env)
+    token = BOOT / "R3ID.TXT"
     if cfg["log"]:
-        (BOOT / "R3ID.TXT").write_bytes(LOG_TOKENS[SUPPORTED[cfg["os"]]])
-        run([sys.executable, XLATE / "rock3a_boot_files.py", "--kc", work / "vma2_arm64_e.img",
-             "--kernel", kernel, "--dtb", path_of(cfg["dtb"]), "--out", BOOT], env)
-    else:
-        run([sys.executable, XLATE / "boot_scr.py", ROOT / "config/rock3a-boot.cmd", BOOT / "boot.scr"], env)
+        token.write_bytes(LOG_TOKENS[SUPPORTED[cfg["os"]]])
+    elif token.exists():
+        token.unlink()  # this build's own marker file; without it the script boots without the RAM log
+    # One script for both profiles (config/rock3a-boot.cmd), with the board DTB next to the kernel.
+    run([sys.executable, XLATE / "rock3a_boot_files.py", "--kc", work / "vma2_arm64_e.img",
+         "--kernel", kernel, "--dtb", path_of(cfg["dtb"]), "--out", BOOT], env)
     (BOOT / "INFO.TXT").write_text(
         f"Project Malum, Radxa ROCK 3A (RK3568), macOS {cfg['os']} ({SUPPORTED[cfg['os']]})\n"
         f"boot-args: {boot_args(cfg)}{' -v' if cfg['verbose'] else ''}\n"
@@ -143,7 +157,7 @@ def account_record(cfg: dict, work: Path) -> tuple[Path, Path | None]:
         secret = getpass.getpass(f"password for {cfg['account']['name']}: ")
         if secret != getpass.getpass("repeat: "):
             raise SystemExit("the passwords differ")
-    rec = macos_account.record(cfg["account"]["name"], secret)
+    rec = macos_account.record(cfg["account"]["name"], secret, realname=cfg["account"]["full_name"])
     path = work / "account.plist"
     if path.exists():
         path.unlink()

@@ -13,7 +13,7 @@ GUID = 'a56ad94a-e944-4127-aaef-29eac51cb0d4'
 
 class TestLogFix(unittest.TestCase):
     def test_hex_checkpoint_lengths(self):
-        cmd = (ROOT/'config/rock3a-malum.cmd').read_text()
+        cmd = (ROOT/'config/rock3a-boot.cmd').read_text()
         for key, val in (('@KERNEL_NAME@','malum_rock3a.img'),('@KERNEL_HEX@','4e69040'),('@DTB_HEX@','1ea60'),
                          ('@MSGHDR_PA@','0x46b86000'),('@MSGBUF_PA@','0x46c09000'),('@MSGBUF_HEX@','21000')):
             cmd = cmd.replace(key, val)

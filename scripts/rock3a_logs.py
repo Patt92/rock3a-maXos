@@ -75,9 +75,10 @@ def ssh_client(args) -> list[str]:
     if not cfg['fetch_logs']:
         raise ValueError('SSH-Logabruf ist aus. In configure separat erlauben (fetch_logs).')
     ip = runpy.run_path(str(HERE / 'rock3a-session.py'))['board'](args.ssh)
-    if not cfg['skip_setup'] and args.user is None:
+    # the profile's keys belong to root with ssh.root, otherwise to the account
+    if not cfg['skip_setup'] and not cfg['ssh']['root'] and args.user is None:
         raise ValueError('Kein Profilkonto: für den SSH-Abruf --user mit dem tatsächlichen Benutzernamen angeben.')
-    user = args.user if args.user is not None else cfg['account']['name']
+    user = args.user if args.user is not None else 'root' if cfg['ssh']['root'] else cfg['account']['name']
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,30}', user):
         raise ValueError('Ungültiger SSH-Benutzer')
     cmd = ['/usr/bin/ssh', '-F', '/dev/null', '-nT', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',

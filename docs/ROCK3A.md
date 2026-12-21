@@ -38,7 +38,7 @@ rock3a_usb_otg=1`. The GPU path is on only while `/private/tmp/malum_mali_on` ex
 | U-Boot / EL2 | A55 affinity, UART2, 24 MHz check, firmware FDT and Group 1 GICv3 timer path. No XNU serial tty. |
 | NVMe | Polled PCIe3x2 on a link already trained by U-Boot. Checks power, clocks, reset, endpoint class and BAR0. Not a cold PCIe PHY initializer. |
 | Ethernet | [GMAC1](../malum-kext/rock3a/eth_dwmac_rk3568.cpp) in RGMII-ID mode with RTL8211F/VD at address 0. Polled BSD en0 with DHCP and SSH. |
-| USB | [DWC3 host](../malum-kext/rock3a/xhci_host_rk3568.cpp) and shared xHCI HID and bulk-only mass storage after root selection, USB 2.0 speeds. The OTG controller only with `rock3a_usb_otg=1`. Live port state in `ioreg` (`UsbXhciN*`). No EHCI/OHCI or UASP. |
+| USB | [DWC3 host](../malum-kext/rock3a/xhci_host_rk3568.cpp) and shared xHCI HID and bulk-only mass storage after root selection; SuperSpeed only when U-Boot left the combphy locked. The OTG controller only with `rock3a_usb_otg=1`. Live port state in `ioreg` (`UsbXhciN*`). No EHCI/OHCI or UASP. |
 | HDMI | [VOP2 Smart0 → VP0 → DW-HDMI](../malum-kext/rock3a/display_rk3568.cpp), 1080p60 or 1080p50 (`rock3a_hdmi_hz`). No hotplug, audio or EDID mode selection. |
 | Display service | [IOMobileFramebuffer](../malum-kext/rock3a/mfb_rk3568.cpp) (`rock3a_mfb=1`) for WindowServer, with the kernel's RGBA16F conversion. |
 | Metal | Plug-in with the [CPU shader back end](#cpu-shader-back-end-mfcpu) and the [Mali-G52 path](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) (`rock3a_metal=1`, `rock3a_mali=1`). |
@@ -74,14 +74,16 @@ with synthetic KPIs and `-Werror` in temporary directories. It never writes a de
 - An NVMe SSD in the M.2 M-key slot (PCIe 3.0 x2).
 - U-Boot (mainline, `rock-3a-rk3568_defconfig`, with TF-A BL31) on microSD, eMMC or SPI flash, with
   PCIe, NVMe, `part uuid` and `fdt` commands. It must boot at EL2.
-- A 3.3 V USB serial adapter on the debug header at **1500000 8N1** (UART2, the U-Boot console).
+- Optional: a 3.3 V USB serial adapter on the debug header at **1500000 8N1** (UART2, the U-Boot console).
+  Day-to-day work goes over SSH; the RAM boot log covers boots without a network.
 
 ## Firmware prerequisites
 
 - Use a single NVMe namespace, BOOT on `nvme 0:1` and APFS on `nvme 0:2`. The U-Boot control FDT
   must identify both `radxa,rock3a` and `rockchip,rk3568`. The kext refuses fixed board MMIO if
   either string is missing. This check is later than the stage-1 copies, not a RAM-size guard.
-- Connect a 1080p60 monitor **before** power-on. Firmware must leave the display unused, both VOP
+- Connect the display **before** power-on (1080p60, or 1080p50 with `rock3a_hdmi_hz=50` for capture devices
+  such as a PiKVM V1–V3, which stop at 50 Hz). Firmware must leave the display unused, both VOP
   IOMMUs in direct mode, and the HDMI supplies and parent clocks available. A live or incompatible
   pipeline is rejected. The console producer needs a DMA-visible mapping of the reserved memory.
 - GMAC1 needs a powered PHY, external 125 MHz and correct I/O voltage. Supply a valid MAC via the
@@ -90,8 +92,9 @@ with synthetic KPIs and `-Werror` in temporary directories. It never writes a de
   recovery from a fatal DMA fault.
 - Use the dedicated USB 3 host connector for a keyboard, mouse or hub. Start with USB 2 devices.
   SuperSpeed requires an already configured and locked combphy. Do not leave a U-Boot USB stack
-  doing DMA at handoff. The OTG port is disabled by default; **never force host mode with a second
-  host connected** because this drives VBUS. The black EHCI/OHCI ports are outside this driver.
+  doing DMA at handoff. The OTG port is disabled by default; `rock3a_usb_otg=1` puts it in host mode
+  (verified with a PiKVM's USB keyboard/mouse gadget). **Never enable it with a second host connected**,
+  because it drives VBUS. The black EHCI/OHCI ports are outside this driver.
 - With `--extra-args`, keep `malum_rock3a=1` in the string. For isolation, the switches
   `rock3a_hdmi=0`, `malum_eth=0`, `malum_eth_phyreset=0` and `rock3a_usb=0` are documented in the
   [driver table](../malum-kext/README.md). These are XNU arguments, not U-Boot `bootargs`.
@@ -101,6 +104,15 @@ with synthetic KPIs and `-Werror` in temporary directories. It never writes a de
 See [ROCK3A-INSTALL.md](../ROCK3A-INSTALL.md) for the current profile wizard, preflight,
 read-only log collection and known Mac image limitations. The historical steps below describe
 individual experiments, not a verified installation procedure for a fresh checkout.
+
+Current BOOT layout (2026-12-21), produced by `./rock3a-image boot`: one flat FAT32 partition with
+`rock-boot.img` (kernel image), `boot.scr`/`boot.cmd` rendered from the only boot script,
+[`config/rock3a-boot.cmd`](../config/rock3a-boot.cmd) (the script the board runs; formerly
+`rock3a-malum.cmd`), the board DTB `rk3568-rock-3a.dtb` from `downloads/` (in Git, see
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)), `MLOGLAYOUT.JSON`, `INFO.TXT`, `SHA256SUMS`, and for a
+logged run `R3ID.TXT` with an empty `R3LOG/`. A fresh checkout needs only the IPSW in `downloads/`; the
+public SSH keys and the DTB are committed. The Armbian, probe, trace and power-test scripts are gone; boards
+installed before this change keep their `malum_*.img` names until their BOOT is rewritten.
 
 Build host: an Apple-silicon Mac is preferred and can do the whole flow (kernel, BOOT and the
 APFS image). Linux is supported for the kernel/BOOT half only. Open TODO for Linux builds:
@@ -127,7 +139,7 @@ The result used here is `build/rock3a-boot-v2/` and holds flat files only, becau
 | File | Contents |
 |---|---|
 | `malum_rock3a.img` | 82,219,072 bytes (0x4E69040). Stage 1, EL2 stub, merged TrustCache (19,589 entries from six IPSW files), Apple DeviceTree (text console, framebuffer at `0xEF800000`), boot_args, translated kernelcache with the ROCK 3A driver suite (hook `0xFFFFFE0008D9DE50`) |
-| `boot.scr` / `boot.cmd` | `config/rock3a-malum.cmd` rendered with the real file sizes; byte-identical to `mkimage -A arm64 -O linux -T script -C none -n boot.scr` |
+| `boot.scr` / `boot.cmd` | `config/rock3a-malum.cmd` (now `config/rock3a-boot.cmd`) rendered with the real file sizes; byte-identical to `mkimage -A arm64 -O linux -T script -C none -n boot.scr` |
 | `rk3568-rock-3a.dtb` | Armbian 26.11.3 ROCK 3A DTB, 125,536 bytes, the tree the running Debian 6.18.65 kernel used |
 | `R3ID.TXT`, `INFO.TXT`, `SHA256SUMS` | 32-byte token (hex `20`) for optional U-Boot checkpoints, notes, digests |
 
@@ -539,7 +551,7 @@ The display client remained active at 21 minutes. Reproduce in a board shell, wi
   `build/debian-rock3a/LOGS/400e661b/DMESG.LOG:717–729` identifies a Mali-G52 (0x7402) via Panfrost.
   The firmware DTB describes `arm,mali-bifrost` at 0xfde60000 with GPU and bus clocks, a power domain,
   a supply and job/MMU/GPU interrupts. This proves neither a macOS driver nor current power state.
-- The Pi [accelerator](../malum-kext/malum_v3d_service.cpp) publishes the plug-in name and device class.
+- The Pi [accelerator](../old/malum-kext/malum_v3d_service.cpp) publishes the plug-in name and device class.
   `RavynV3DMTLDevice::initWithAcceleratorPort:options:` still opens the service and calls
   [malum_probe_gpu](../malum-metal/v3d/iokit_probe.h) under `MALUM_CPU_ONLY`. That probe requires V3D 7.1,
   QPUs and queue support. The existing display mapping and AIR-to-QPU backend are also hardware-specific.
@@ -622,7 +634,7 @@ WindowServer's own render pipelines through the existing CPU rasterizer.
 ### Metal device discovery on the ROCK (read-only, 2026-12-20)
 
 The Pi 5 path on 26B131 ([malum-xlate README](../malum-xlate/README.md) step 4,
-[malum_v3d_service.cpp](../malum-kext/malum_v3d_service.cpp)) needs three parts:
+[malum_v3d_service.cpp](../old/malum-kext/malum_v3d_service.cpp)) needs three parts:
 
 1. A kernel service of class `IOAccelerator` (or `IOGPU`) with `IOMatchCategory=IOAccelerator`,
    `MetalPluginName` and `MetalPluginClassName`. Metal opens it and calls
@@ -1374,6 +1386,21 @@ Faster ALU build, **installed** 2026-12-20 (board time 14:02):
 
 ## Mali-G52 (experimental, boot-arg `rock3a_mali=1`, default off)
 
+**Current state (2026-12-21):**
+- M1–M10 reached on the board. WindowServer's render passes run on the GPU when `/private/tmp/malum_mali_on`
+  exists; anything the GPU cannot take or that fails is drawn on the CPU with the reason in
+  `/private/tmp/malum-rock3a-cpu.log`.
+- GPU programs of WindowServer's pipelines compile on a background thread. Shaders above 10 000 NIR
+  instructions (QuartzCore's `fixed_vert_lph_gen` uber shader) stay on the CPU.
+- Open: about a third of the `glass_background_cr_lph` and `fixed_frag_lph_cpf` load passes end in 0x5b
+  (IMPRECISE_FAULT), the first one sometimes in 0x51. No MMU or GPU bus fault comes with them. Everything
+  tried so far left the rate unchanged (details in the M10f notes at the end of this section).
+- Diagnostics: letters in `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`), pass dumps
+  `/private/tmp/mfmali-fail-N.bin` (with each draw's buffers), framebuffer dumps via `touch
+  /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`).
+
+The milestones below are the log of how this was reached, starting with M1.
+
 [`gpu_mali_rk3568.hpp`](../malum-kext/rock3a/gpu_mali_rk3568.hpp) and `gpu_mali_rk3568.cpp`. Milestone M1:
 power and identify the GPU, nothing is submitted yet. Sources: Linux panfrost (`panfrost_regs.h`,
 `panfrost_gpu.c`, `panfrost_features.h`), `pm-domains.c` (`DOMAIN_RK3568("gpu", BIT(0), BIT(1))`) and
@@ -1829,6 +1856,12 @@ Still open:
   were no failures, but then the vertices collapse and the fragment shaders do not run, so that run proves
   nothing. No buffer address was misaligned. The glass shader's buffer loads do not depend on loaded data. Failure dumps
   now carry each draw's bound buffers (64 KiB each). Cause still open.
+- Fault registers (BOOT mali50, kernel `build/work-rock3a-gpufault`): selector 11 now also returns
+  GPU_IRQ_RAWSTAT, GPU_FAULTSTATUS/ADDRESS and the AS fault status of every light chain (15 outputs; plug-in and
+  `rock3a-mali` updated with it). For the failing passes: MMU_RAWSTAT 0, GPU_FAULTSTATUS 0, AS1 FAULTSTATUS 0,
+  GPU_IRQ_RAWSTAT 0x600 (power bits only). So 0x5b/0x51 come from shader execution, not from a memory access.
+- Knobs I (job headers invalidate the GPU caches) and D (passes alternate between the two halves of the pass
+  region) are in bundle mali33 (BOOT mali51) but have not been measured yet.
 - Grey login background, timeline (16 screenshots, every 30 s for 8 min after a WindowServer start): 96 % of the
   framebuffer stays the grey of the first frame. Only regions redrawn later (date and clock boxes, the password
   field) show the wallpaper beneath. CoreAnimation logs `timed out fence` about 24 s after the start, then
@@ -1847,6 +1880,16 @@ Still open:
     ran on the Mali-G52. Undo: delete `/var/db/Wallpapers`.
   - Still open: a late in-place update of a layer's IOSurface is never redrawn in full here; on a Mac the
     hardware decoder finishes before the fence times out.
+- 0x5b, further evidence (BOOT mali50/51, bundles mali32/33):
+  - Selector 11 now also returns GPU_IRQ_RAWSTAT, GPU_FAULTSTATUS/ADDRESS and the AS1 fault status (15
+    outputs; plug-in and `rock3a-mali` updated). On 0x5b and 0x51 all of them are zero (GPU_IRQ_RAWSTAT 0x600
+    = power bits only). So these are shader-core exceptions, not memory faults.
+  - The knobs I (Invalidate Cache in every job header) and D (the pass region alternates halves) change
+    nothing, so stale GPU caches are ruled out.
+  - L (late pixel kill) alone 35 %; LK (late kill and no forward pixel kill) gave 18 failures in 707 GPU passes,
+    all within the first 195. The user logged in during that run (no more login-screen glass passes), so it
+    has to be repeated on the login screen. Mesa itself picks WEAK_EARLY for both without depth/stencil (we
+    use FORCE_EARLY).
 
 ## macOS 27.3 (26C62)
 
@@ -1886,16 +1929,18 @@ Limitations:
   and the computed digest is stamped for reruns.
 - Boot arguments, the board DeviceTree patch and the EL2 stub are unchanged.
 
-## Not verified on hardware
+## Hardware assumptions: what the boots showed
 
-These are the assumptions most likely to need fixing on the first boots:
+Assumptions made before the first boot, and what the boots since 2026-12-20 (26B131) showed:
 
-- U-Boot leaves PCIe3x2 trained and powered across `booti` (no device removal that resets the controller).
-- BL31 leaves each redistributor awake and Group 1 Non-secure enabled in `GICD_CTLR`, and its PSCI accepts
-  `core << 8` targets. The shim never touches Group 0; if BL31 does not set `SCR_EL3.FIQ`, nothing changes.
-- AppleARMGICv3 works with a 4-frame redistributor region and the other effects of a non-VMApple GIC-600
-  (the code paths reviewed were its CPU-interface init and SGI send).
-- The `pl031-rtc` and MSI-frame stand-ins (zeroed RAM) are enough for `bsd_init` and AppleARMGICv3. The physical
-  RTC is registered later and only after a successful I2C transaction.
-- The RK3568 PCIe port DMA reaches all of `[0x42F04000, 0xEF800000)` with identity addresses.
-- Cortex-A55 instruction coverage of the userspace shim (the Pi 5 work was done on A76).
+| Assumption | Result |
+|---|---|
+| U-Boot leaves PCIe3x2 trained and powered across `booti`. | Holds: the root file system comes from NVMe on every boot. |
+| BL31 leaves the redistributors awake and Group 1 Non-secure enabled, and its PSCI accepts `core << 8` targets. | Holds: all 4 CPUs come up (after the reset-vector fix of run 6, `and x0, x15, #0xff00`). |
+| AppleARMGICv3 works with a 4-frame redistributor region on the GIC-600. | Holds for timers and SGIs. Device interrupts are not used: every driver polls. |
+| The `pl031-rtc` and MSI-frame stand-ins are enough for `bsd_init` and AppleARMGICv3. | Holds: userspace starts; the HYM8563 registers later (`rtc+`). |
+| RK3568 PCIe DMA reaches all of `[0x42F04000, 0xEF800000)` with identity addresses. | No failure seen, but not tested across the whole range. |
+| The userspace shim covers the Cortex-A55 instructions (the Pi 5 work was done on A76). | WindowServer, loginwindow, SecurityAgent and the login run; no fault has been traced to it. Not a complete coverage proof. |
+
+Still not tried on hardware: macOS 27.3 (`26C62`), 8 GB boards, other U-Boot builds, long-term stability
+beyond hours.

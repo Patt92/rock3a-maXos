@@ -285,7 +285,7 @@ def build_parser():
     ap.add_argument("--board", choices=("pi5", "rock3a"), default="pi5",
                     help="pi5 (Raspberry Pi 5, BCM2712) or rock3a (Radxa ROCK 3A, RK3568; docs/ROCK3A.md)")
     ap.add_argument("--out", type=Path, default=None,
-                    help="default: WORK/kernel_2712_macos27.img (pi5) or WORK/malum_rock3a.img (rock3a)")
+                    help="default: WORK/kernel_2712_macos27.img (pi5) or WORK/rock-boot.img (rock3a)")
     ap.add_argument("--deploy-tftp", action="store_true", help="Deploy kernel to MALUM_TFTP_DIR with matching 24 MHz firmware already staged")
     ap.add_argument("--with-ramdisk", action="store_true", help="Stage 358 MiB APFS ramdisk via initramfs @ 0x10000000")
     ap.add_argument("--el2-ramdisk-check", action="store_true",
@@ -317,7 +317,7 @@ def main():
     args = build_parser().parse_args()
     rock3a = args.board == "rock3a"
     if args.out is None:
-        args.out = WORK / ("malum_rock3a.img" if rock3a else "kernel_2712_macos27.img")
+        args.out = WORK / ("rock-boot.img" if rock3a else "kernel_2712_macos27.img")
     if args.extra_args is None:
         args.extra_args = BOARD_EXTRA_ARGS[args.board]
     if args.rock3a_verbose and not rock3a:

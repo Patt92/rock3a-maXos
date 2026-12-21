@@ -41,6 +41,15 @@ It includes the [TF-A BSD-3-Clause license](old/malum-xlate/rpi5/tf-a.txt),
 [runtime notices](old/malum-xlate/rpi5/tf-a-runtime.txt), [LLVM license](licenses/llvm.txt)
 and both projects' MIT notices.
 
+## ROCK 3A device tree
+
+`downloads/rk3568-rock-3a.dtb` (125,536 bytes, SHA-256 `48d9ece89949fd609a6992c5264ca72b422a862643b68893cd627de5f09a2bf6`)
+is the compiled Radxa ROCK 3A device tree as shipped with Armbian 26.11.3's Linux 6.18.65 kernel, unmodified;
+`config/rock3a-boot.cmd` loads it. Its source is `arch/arm64/boot/dts/rockchip/rk3568-rock-3a.dts` with
+the included RK3568 files of the Linux kernel, which are dual-licensed `GPL-2.0+ OR MIT`; it is
+redistributed here under the MIT option. Corresponding source: the Linux 6.18.65 tree and Armbian's
+kernel patches for that release.
+
 ## Companion Source Forks
 
 1. **ravynOS / XNU / IOKit / Darwin (`src/ravynos`, branch `macos-bringup`)**
