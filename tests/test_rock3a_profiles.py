@@ -125,7 +125,10 @@ class ProfileTests(LocalTest):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(config.check(profile, None, self.folder), 0)
             self.assertFalse((self.folder / 'out').exists())
-            (self.folder / 'R3ID.TXT').touch()  # a logging profile's BOOT files, this profile logs nothing
+            (self.folder / 'boot.scr').touch()
+            (self.folder / 'R3ID.TXT').write_bytes(b'x' * 32)  # a logging profile's BOOT files, this one logs nothing
+            self.assertNotEqual(config.check(profile, None, self.folder), 0)
+            (self.folder / 'R3ID.TXT').unlink()  # the boot script stops without the token
             self.assertNotEqual(config.check(profile, None, self.folder), 0)
 
     @unittest.skipUnless(Path('/usr/bin/ssh-keygen').is_file(), 'needs OpenSSH')

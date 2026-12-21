@@ -190,6 +190,18 @@ class TestBootArgs(unittest.TestCase):
         cfg["graphics"]["present_test"] = True
         self.assertIn("rock3a_present_test=1", image.boot_args(cfg).split())
 
+    def test_every_boot_carries_r3id(self) -> None:
+        # The boot script stops without R3ID.TXT; only 32 bytes arm the RAM log (config/rock3a-boot.cmd).
+        script = (ROOT / "config/rock3a-boot.cmd").read_text()
+        self.assertIn('echo R3: BOOT partition not readable', script)
+        for os_name in ("27.3", "27.2.1"):
+            cfg = image.defaults()
+            cfg["os"] = os_name
+            self.assertNotEqual(len(image.boot_token(cfg)), 32)
+            cfg["log"] = True
+            self.assertEqual(len(image.boot_token(cfg)), 32)
+        self.assertNotIn("unlink", Path(image.__file__).read_text().split("def build_boot")[1].split("def account_record")[0])
+
     def test_profile_names(self) -> None:
         cfg = image.defaults()
         self.assertEqual(image.kernel_name(cfg), "rock-boot.img")

@@ -45,7 +45,7 @@ every value a profile leaves out. It reproduces the configuration that runs on t
 | `graphics.hdmi_hz` | `50` | 1920x1080 at `60` Hz, or `50` Hz for capture devices that stop there (PiKVM V1–V3 on a Raspberry Pi 4). Both run the same 148.5 MHz pixel clock. |
 | `usb.otg_host` | `true` | Puts the OTG USB 3 port in host mode (`rock3a_usb_otg=1`); a PiKVM's keyboard/mouse gadget works there. **This drives 5 V onto the port: never connect it to another computer while this is on.** |
 | `verbose`, `graphics.present_test` | `false` | Text console and the three RGB boxes with an arrow are off. |
-| `log` | `false` | **Diagnostic boot**, not log fetching: may restart the board through the watchdog and then switch it off. Same kernel and script; only the token file `R3ID.TXT` differs. |
+| `log` | `false` | **Diagnostic boot**, not log fetching: may restart the board through the watchdog and then switch it off. Same kernel and script; only the token file `R3ID.TXT` differs (32 bytes: log; otherwise normal boot). BOOT always needs `R3ID.TXT`: without it the script stops and U-Boot falls back to network boot. |
 | `dtb` | `downloads/rk3568-rock-3a.dtb` | The board tree the boot script loads (committed, Armbian 26.11.3). |
 | `fetch_logs` | `false` | Only allows **manual SSH fetching** from this computer. No automatic connection. |
 
@@ -81,8 +81,8 @@ image size, in addition to the IPSW. `48g` is 48 GiB (51.54 GB); plan for an SSD
 **not** a disk image.
 
 BOOT holds `rock-boot.img`, `boot.scr`/`boot.cmd` from the single boot script
-[`config/rock3a-boot.cmd`](config/rock3a-boot.cmd), the board DTB `rk3568-rock-3a.dtb` and, with `log`, the
-token `R3ID.TXT` and an empty `R3LOG/`. The DTB ([provenance](THIRD_PARTY_NOTICES.md#rock-3a-device-tree))
+[`config/rock3a-boot.cmd`](config/rock3a-boot.cmd), the board DTB `rk3568-rock-3a.dtb`, the token `R3ID.TXT`
+(always; 32 bytes with `log`) and, with `log`, an empty `R3LOG/`. The DTB ([provenance](THIRD_PARTY_NOTICES.md#rock-3a-device-tree))
 and the public SSH keys are in Git, so a fresh clone needs only the IPSW in `downloads/` (plus the Metal
 bundle in `prebuilt/`).
 [Board, U-Boot and drivers](docs/ROCK3A.md) · [Template](config/rock3a-image.example.json)

@@ -373,8 +373,10 @@ def check(cfg: dict, bundle: Path | None, boot: Path) -> int:
         print('Hinweis: Kein lokales Metal-Bundle. Der Image-Schritt baut es nicht selbst.')
     if not cfg['graphics']['metal'] and bundle:
         print('Hinweis: Der Image-Schritt wählt vorhandene Bundles unabhängig vom Metal-Schalter aus.')
-    if boot.is_dir():
-        if any(f.name != 'rock-boot.img' for f in boot.glob('*.img')) or (boot / 'R3ID.TXT').exists() != cfg['log']:
+    token = boot / 'R3ID.TXT'
+    if boot.is_dir() and ((boot / 'boot.scr').is_file() or any(boot.glob('*.img'))):
+        if any(f.name != 'rock-boot.img' for f in boot.glob('*.img')) or not token.is_file() \
+                or (token.stat().st_size == 32) != cfg['log']:
             issues.append('images/boot enthält ein anderes Profil. Keine Dateien wurden entfernt.')
     for item in issues:
         print('Prüfen:', item, file=sys.stderr)

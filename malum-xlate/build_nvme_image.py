@@ -216,7 +216,7 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
             for name in names:
                 run("cp", "-X", str(boot_dir / name), str(mnt / name))
             (mnt / "cmdline.txt").write_text(boot_command(CMDLINE_TEMPLATE.read_text(), root_guid))
-            if "R3ID.TXT" in names:
+            if "R3ID.TXT" in names and (boot_dir / "R3ID.TXT").stat().st_size == 32:
                 (mnt / "R3LOG").mkdir()  # the logged ROCK 3A boot writes its run files here; FAT cannot grow /
             files = {name: sha256(mnt / name) for name in names + ["cmdline.txt"]}
             if receipt is not None:

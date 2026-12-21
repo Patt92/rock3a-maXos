@@ -1,8 +1,8 @@
 # The ROCK 3A boot script (RK3568, 4 GB, U-Boot 2026.04 from SPI); the only one. Rendered with the real
 # file sizes by malum-xlate/rock3a_boot_files.py into boot.scr/boot.cmd.
-# BOOT is one flat FAT32 partition: kernel image, this script, the board DTB and, for a logged run, a
-# 32-byte token R3ID.TXT (hex 20) plus an empty R3LOG directory. With the token the script also keeps a
-# RAM boot log and arms the hardware watchdog.
+# BOOT is one flat FAT32 partition: kernel image, this script, the board DTB and the token R3ID.TXT,
+# which must always exist (it is also the readability check). A 32-byte token (hex 20) plus an empty
+# R3LOG directory makes a logged run: the script then keeps a RAM boot log and arms the watchdog.
 # Temporary variables stay in RAM. No env save, no raw block writes, no SPI access.
 setenv r3dev 0
 setenv r3part 1

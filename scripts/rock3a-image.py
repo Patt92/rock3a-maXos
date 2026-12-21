@@ -34,6 +34,16 @@ ROOTFS = ROOT / "build/macos27-rootfs"
 # 32 bytes; config/rock3a-boot.cmd only checks the size. The second line pads 26C62 to 32 bytes.
 LOG_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n",
               "26C62": b"ROCK3A-MALUM-26C62-BOOT-V2-LOG\n\n"}
+# R3ID.TXT must exist on every BOOT: the script reads it first and stops without it ("BOOT partition
+# not readable"), after which U-Boot falls through to network boot. Any size but 32 bytes boots without
+# the RAM log; 26B131's is the one scripts/rock3a-logfix.py switches.
+OFF_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131\n", "26C62": b"ROCK3A-MALUM-26C62\n"}
+
+
+def boot_token(cfg: dict) -> bytes:
+    """Contents of R3ID.TXT: 32 bytes arm the RAM log and watchdog, anything else boots normally."""
+    build = SUPPORTED[cfg["os"]]
+    return LOG_TOKENS[build] if cfg["log"] else OFF_TOKENS[build]
 # Metal bundles to install and trust, first match wins: the current build (CPU back end and Mali-G52 path,
 # `python3 scripts/build-rock3a-metal-bundle.py --out build/rock3a-metal/MalumRock3aMetal.bundle`), then
 # earlier ones.
@@ -82,7 +92,7 @@ def metal_bundle() -> Path | None:
     return None
 
 
-KERNEL = "rock-boot.img"  # one name for both profiles; R3ID.TXT on BOOT turns the RAM log on
+KERNEL = "rock-boot.img"  # one name for both profiles; a 32-byte R3ID.TXT on BOOT turns the RAM log on
 
 
 def kernel_name(cfg: dict) -> str:
@@ -135,11 +145,7 @@ def build_boot(cfg: dict) -> None:
     if cfg["verbose"]:
         pack.append("--rock3a-verbose")
     run(pack, env)
-    token = BOOT / "R3ID.TXT"
-    if cfg["log"]:
-        token.write_bytes(LOG_TOKENS[SUPPORTED[cfg["os"]]])
-    elif token.exists():
-        token.unlink()  # this build's own marker file; without it the script boots without the RAM log
+    (BOOT / "R3ID.TXT").write_bytes(boot_token(cfg))
     # One script for both profiles (config/rock3a-boot.cmd), with the board DTB next to the kernel.
     run([sys.executable, XLATE / "rock3a_boot_files.py", "--kc", work / "vma2_arm64_e.img",
          "--kernel", kernel, "--dtb", path_of(cfg["dtb"]), "--out", BOOT], env)
