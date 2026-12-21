@@ -7,6 +7,8 @@ four Cortex-A55 cores; our drivers handle the RK3568, and Metal runs on the CPU 
 Quick start: [ROCK3A-INSTALL.md](ROCK3A-INSTALL.md). Board details, limits and evidence:
 [docs/ROCK3A.md](docs/ROCK3A.md).
 
+Build on an Apple-silicon Mac; Linux builds the kernel/BOOT half only (needs liblzfse for a fresh IPSW).
+
 ## Layout
 
 | Path | Contents |

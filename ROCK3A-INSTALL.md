@@ -3,6 +3,20 @@
 Ein Klon, eine IPSW, ein Befehl. Gebaut wird entweder komplett auf dem Mac oder in zwei
 Schritten (Linux: BOOT-Dateien, Mac: APFS-Image).
 
+## Bauumgebung: Mac bevorzugt
+
+Der vollständige Ablauf (Kernel/BOOT **und** APFS-Image) ist für einen Apple-silicon-Mac mit
+Xcode Command Line Tools und Homebrew-LLVM gedacht. macOS bringt `/usr/bin/aea` und
+`libcompression` mit; für die IPSW-Extraktion ist nichts weiter nötig.
+
+**Linux baut nur die Kernel-/BOOT-Hälfte.** Offene TODOs für Linux-Builds:
+
+- **liblzfse:** Für eine frische IPSW-Extraktion braucht Linux `liblzfse` (z. B. Paket
+  `liblzfse1`) oder `MALUM_LZFSE_SO` auf die Bibliothek. Auf dem Mac entfällt das.
+- **Profilwechsel in `images/boot`:** Der Ordner wird beim Bauen nicht geleert. Vor einem
+  `boot` mit anderem `log`-Schalter den Ordner selbst leeren; TODO: profilgenaues Aufräumen.
+- **Mac-Image:** `image`/`all` (APFS) bleibt macOS vorbehalten.
+
 ## Was du brauchst
 
 - Apple-silicon-Mac mit macOS, Xcode Command Line Tools (`xcode-select --install`) und

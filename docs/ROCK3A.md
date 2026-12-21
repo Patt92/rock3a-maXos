@@ -77,6 +77,11 @@ macOS. Nothing from Apple is committed to the project. The one-command flow, the
 file (account, SSH, logging, verbose, graphics) and the write instructions are in
 [ROCK3A-INSTALL.md](../ROCK3A-INSTALL.md); the steps below are the same tools spelled out.
 
+Build host: an Apple-silicon Mac is preferred and can do the whole flow (kernel, BOOT and the
+APFS image). Linux is supported for the kernel/BOOT half only. Open TODO for Linux builds:
+`liblzfse` is required to unwrap a fresh IPSW (install `liblzfse1` or set `MALUM_LZFSE_SO`; macOS
+uses `libcompression` instead), and `images/boot` is not cleaned on a profile switch.
+
 ### 1. Linux: kernel image and boot files
 
 Built and verified in this session against the real IPSW and the hardware findings from
