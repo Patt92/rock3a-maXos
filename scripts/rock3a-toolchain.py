@@ -4,7 +4,7 @@
 malum-xlate, malum-kext and malum_pack call `aarch64-linux-gnu-gcc/-as/-objcopy/-nm/-objdump`.
 Those are plain clang/LLVM invocations targeting AArch64 ELF, so this script generates the
 same-named wrappers when the GNU cross tools are absent. On macOS the LLVM binaries come from
-Homebrew (`brew install llvm`); the generated wrappers live in build/toolchain/bin and are only
+Homebrew (`brew install llvm lld`); the generated wrappers live in build/toolchain/bin and are only
 put on PATH for the build command. Nothing is installed system-wide.
 """
 from __future__ import annotations
@@ -20,24 +20,41 @@ BIN = ROOT / "build/toolchain/bin"
 GNU = ("aarch64-linux-gnu-gcc", "aarch64-linux-gnu-as", "aarch64-linux-gnu-objcopy",
        "aarch64-linux-gnu-nm", "aarch64-linux-gnu-objdump")
 BREW = ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin")
+# Homebrew ships LLD as its own formula since LLVM 20 (`brew install llvm lld`).
+BREW_LLD = ("/opt/homebrew/opt/lld/bin", "/usr/local/opt/lld/bin", "/opt/homebrew/bin", "/usr/local/bin")
+
+
+def _brew_prefix(formula: str) -> Path | None:
+    brew = shutil.which("brew")
+    if not brew:
+        return None
+    prefix = subprocess.run([brew, "--prefix", formula], capture_output=True, text=True)
+    path = Path(prefix.stdout.strip()) / "bin"
+    return path if prefix.returncode == 0 and path.is_dir() else None
+
+
+def lld_bin(llvm: Path | None = None) -> Path | None:
+    """Directory holding ld.lld: next to clang, on PATH, or Homebrew's separate lld formula."""
+    if llvm and (llvm / "ld.lld").is_file():
+        return llvm
+    found = shutil.which("ld.lld")
+    if found:
+        return Path(found).parent
+    for candidate in BREW_LLD:
+        if (Path(candidate) / "ld.lld").is_file():
+            return Path(candidate)
+    return _brew_prefix("lld")
 
 
 def llvm_bin() -> Path | None:
-    """Directory holding clang, ld.lld, llvm-objcopy, llvm-nm and llvm-ar."""
-    found = shutil.which("ld.lld")
-    if found and shutil.which("llvm-objcopy") and shutil.which("llvm-ar"):
+    """Directory holding clang, llvm-objcopy, llvm-nm and llvm-ar (ld.lld: see lld_bin)."""
+    found = shutil.which("llvm-objcopy")
+    if found and shutil.which("llvm-ar") and shutil.which("clang") and lld_bin(Path(found).parent):
         return Path(found).parent
-    for candidate in BREW:
-        path = Path(candidate)
-        if (path / "ld.lld").is_file() and (path / "llvm-objcopy").is_file():
+    for candidate in (*BREW, str(_brew_prefix("llvm") or "")):
+        path = Path(candidate) if candidate else None
+        if path and (path / "clang").is_file() and (path / "llvm-objcopy").is_file() and lld_bin(path):
             return path
-    brew = shutil.which("brew")
-    if brew:
-        prefix = subprocess.run([brew, "--prefix", "llvm"], capture_output=True, text=True)
-        if prefix.returncode == 0:
-            path = Path(prefix.stdout.strip()) / "bin"
-            if (path / "ld.lld").is_file():
-                return path
     return None
 
 
@@ -76,9 +93,11 @@ def prepare() -> dict[str, str]:
     llvm = llvm_bin()
     if llvm is None:
         raise SystemExit("no AArch64 cross toolchain: install the aarch64-linux-gnu-* tools or, on macOS, "
-                         "`brew install llvm`")
+                         "`brew install llvm lld`")
     wrappers(BIN, llvm)
-    path = f"{BIN}:{llvm}:{os.environ.get('PATH', '')}"
+    lld = lld_bin(llvm)
+    extra = "" if lld == llvm else f"{lld}:"
+    path = f"{BIN}:{llvm}:{extra}{os.environ.get('PATH', '')}"
     return {"PATH": path, "MALUM_CROSS_TOOLCHAIN": "clang"}
 
 

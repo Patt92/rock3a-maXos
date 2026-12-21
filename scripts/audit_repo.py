@@ -26,6 +26,12 @@ ACTIVE_DIRS = (
     ".github",
 )
 
+# Mach-O files this project builds itself from its own, Mesa (MIT) and LLVM (Apache-2.0) sources; no Apple
+# code is linked in statically (prebuilt/README.md). Everything else Mach-O stays forbidden.
+PROJECT_MACHO = frozenset({
+    "prebuilt/rock3a-metal/MalumRock3aMetal.bundle/Contents/MacOS/MalumRock3aMetal",
+})
+
 ACTIVE_ROOT_FILES = (
     "README.md",
     "rock3a",
@@ -119,7 +125,7 @@ def audit_tree(scan_root: Path, use_git: bool = True) -> tuple[list[str], int, i
             violations.append(f"{rel}: failed to read file ({exc})")
             continue
 
-        if len(raw) >= 4 and raw[:4] in MACHO_MAGICS:
+        if len(raw) >= 4 and raw[:4] in MACHO_MAGICS and rel not in PROJECT_MACHO:
             violations.append(f"{rel}: tracked Mach-O binary detected")
             continue
 

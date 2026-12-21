@@ -337,11 +337,14 @@ def check(cfg: dict, bundle: Path | None, boot: Path) -> int:
     if not all(shutil.which(tool) for tool in tc['GNU']):
         llvm = tc['llvm_bin']()
         if llvm is None:
-            issues.append('LLVM mit LLD für die Cross-Compiler fehlt.')
+            issues.append('LLVM mit LLD für die Cross-Compiler fehlt (macOS: brew install llvm lld).')
         else:
-            for name in ('clang', 'llvm-objdump', 'llvm-objcopy', 'llvm-nm', 'ld.lld'):
+            for name in ('clang', 'llvm-objdump', 'llvm-objcopy', 'llvm-nm'):
                 if not os.access(llvm / name, os.X_OK):
                     issues.append(f'Werkzeug fehlt: {llvm / name}')
+            lld = tc['lld_bin'](llvm)
+            if lld is None or not os.access(lld / 'ld.lld', os.X_OK):
+                issues.append('ld.lld fehlt (macOS: brew install lld).')
             if os.access(llvm / 'clang++', os.X_OK):
                 needed = []
     missing = [name for name in needed if not shutil.which(name)]
@@ -366,12 +369,10 @@ def check(cfg: dict, bundle: Path | None, boot: Path) -> int:
         print('Hinweis: Kein lokales Metal-Bundle. Der Image-Schritt baut es nicht selbst.')
     if not cfg['graphics']['metal'] and bundle:
         print('Hinweis: Der Image-Schritt wählt vorhandene Bundles unabhängig vom Metal-Schalter aus.')
-    if cfg['log']:
-        issues.append('Diagnoseprofil: Installer und BOOT erwarten verschiedene Dateinamen; DTB und R3LOG fehlen im Ablauf.')
     if boot.is_dir():
         if any(f.name != 'rock-boot.img' for f in boot.glob('*.img')) or (boot / 'R3ID.TXT').exists() != cfg['log']:
             issues.append('images/boot enthält ein anderes Profil. Keine Dateien wurden entfernt.')
     for item in issues:
         print('Prüfen:', item, file=sys.stderr)
-    print('Nur Profil- und Werkzeugprüfung, keine Flash-Freigabe. Mac-Image-Aufruf derzeit defekt (siehe Kurzanleitung).')
+    print('Nur Profil- und Werkzeugprüfung, keine Flash-Freigabe.')
     return 2 if issues else 0

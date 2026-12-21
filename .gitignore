@@ -124,6 +124,8 @@ authorized_keys*
 !/downloads/authorized_keys
 # The board DTB the ROCK 3A boot script loads (see THIRD_PARTY_NOTICES.md).
 !/downloads/rk3568-rock-3a.dtb
+# The committed Metal plug-in build that runs on the board (prebuilt/README.md).
+!/prebuilt/rock3a-metal/MalumRock3aMetal.bundle/
 known_hosts*
 kcpassword
 /old/tools/vendor/

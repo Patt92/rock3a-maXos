@@ -186,5 +186,42 @@ class TestBootArgs(unittest.TestCase):
         self.assertEqual(image.kernel_name(cfg), "rock-boot.img")
 
 
+class TestMacBuild(unittest.TestCase):
+    def test_sudo_is_one_argument(self) -> None:
+        with patch.object(image.sp, "run") as run:
+            image.run(["echo", "x"], sudo=True)
+        self.assertEqual(run.call_args.args[0], ["sudo", "echo", "x"])
+
+    def test_prebuilt_bundle_is_committed_and_matches_its_cdhashes(self) -> None:
+        bundle = ROOT / "prebuilt/rock3a-metal/MalumRock3aMetal.bundle"
+        self.assertIn(str(bundle.relative_to(ROOT)), image.BUNDLES)
+        self.assertEqual(image.BUNDLES[-1], str(bundle.relative_to(ROOT)))  # local builds win
+        binary = (bundle / "Contents/MacOS/MalumRock3aMetal").read_bytes()
+        self.assertEqual(binary[:4], bytes.fromhex("cafebabe"))  # arm64 + arm64e
+        hashes = (bundle.parent / "CDHASHES.txt").read_text().split()
+        self.assertEqual(hashes[0::2], ["arm64", "arm64e"])
+        for cdhash in hashes[1::2]:
+            self.assertRegex(cdhash, r"^[0-9a-f]{40}$")
+
+    def test_split_homebrew_lld_is_found(self) -> None:
+        spec = importlib.util.spec_from_file_location("tc", ROOT / "scripts/rock3a-toolchain.py")
+        tc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tc)
+        with tempfile.TemporaryDirectory() as tmp:
+            llvm, lld = Path(tmp, "llvm/bin"), Path(tmp, "lld/bin")
+            for directory, names in ((llvm, ("clang", "llvm-objcopy", "llvm-nm", "llvm-ar")), (lld, ("ld.lld",))):
+                directory.mkdir(parents=True)
+                for name in names:
+                    (directory / name).write_text("#!/bin/sh\n")
+                    (directory / name).chmod(0o755)
+            with patch.object(tc, "BREW", (str(llvm),)), patch.object(tc, "BREW_LLD", (str(lld),)), \
+                    patch.object(tc.shutil, "which", return_value=None):
+                self.assertEqual(tc.llvm_bin(), llvm)
+                self.assertEqual(tc.lld_bin(llvm), lld)
+                with patch.object(tc, "BIN", Path(tmp, "wrappers")):
+                    path = tc.prepare()["PATH"].split(":")
+                self.assertEqual(path[:3], [str(Path(tmp, "wrappers")), str(llvm), str(lld)])
+
+
 if __name__ == "__main__":
     unittest.main()

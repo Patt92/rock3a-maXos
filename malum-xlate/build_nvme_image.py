@@ -240,7 +240,16 @@ def install_bundle(bundle: Path, data: Path) -> None:
     run("ditto", str(bundle), str(dest))
     run("chown", "-R", "0:0", str(dest))
     run("chmod", "-R", "u+rwX,go+rX,go-w", str(dest))
-    run("codesign", "--verify", "--strict", "--all-architectures", str(dest))
+    if (bundle / "Contents/_CodeSignature/CodeResources").is_file():
+        run("codesign", "--verify", "--strict", "--all-architectures", str(dest))
+    else:
+        # Built on Linux (scripts/build-rock3a-metal-bundle.py): ad-hoc CodeDirectory without sealed
+        # resources, trusted through the CDHashes in the BOOT trust cache. codesign --strict rejects
+        # unsealed bundles, so check that the copy is byte-identical instead.
+        for src in (bundle / "Contents").rglob("*"):
+            if src.is_file() and src.read_bytes() != (dest / src.relative_to(bundle)).read_bytes():
+                sys.exit(f"{dest}: copy differs from {src}")
+        print(f"[NVME-IMG] {dest.name}: unsealed (Linux-built) bundle copied byte-identically", flush=True)
 
 
 def group_system_data(grow: Path, system: str) -> bool:

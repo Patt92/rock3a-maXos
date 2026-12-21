@@ -37,9 +37,12 @@ LOG_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n",
 # Metal bundles to install and trust, first match wins: the current build (CPU back end and Mali-G52 path,
 # `python3 scripts/build-rock3a-metal-bundle.py --out build/rock3a-metal/MalumRock3aMetal.bundle`), then
 # earlier ones.
+# prebuilt/ is the committed build of the state that runs on the board (see prebuilt/README.md), so a
+# fresh clone needs no Darwin LLVM/Mesa build.
 BUNDLES = ("build/rock3a-metal/MalumRock3aMetal.bundle",
            "build/rock3a-metal-mfcpu/MalumRock3aMetal.bundle",
-           "build/rock3a-metal-bundle/MalumRock3aMetal.bundle")
+           "build/rock3a-metal-bundle/MalumRock3aMetal.bundle",
+           "prebuilt/rock3a-metal/MalumRock3aMetal.bundle")
 
 sys.path.insert(0, str(XLATE))
 import macos_account  # noqa: E402
@@ -89,7 +92,7 @@ def kernel_name(cfg: dict) -> str:
 def run(cmd: list, env: dict | None = None, sudo: bool = False) -> None:
     line = " ".join(str(c) for c in cmd)
     print(f"+ {line}", flush=True)
-    sp.run([*("sudo" if sudo else []), *(str(c) for c in cmd)], env=env, check=True)
+    sp.run([*(["sudo"] if sudo else []), *(str(c) for c in cmd)], env=env, check=True)
 
 
 def toolchain_env() -> dict:
@@ -126,6 +129,7 @@ def build_boot(cfg: dict) -> None:
     pack = [sys.executable, XLATE / "malum_pack.py", "--board", "rock3a", "--trustcaches", trustcaches,
             "--out", kernel, "--extra-args", boot_args(cfg)]
     bundle = metal_bundle()
+    print(f"Metal bundle: {bundle.relative_to(ROOT) if bundle else 'none (no Metal)'}", flush=True)
     if bundle:
         pack += ["--extra-bins", bundle / "Contents/MacOS/MalumRock3aMetal"]  # WindowServer needs a trusted CDHash
     if cfg["verbose"]:

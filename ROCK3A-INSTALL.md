@@ -5,8 +5,9 @@ recognised by its `__TEXT_EXEC` layout; every patch site is stored with the inst
 wrong kernel is refused instead of modified. **27.2.1 is the version that runs on the ROCK** (see
 [docs/ROCK3A.md](docs/ROCK3A.md#status-2026-12-21)). The 27.3 path is built on the host up to the BOOT
 files but has **not been started on the ROCK yet**. Profiles and log fetching work independently of the
-image build. The Mac flow does not work end to end yet. `check` is **not a go-ahead to flash**. The
-commands below do not write to the NVMe.
+image build. The complete Mac flow from `git clone` to `dd` is in
+[Mac: from git clone to a flashed SSD](#mac-from-git-clone-to-a-flashed-ssd); it has not been run end to end
+on a Mac yet. `check` is **not a go-ahead to flash**.
 
 ## 1. Create a profile
 
@@ -52,17 +53,19 @@ rock3a_metal=1 rock3a_mali=1 rock3a_hdmi_hz=50 rock3a_usb_otg=1`.
 
 ### Metal bundle
 
-A fresh clone contains no Metal bundle. Build it once before the BOOT and image steps (needs the macOS SDK
-in `build/MacOSX.sdk` and the CPU back end and Mali libraries, see
-[docs/ROCK3A.md](docs/ROCK3A.md#cpu-shader-back-end-mfcpu)):
+The repository carries the bundle that runs on the board in
+[`prebuilt/rock3a-metal/`](prebuilt/README.md), including the Mali-G52 path (build mali36). A fresh
+clone uses it, and nothing needs to be built. To use your own build, build it before the BOOT and
+image steps. This needs the macOS SDK in `build/MacOSX.sdk` and the CPU back end and Mali libraries, see
+[docs/ROCK3A.md](docs/ROCK3A.md#cpu-shader-back-end-mfcpu):
 
 ```bash
 python3 scripts/build-rock3a-metal-bundle.py --out build/rock3a-metal/MalumRock3aMetal.bundle
 ```
 
 `./rock3a-image` takes the first bundle it finds in `build/rock3a-metal/`, `build/rock3a-metal-mfcpu/`,
-`build/rock3a-metal-bundle/` and adds its CDHashes to the BOOT trust cache; WindowServer only loads a
-trusted bundle.
+`build/rock3a-metal-bundle/` and `prebuilt/rock3a-metal/`, prints which one, and adds its CDHashes to the
+BOOT trust cache; WindowServer only loads a trusted bundle. Never re-sign it with `codesign`.
 
 ## 2. Check the prerequisites
 
@@ -76,13 +79,11 @@ image size, in addition to the IPSW. `48g` is 48 GiB (51.54 GB); plan for an SSD
 512-byte logical sectors. The output is a complete raw GPT image (`.img`), not an ISO. `images/boot/` is
 **not** a disk image.
 
-**Still open:** `image` and `all` pass `sudo` incorrectly. Hence no SSD write command here.
-
 BOOT holds `rock-boot.img`, `boot.scr`/`boot.cmd` from the single boot script
 [`config/rock3a-boot.cmd`](config/rock3a-boot.cmd), the board DTB `rk3568-rock-3a.dtb` and, with `log`, the
 token `R3ID.TXT` and an empty `R3LOG/`. The DTB ([provenance](THIRD_PARTY_NOTICES.md#rock-3a-device-tree))
 and the public SSH keys are in Git, so a fresh clone needs only the IPSW in `downloads/` (plus the Metal
-bundle build below).
+bundle in `prebuilt/`).
 [Board, U-Boot and drivers](docs/ROCK3A.md) · [Template](config/rock3a-image.example.json)
 
 ## 3. Build host: a Mac is preferred
@@ -100,6 +101,129 @@ extract the IPSW.
   different `log` setting, empty the folder yourself; TODO: profile-aware clean-up.
 - **Mac image:** `image`/`all` (APFS) are macOS only; on Linux only `check`, `configure`, `boot` and
   `logs`.
+
+## Mac: from git clone to a flashed SSD
+
+The whole flow on an Apple silicon Mac. It produces `images/rock3a.img` with the defaults above
+(macOS 27.3, user `user` / password `Test`, root SSH with the project keys, Metal and the Mali-G52
+path, 1080p50, OTG host). Each step uses only the project folder and the target SSD. **Not yet run end
+to end on a Mac, and 27.3 has not booted on the ROCK yet**; for the version that runs on the board, see
+step 3.
+
+**Before you start:**
+- An Apple silicon Mac with about 120 GB free: the IPSW (26 GB), 40 GB of intermediate data and the
+  48 GiB image.
+- An M.2 NVMe SSD of at least 64 GB in a USB enclosure.
+- The ROCK 3A already boots U-Boot from SPI ([docs/ROCK3A.md](docs/ROCK3A.md)).
+
+**1. Tools** (once): Xcode Command Line Tools and Homebrew's Python, LLVM and LLD. Homebrew ships LLD
+as its own package. Apple's `/usr/bin/python3` is too old (3.9).
+
+```bash
+xcode-select --install
+```
+
+```bash
+brew install python llvm lld
+```
+
+**2. Clone:**
+
+```bash
+git clone https://git.hoffmann-heimnetz.de/patrick/rock3a-maXos.git
+```
+
+```bash
+cd rock3a-maXos
+```
+
+The clone already contains the boot script, the board DTB, the public SSH keys and the Metal plug-in
+with the Mali path ([prebuilt/README.md](prebuilt/README.md)).
+
+**3. IPSW** into `downloads/`. Use Apple's `UniversalMac_27.3_26C62_Restore.ipsw`, for example copied from
+the build machine:
+
+```bash
+scp patrick@192.168.255.146:Projects/Debugging/ProjectMalum-rock3a/downloads/UniversalMac_27.3_26C62_Restore.ipsw downloads/
+```
+
+For 27.2.1 (26B131), the version that runs on the board today, put
+`UniversalMac_27.2.1_26B131_Restore.ipsw` there instead, and set `"os": "27.2.1"` and that file name as
+`"ipsw"` in the profile in step 4.
+
+**4. Profile:** take the template unchanged (or run `./rock3a-image configure`):
+
+```bash
+cp config/rock3a-image.example.json config/rock3a-image.json
+```
+
+**5. Check:**
+
+```bash
+./rock3a-image check
+```
+
+It must end without `Prüfen:` lines. It confirms the IPSW version, the tools and the free space.
+
+**6. BOOT half** (translated kernel, trust cache with the Metal bundle's CDHashes, boot script, DTB).
+Takes a while; no `sudo`:
+
+```bash
+./rock3a-image boot
+```
+
+The output names the Metal bundle (`prebuilt/rock3a-metal/...` on a fresh clone) and ends with the
+file list of `images/boot/`.
+
+**7. Image:** decrypts the macOS volumes, builds the APFS image and installs the account, SSH keys and
+Metal bundle. Asks for your Mac password for `sudo`:
+
+```bash
+./rock3a-image image
+```
+
+If macOS refuses access to the disk image (`Operation not permitted`), give the Terminal app Full
+Disk Access in System Settings › Privacy & Security, then run the step again. If it ends with
+"First boot needs one single-user pass", note the printed `apfs_grow` lines. To run it again, delete
+`images/rock3a.img` first; the build never overwrites it.
+
+**8. Write the SSD.** Connect the SSD and find its disk number. **Pick the right disk: `dd` overwrites it
+completely.**
+
+```bash
+diskutil list external physical
+```
+
+```bash
+diskutil unmountDisk /dev/diskN
+```
+
+```bash
+sudo dd if=images/rock3a.img of=/dev/rdiskN bs=4m
+```
+
+`Ctrl-T` shows the progress. Then:
+
+```bash
+diskutil eject /dev/diskN
+```
+
+**9. First boot:** put the SSD in the ROCK, connect HDMI (1080p50) and power. The login window shows
+`User`; the password is `Test`. Change it after the first login. SSH as root works with the project keys:
+
+```bash
+ssh root@rock3a.local
+```
+
+The Mali path is installed but stays **off after every boot**. WindowServer checks
+`/private/tmp/malum_mali_on` once when it starts, and `/private/tmp` is emptied at boot, so a GPU
+problem cannot outlast a reboot. To render on the Mali-G52, create the file and restart WindowServer
+**at the login window**: the restart ends a logged-in session.
+
+```bash
+ssh root@rock3a.local 'touch /private/tmp/malum_mali_on && launchctl kickstart -k system/com.apple.WindowServer'
+```
+
 
 ## 4. Fetching logs: two independent ways
 
