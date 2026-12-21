@@ -32,7 +32,8 @@ bool mfmali_dev_ready(void);
  * pass starts from an undefined tile buffer), K no forward pixel kill, L late pixel kill, M shaders without
  * message preloads, T placeholder textures only, N texture level 0 only, S default samplers, Z every buffer
  * on the zero page (a digit: only that buffer slot), B no blending, I job headers invalidate the GPU caches,
- * D passes alternate between the pass region's halves. They change what is drawn; off by default. */
+ * D passes alternate between the pass region's halves, W weak-early pixel kill and ZS update,
+ * G glass fragment functions replaced by a constant colour. They change what is drawn; off by default. */
 bool mfmali_knob(char c);
 struct mfmali_region *mfmali_shader_region(void);
 struct mfmali_region *mfmali_pass_region(void); /* reset at the start of every pass */

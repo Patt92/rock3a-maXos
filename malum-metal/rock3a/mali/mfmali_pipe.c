@@ -4,6 +4,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/pan_nir.h"
+#include "model/pan_model.h"
 #include "mfcpu.h"
 #include "mfmali_desc.h"
 #include "mfmali_dev.h"
@@ -17,6 +18,8 @@
 #include <string.h>
 
 enum { kArch = 7 };
+
+static void lower_builder_io(nir_shader *s);
 
 static unsigned type_size_vec4(const struct glsl_type *type, bool bindless) {
     (void)bindless;
@@ -325,6 +328,15 @@ static void compile_stage(void *ctx) {
     pan_postprocess_nir(c->s, c->in, &c->st->info);
     lower_sysvals(c->s, c->noperspective);
     pan_shader_compile(c->s, c->in, c->bin, &c->st->info);
+#ifdef MFMALI_SURVEY /* host survey only: MFMALI_DISASM=FILE appends every stage's Bifrost disassembly */
+    const char *dis = getenv("MFMALI_DISASM");
+    FILE *df = dis ? fopen(dis, "a") : NULL;
+    if (df) {
+        fprintf(df, "== %s\n", c->s->info.name ? c->s->info.name : "?");
+        pan_disassemble(df, c->bin->data, c->bin->size, MFMALI_GPU_ID, false);
+        fclose(df);
+    }
+#endif
 }
 
 static bool compile(nir_shader *s, struct pan_compile_inputs *in, struct mfmali_stage *st, uint32_t noperspective,
@@ -384,6 +396,17 @@ static bool interface_supported(const struct mfmali_program *p, char *err, size_
     return true;
 }
 
+static const struct pan_model *gpu_model;
+static void look_up_gpu_model(void) {
+    gpu_model = pan_get_model(MFMALI_GPU_ID, 0, 1, 0);
+}
+
+const struct pan_model *mfmali_gpu_model(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, look_up_gpu_model); /* compiles run on the drawing and the background thread */
+    return gpu_model;
+}
+
 /* Lay out the varyings and compile both stages; frees vs and fs. */
 static bool link_program(struct mfmali_program *p, nir_shader *vs, nir_shader *fs, const char *vs_name,
                          const char *fs_name, char *err, size_t err_size) {
@@ -393,9 +416,10 @@ static bool link_program(struct mfmali_program *p, nir_shader *vs, nir_shader *f
     if (!ok) snprintf(err, err_size, "GPU: %s writes an output outside its varying layout", vs_name);
     if (ok) {
         const uint32_t noperspective = pan_nir_collect_noperspective_varyings_fs(fs);
-        struct pan_compile_inputs fin = {.arch = kArch, .varying_layout = &p->layout,
+        struct pan_compile_inputs fin = {.arch = kArch, .model = mfmali_gpu_model(), .varying_layout = &p->layout,
                                          .fau.reserved = MFMALI_PUSH_RESERVED_WORDS};
-        struct pan_compile_inputs vin = {.arch = kArch, .no_idvs = true, .varying_layout = &p->layout,
+        struct pan_compile_inputs vin = {.arch = kArch, .model = mfmali_gpu_model(), .no_idvs = true,
+                                         .varying_layout = &p->layout,
                                          .fau.reserved = MFMALI_PUSH_RESERVED_WORDS};
         ok = compile(fs, &fin, &p->fs, 0, fs_name, err, err_size) &&
              compile(vs, &vin, &p->vs, noperspective, vs_name, err, err_size) && interface_supported(p, err, err_size);
@@ -435,6 +459,22 @@ struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, 
                                    varyings, &p->fs, err, err_size)
                         : NULL;
     free(varyings);
+#ifndef MFMALI_SURVEY
+    /* diagnostics G: glass fragment functions replaced by a constant colour (magenta), to tell a fault in the
+     * fragment shader from one in the vertex stage, varyings, tiler or target */
+    if (fs && d->fs_name && strstr(d->fs_name, "glass") && mfmali_knob('G')) {
+        ralloc_free(fs);
+        memset(&p->fs, 0, sizeof(p->fs));
+        nir_builder fb = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pan_get_nir_shader_compiler_options(kArch, MESA_SHADER_FRAGMENT, false),
+            "mfmali_solid_fs");
+        nir_variable *color = nir_variable_create(fb.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+        color->data.location = FRAG_RESULT_DATA0;
+        nir_store_var(&fb, color, nir_imm_vec4(&fb, 1.0f, 0.0f, 1.0f, 1.0f), 0xf);
+        lower_builder_io(fb.shader);
+        fs = fb.shader;
+    }
+#endif
     /* QuartzCore's largest fixed_frag_lph_cpf specialisation (about 60 000 NIR instructions) needs minutes and
      * over 500 MB in the Bifrost register allocator on the A55; compiling it in WindowServer froze the board
      * (BOOT mali37/38). Shaders that large stay on the CPU; WindowServer's others are a few thousand at most. */

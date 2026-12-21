@@ -32,7 +32,7 @@ struct blend_compile {
 
 static void compile_blend(void *ctx) {
     struct blend_compile *c = ctx;
-    struct pan_compile_inputs inputs = {.arch = PAN_ARCH, .is_blend = true};
+    struct pan_compile_inputs inputs = {.arch = PAN_ARCH, .model = mfmali_gpu_model(), .is_blend = true};
     struct pan_shader_info info;
     memset(&info, 0, sizeof(info));
     pan_preprocess_nir(c->nir, PAN_ARCH);

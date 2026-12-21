@@ -53,6 +53,12 @@ void mfmali_program_free(struct mfmali_program *p);
 /* Run fn(ctx), a Mesa compile, so that a compiler trap/abort/fault on this thread returns its signal number
  * instead of ending the process (0: fn returned). Guarded calls on different threads may overlap. */
 int mfmali_guarded(void (*fn)(void *), void *ctx);
+/* The board's GPU for Mesa's compiler: GPU_ID 0x74021000, the Mali-G52 r1 (arch v7.4, Rock3aMaliGpuId). Without a
+ * model Mesa assumes v7.0 and emits CLPER_OLD for cross-lane operations (derivatives, fwidth), which this GPU
+ * rejects (INSTR_INVALID_ENC 0x51, IMPRECISE_FAULT 0x5b in QuartzCore's glass and fixed_frag passes). */
+#define MFMALI_GPU_ID 0x74021000ull
+struct pan_model;
+const struct pan_model *mfmali_gpu_model(void);
 /* The program that copies colour attachment 0 into the tile buffer (load action), for a float, uint32 or
  * int32 attachment (nir_alu_type); each built once, kept. */
 struct mfmali_program *mfmali_preload_program(unsigned dest_type, char *err, size_t err_size);

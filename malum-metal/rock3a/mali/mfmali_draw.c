@@ -519,9 +519,12 @@ static bool emit_draw(struct emit *e, const struct draw *d, uint64_t viewport_va
     }
     pan_cast_and_pack(frsd, RENDERER_STATE, cfg) {
         pan_shader_prepare_rsd(&p->fs.info, p->fs.code_va, &cfg);
-        const bool late = mfmali_knob('L');
-        cfg.properties.pixel_kill_operation = late ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
-        cfg.properties.zs_update_operation = late ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
+        /* diagnostics: L late, W weak early (pan_earlyzs.c without depth/stencil) */
+        const enum mali_pixel_kill zs = mfmali_knob('L')   ? MALI_PIXEL_KILL_FORCE_LATE
+                                        : mfmali_knob('W') ? MALI_PIXEL_KILL_WEAK_EARLY
+                                                           : MALI_PIXEL_KILL_FORCE_EARLY;
+        cfg.properties.pixel_kill_operation = zs;
+        cfg.properties.zs_update_operation = zs;
         /* a later fragment may not kill one that reads the tile buffer (blending or framebuffer fetch) */
         cfg.properties.allow_forward_pixel_to_kill =
             !reads_dest && !p->fs.info.fs.can_discard && !p->fs.air.fb_fetch_mask && !mfmali_knob('K');

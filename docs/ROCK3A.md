@@ -19,7 +19,7 @@ names its evidence; the dated sections further down are the chronological log be
 | Input | USB HID keyboard and mouse on the USB 3 host port; the OTG port in host mode with `rock3a_usb_otg=1`. | 2.4 GHz receiver; PiKVM USB gadget on OTG (2026-12-21) |
 | Login | Login window, password entry and login as `malum`. | User reports 2026-12-20/21 |
 | Metal | CPU back end (mfcpu) for WindowServer and apps; WindowServer passes on the Mali-G52 when the GPU path is on. | `GPU: … passes on the Mali-G52` lines; framebuffer dumps |
-| Mali-G52 | Power-up, MMU, compute and render jobs from WindowServer's own shaders (M1–M10). About a third of the glass and `fixed_frag_lph_cpf` passes still fail with 0x5b/0x51 and are drawn again on the CPU. | [Mali-G52](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) |
+| Mali-G52 | Power-up, MMU, compute and render jobs from WindowServer's own shaders (M1–M10). Since bundle mali36 (compiler given the G52 r1 model) 0 of 2800 WindowServer passes failed on the login screen. | [Mali-G52](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) |
 | Login wallpaper | Full screen after the cached `Wallpaper.png` was created on the board. | PiKVM and framebuffer dump, 2026-12-21 |
 
 Not working or not checked: TSADC (`temp-`, `Rock3aCpuTempValid = No`), HDMI hotplug/EDID, USB SuperSpeed,
@@ -1392,9 +1392,11 @@ Faster ALU build, **installed** 2026-12-20 (board time 14:02):
   `/private/tmp/malum-rock3a-cpu.log`.
 - GPU programs of WindowServer's pipelines compile on a background thread. Shaders above 10 000 NIR
   instructions (QuartzCore's `fixed_vert_lph_gen` uber shader) stay on the CPU.
-- Open: about a third of the `glass_background_cr_lph` and `fixed_frag_lph_cpf` load passes end in 0x5b
-  (IMPRECISE_FAULT), the first one sometimes in 0x51. No MMU or GPU bus fault comes with them. Everything
-  tried so far left the rate unchanged (details in the M10f notes at the end of this section).
+- Fixed (bundle mali36, BOOT mali53): the 0x5b/0x51 failures of the `glass_background_cr_lph` and
+  `fixed_frag_lph_cpf` passes. Mesa's compiler was given no GPU model, so it assumed arch v7.0 and emitted
+  `CLPER_OLD` for cross-lane operations (derivatives), which the G52 r1 (GPU_ID 0x74021000, v7.4) rejects.
+  `mfmali_gpu_model()` now passes `pan_get_model(0x74021000)` to every compile, blend shaders included.
+  Afterwards: 2800 GPU passes, 0 failures, picture correct (framebuffer dump). Details in the M10f notes.
 - Diagnostics: letters in `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`), pass dumps
   `/private/tmp/mfmali-fail-N.bin` (with each draw's buffers), framebuffer dumps via `touch
   /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`).
@@ -1890,6 +1892,11 @@ Still open:
     all within the first 195. The user logged in during that run (no more login-screen glass passes), so it
     has to be repeated on the login screen. Mesa itself picks WEAK_EARLY for both without depth/stencil (we
     use FORCE_EARLY).
+  - Repeated on the login screen: LK 34 % (no effect); G (glass fragment shaders replaced by a constant
+    colour) removed the glass failures, so the fault is in the fragment shader. Both failing shaders contain
+    `CLPER_OLD`: with `model = NULL` Mesa applies `BIFROST_LIMITED_CLPER` (`bi_quirks.h`, arch < 7.2). With the
+    G52 r1 model the compiler emits `CLPER.i32.xor.subgroup4` (host survey, `MFMALI_DISASM=FILE`), and on the
+    board 2800 passes ran with 0 failures.
 
 ## macOS 27.3 (26C62)
 
