@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -221,6 +222,23 @@ class TestServicesAndSleep(unittest.TestCase):
             "com.apple.rapportd": True})
         self.assertEqual(self.overrides("disabled.plist"),
                          {**before[0], "com.apple.modelmanagerd": True, "com.apple.rapportd": True})
+
+    def test_plist_expat_rejects_is_read_through_plutil_or_reported(self) -> None:
+        # 26C91 ships a LaunchAgents plist whose XML declaration expat rejects ("not well-formed: line 1,
+        # column 14"); launchd and plutil read it. The build must not stop there.
+        odd = self.system / "System/Library/LaunchAgents/com.apple.odd.plist"
+        odd.write_bytes(b'<?xml version=1.0?><plist><dict><key>Label</key><string>com.apple.odd</string></dict></plist>')
+        good = plistlib.dumps({"Label": "com.apple.odd"})
+        agents = self.system / "System/Library/LaunchAgents"
+        with mock.patch.object(bni, "PLUTIL", self.system / "no-plutil"), mock.patch("builtins.print") as out:
+            self.assertNotIn("com.apple.odd", bni.launchd_labels(agents))
+        self.assertTrue(any("skipping unreadable com.apple.odd.plist" in str(c) for c in out.call_args_list))
+        plutil = self.system / "plutil"
+        plutil.write_bytes(b"")
+        done = subprocess.CompletedProcess([], 0, stdout=good, stderr=b"")
+        with mock.patch.object(bni, "PLUTIL", plutil), mock.patch.object(bni.subprocess, "run", return_value=done), \
+                mock.patch("builtins.print"):
+            self.assertIn("com.apple.odd", bni.launchd_labels(agents))
 
     def test_no_sleep_keeps_other_power_settings(self) -> None:
         path = self.data / "Library/Preferences/com.apple.PowerManagement.plist"

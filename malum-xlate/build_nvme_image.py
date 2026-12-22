@@ -23,6 +23,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 import apfs_xart
 import gpt
@@ -283,14 +284,36 @@ def install_mali_autostart(data: Path) -> None:
     print(f"[NVME-IMG] {MALI_AUTOSTART}: WindowServer renders on the Mali-G52 from boot", flush=True)
 
 
+PLUTIL = Path("/usr/bin/plutil")
+
+
+def read_plist(path: Path) -> object:
+    """Parse a plist; files Python's parser refuses are converted with macOS's plutil, which reads every
+    format launchd does (26C91 ships a LaunchAgents plist whose XML declaration expat rejects)."""
+    data = path.read_bytes()
+    try:
+        return plistlib.loads(data)
+    except (plistlib.InvalidFileException, ValueError, ExpatError):
+        if not PLUTIL.exists():
+            raise
+    result = subprocess.run([str(PLUTIL), "-convert", "xml1", "-o", "-", "--", str(path)],
+                            capture_output=True, timeout=30)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "plutil failed")
+    return plistlib.loads(result.stdout)
+
+
 def launchd_labels(directory: Path) -> set[str]:
-    """Labels of the launchd jobs in one LaunchAgents or LaunchDaemons directory."""
+    """Labels of the launchd jobs in one LaunchAgents or LaunchDaemons directory. Unreadable files are
+    reported: a service defined only there cannot be disabled and shows up as missing."""
     labels = set()
     for path in sorted(directory.glob("*.plist")):
         try:
-            label = plistlib.loads(path.read_bytes()).get("Label")
-        except (plistlib.InvalidFileException, ValueError, OSError):
+            plist = read_plist(path)
+        except (plistlib.InvalidFileException, ValueError, ExpatError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"[NVME-IMG] skipping unreadable {path.name}: {exc}", flush=True)
             continue
+        label = plist.get("Label") if isinstance(plist, dict) else None
         if isinstance(label, str):
             labels.add(label)
     return labels
