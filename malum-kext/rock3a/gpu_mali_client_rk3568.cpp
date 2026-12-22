@@ -15,8 +15,11 @@
 //  10 import  (address, bytes, writable)      -> M10: handle, GPU VA, bytes of the caller's memory in AS1
 //  11 run     (GPU VA)                        -> M10: like 9, the caller maintains the CPU caches itself
 // Imported buffers belong to the client object and are released when it closes or is destroyed.
-// Root may call everything; WindowServer (uid 88) may open the client and call 0, 7..11, which only reach
-// AS1 and the caller's own memory. The stages share global GPU state, serialized in gpu_mali_rk3568.cpp.
+// Root may call everything. Every other process may open the client for itself and call 0 and 7..11: they
+// import only the caller's own memory and surfaces, into the client's own GPU address space, and run chains
+// in it (gpu_mali_bo_rk3568.cpp), so one process cannot reach another's memory through the GPU. The on-demand
+// stages, the clock divider and the shared M3 page pool (1..6) stay root-only. All calls share the GPU,
+// serialized in gpu_mali_rk3568.cpp; a chain is bounded by the job timeout.
 #include "gpu_mali_steps_rk3568.hpp"
 #include "v3d_service_class.hpp"
 
@@ -149,15 +152,6 @@ IOReturn dispatch(void *self, uint32_t selector, IOExternalMethodArguments &a) n
     }
 }
 
-bool window_server() noexcept {
-    if (kpi_kauth_getuid() != 88) return false;
-    char process[32]{};
-    kpi_proc_selfname(process, sizeof(process));
-    constexpr char ws[] = "WindowServer";
-    for (unsigned i = 0; i < sizeof(ws); ++i)
-        if (process[i] != ws[i]) return false;
-    return true;
-}
 bool buffer_selector(uint32_t selector) noexcept {
     return selector == 0 || (selector >= 7 && selector <= 11);
 }
@@ -165,7 +159,7 @@ bool buffer_selector(uint32_t selector) noexcept {
 IOReturn external(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                   void *) noexcept {
     if (!args) return kIOReturnBadArgument;
-    if (kpi_kauth_getuid() != 0 && !(buffer_selector(selector) && window_server())) return kIOReturnNotPrivileged;
+    if (kpi_kauth_getuid() != 0 && !buffer_selector(selector)) return kIOReturnNotPrivileged;
     return dispatch(self, selector, *args);
 }
 IOReturn open5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
@@ -173,8 +167,7 @@ IOReturn open5(void *self, task_t task, void *security, uint32_t type, OSDiction
     if (!reply) return kIOReturnBadArgument;
     *reply = nullptr;
     if (self != service || type != 0) return kIOReturnUnsupported;
-    if (!task || task != kpi_current_task() || (kpi_kauth_getuid() != 0 && !window_server()))
-        return kIOReturnNotPrivileged;
+    if (!task || task != kpi_current_task()) return kIOReturnNotPrivileged;
     return clients.open(service, reply, [&](IOService *object) {
         return kpi_IOUserClient_initWithTask4(object, task, security, type, props);
     });

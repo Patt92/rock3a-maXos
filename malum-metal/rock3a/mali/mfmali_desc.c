@@ -64,6 +64,8 @@ unsigned mfmali_pixel_format(uint32_t mtl) {
     case 71: f = PIPE_FORMAT_R8G8B8A8_SRGB; break;
     case 80: f = PIPE_FORMAT_B8G8R8A8_UNORM; break;
     case 81: f = PIPE_FORMAT_B8G8R8A8_SRGB; break;
+    case 90: f = PIPE_FORMAT_R10G10B10A2_UNORM; break; /* red in the low bits (mfcpu_tex.c PF_RGB10A2) */
+    case 94: f = PIPE_FORMAT_B10G10R10A2_UNORM; break; /* blue in the low bits: WindowServer's clock digits */
     case 115: f = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
     case 125: f = PIPE_FORMAT_R32G32B32A32_FLOAT; break;
     /* integer formats (WindowServer's jump-flood passes render RG16Uint) */
@@ -253,8 +255,16 @@ int mfmali_blend_mode(const struct mfrp_color_desc *c, unsigned rt_format, struc
     return 1;
 }
 
-bool mfmali_pack_blend(void *desc, const struct mfrp_color_desc *c, unsigned rt_format, unsigned out_type,
-                       uint64_t shader_pc, uint64_t shader_return, bool *reads_dest, char *err, size_t err_size) {
+void mfmali_pack_blend_off(void *desc) {
+    pan_cast_and_pack(desc, BLEND, cfg) {
+        cfg.enable = false;
+        cfg.internal.mode = MALI_BLEND_MODE_OFF;
+    }
+}
+
+bool mfmali_pack_blend(void *desc, const struct mfrp_color_desc *c, unsigned rt, unsigned rt_format,
+                       unsigned out_type, uint64_t shader_pc, uint64_t shader_return, bool *reads_dest, char *err,
+                       size_t err_size) {
     const enum pipe_format format = (enum pipe_format)rt_format;
     struct pan_blend_equation eq;
     const int mode = mfmali_blend_mode(c, rt_format, &eq, err, err_size);
@@ -297,11 +307,12 @@ bool mfmali_pack_blend(void *desc, const struct mfrp_color_desc *c, unsigned rt_
         } else {
             pan_blend_to_fixed_function_equation(eq, &cfg.equation);
             cfg.internal.mode = opaque ? MALI_BLEND_MODE_OPAQUE : MALI_BLEND_MODE_FIXED_FUNCTION;
-            cfg.internal.fixed_function.num_comps = util_format_get_nr_components(format);
+            /* 4 whatever the format has, as panfrost_emit_blend ("if we want the conversion to work properly") */
+            cfg.internal.fixed_function.num_comps = 4;
             cfg.internal.fixed_function.conversion.memory_format =
                 GENX(pan_dithered_format_from_pipe_format)(format, false);
             cfg.internal.fixed_function.conversion.register_format = reg;
-            cfg.internal.fixed_function.rt = 0;
+            cfg.internal.fixed_function.rt = rt;
         }
     }
     return true;

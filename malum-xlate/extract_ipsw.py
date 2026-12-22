@@ -254,6 +254,20 @@ def vma2_manifest(manifest: dict) -> dict:
     return (erase or identities)[0]["Manifest"]
 
 
+def manifest_files(manifest: dict) -> list[str]:
+    """Every file path of the vma2 build identity's Manifest, sorted."""
+    return sorted({e["Info"]["Path"] for e in manifest.values()
+                   if isinstance(e, dict) and e.get("Info", {}).get("Path")})
+
+
+def trustcache_names(ipsw_path: Path) -> list[str]:
+    """File names of the TrustCaches this IPSW's vma2 identity ships, as main() writes them to the rootfs
+    directory. A rootfs directory shared by several releases holds more: only these belong to this one."""
+    with zipfile.ZipFile(ipsw_path) as ipsw:
+        manifest = vma2_manifest(plistlib.loads(ipsw.read("BuildManifest.plist")))
+    return [Path(p).name for p in manifest_files(manifest) if p.endswith(".trustcache")]
+
+
 def manifest_path(manifest: dict, key: str) -> str:
     path = manifest.get(key, {}).get("Info", {}).get("Path")
     if not path:
@@ -314,8 +328,7 @@ def main() -> None:
         write_atomic(dt_out, dt)
         print(f"[DT] {len(dt):,} B -> {dt_out}", flush=True)
 
-        paths = sorted({e["Info"]["Path"] for e in manifest.values()
-                        if isinstance(e, dict) and e.get("Info", {}).get("Path")})
+        paths = manifest_files(manifest)
         for p in (p for p in paths if p.endswith(".trustcache")):
             extract_member(ipsw, p, args.rootfs_dir / Path(p).name)
 

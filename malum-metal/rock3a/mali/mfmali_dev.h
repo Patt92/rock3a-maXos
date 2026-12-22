@@ -34,7 +34,9 @@ bool mfmali_dev_ready(void);
  * on the zero page (a digit: only that buffer slot), B no blending, I job headers invalidate the GPU caches,
  * D passes alternate between the pass region's halves, W weak-early pixel kill and ZS update,
  * G glass fragment functions replaced by a constant colour, F every pass covers its whole target (no bounds from
- * the draws' scissors). They change what is drawn or how; off by default. */
+ * the draws' scissors), C small passes with a second colour attachment or stencil are drawn again on the CPU
+ * and compared (mfcpu_pass.c; the CPU's result stays), X the AIR of every pipeline built is written to
+ * /private/tmp/mfair. They change what is drawn or how; off by default. */
 bool mfmali_knob(char c);
 struct mfmali_region *mfmali_shader_region(void);
 struct mfmali_region *mfmali_pass_region(void); /* reset at the start of every pass */

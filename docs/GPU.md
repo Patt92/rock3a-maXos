@@ -1,0 +1,156 @@
+# Mali-G52 GPU on the ROCK 3A
+
+The RK3568's Mali-G52 (Bifrost, arch v7.4, GPU_ID `0x74021000`, one shader core) renders Metal passes for
+macOS on the ROCK 3A. There is no Apple GPU driver for it: this project brings its own kernel driver, a
+Metal back end that compiles Apple's shaders with Mesa's Bifrost compiler, and a CPU fallback for
+everything the GPU path does not cover. This page describes the design and its current state; the
+measurements and the bring-up log are in [ROCK3A.md](ROCK3A.md#mali-g52-experimental-boot-arg-rock3a_mali1-default-off).
+
+## Status (2026-12-22, macOS 27.3 and 27.3.1)
+
+| Area | State |
+|---|---|
+| Kernel driver | Powers and identifies the GPU at boot, MMU address spaces, job submission on slots 0 and 1, fault recovery by soft reset. Polled, no interrupts. |
+| WindowServer | Renders on the Mali-G52 from its AIR shaders, login window and session drawn correctly (seen through a PiKVM). |
+| Other processes | Since 2026-12-22 every process may use the GPU, each in its own GPU address space. Passes that need MSAA, depth or several colour targets still run on the CPU. |
+| Load | Logged-in idle session: all processes 12 % of one core (114 % with the CPU renderer), load average 0.87. |
+| Default | Off after every boot. Turned on per boot (see below); a GPU problem cannot outlive a reboot. |
+| Not checked | Long runs, many clients at once, the driver's resource limits, a render target on read-only memory. |
+
+## Turning it on
+
+The kernel driver loads with the boot argument `rock3a_mali=1` (profile `graphics.mali`, default on). The
+render path is a second, per-boot switch:
+
+- `/private/tmp/malum_mali_on` (or `MALUM_MALI=1` for one process) turns it on. `/private/tmp` is emptied
+  at boot.
+- `/private/var/db/malum_mali_off` overrides it.
+- Profile `graphics.autostart: true` installs the LaunchDaemon `local.rock3a.mali-autostart`, which creates
+  the file at boot and restarts WindowServer once if it already started on the CPU, only at the login
+  window.
+
+Turning it on in a running system needs a WindowServer restart, which ends a logged-in session:
+
+```bash
+touch /private/tmp/malum_mali_on && launchctl kickstart -k system/com.apple.WindowServer
+```
+
+Every pass logs where it ran in `/private/tmp/malum-rock3a-cpu.log` (`GPU: …` or `CPU: … GPU: <reason>`).
+
+## Architecture
+
+```text
+WindowServer / app
+  Metal (MTLDevice from /Library/GPUBundles/MalumRock3aMetal.bundle)
+    malum-metal/rock3a/cpu      mfcpu: CPU shader back end, records passes, fallback renderer
+    malum-metal/rock3a/mali     mfmali: compiles pipelines, builds Mali job chains
+  IOAccelMalumRock3aMaliClient  user client (malum-kext/rock3a/gpu_mali_client_rk3568.cpp)
+    gpu_mali_bo / vm / job      imports process memory, page tables, submit and poll
+  Mali-G52 at 0xfde60000
+```
+
+### Kernel driver (`malum-kext/rock3a/gpu_mali_*`)
+
+- **Bring-up** (`gpu_mali_rk3568.cpp`): refuses the PVTPLL clock source, ungates `clk_gpu_src`/`clk_gpu`,
+  releases the GPU resets, powers PD_GPU through the PMU, then reads `GPU_ID` and refuses anything but a
+  G52. Soft reset, the JM quirk, then L2, shader and tiler power-on. Clock rates and `vdd_gpu` stay as
+  BL31 and U-Boot set them; there is no DVFS. Register sources: Linux panfrost and the RK3568 power-domain
+  and clock drivers.
+- **MMU** (`gpu_mali_vm_rk3568.hpp`): page tables in the `ARM_MALI_LPAE` format panfrost uses on the
+  RK3568, 4 KiB pages, a 1 GiB window at GPU VA `0x40000000`. AS0 is the kernel's diagnostic space; AS1
+  carries client work, with each client's own tables loaded before each of its chains.
+- **Buffers** (`gpu_mali_bo_rk3568.cpp`): a client imports IOSurfaces or address ranges of its own task.
+  Memory is wired while imported. A read-only range is wired with `kIODirectionOut`, mapped read-only in
+  the kernel and read-only for the GPU. Limits: 48 address spaces, 256 buffers per client, 1024 buffers and
+  1 GiB of wired memory in total.
+- **Jobs** (`gpu_mali_job_rk3568.hpp`): fragment jobs on slot 0, vertex, tiler and compute jobs on slot 1,
+  chosen from the first job header. Completion is polled from `JOB_INT_RAWSTAT`; the RK3568 has no GIC SPI
+  path in this port yet. An MMU page or bus fault ends the job as panfrost's IRQ thread does; a slot that
+  does not stop triggers a soft reset and power-up. A slot that still cannot be stopped marks the driver
+  wedged: memory is then leaked rather than freed under a running job.
+- **Access**: any process may open the client for itself (selectors 0 and 7–11); the diagnostic stages, the
+  clock divider and the M3 page pool are root-only. The class name starts with `IOAccel` because
+  WindowServer's sandbox opens only such user clients.
+- **Cache maintenance**: the GPU is not coherent. The kernel cleans and invalidates the first job header;
+  the plug-in maintains everything else from EL0 with `DC CIVAC` (macOS's `sys_dcache_flush` was not
+  enough on this core).
+
+### Metal back end (`malum-metal/rock3a/mali/`)
+
+- **Pipelines** (`mfmali_pipe.c`, `mfmali_nir.c`): AIR → NIR (`malum-air2v3d`), buffer bindings lowered to
+  64-bit global addresses from the push uniforms, then Mesa's Bifrost compiler with the G52 r1 model
+  (`pan_get_model(0x74021000)`). Draw sysvals, texture queries and FAU constants come from the push
+  uniforms. Compiles run on a background thread (WindowServer's drawing thread is never blocked by the
+  compiler) and inside a guard that turns a compiler trap or fault into a CPU fallback.
+- **Passes** (`mfmali_draw.c`, `mfmali_pass.c`, `mfmali_frag.c`): at pass end the recorded draws become one
+  vertex+tiler chain and a fragment job. Load actions are a preload draw from the attachment, clears use
+  the tile buffer clear. A pass that loads its target is bounded to the tiles its draws can touch (scissor
+  cut to the triangles' extent), so a blinking caret no longer rewrites the whole 1080p target.
+- **Descriptors** (`mfmali_desc.c`, `mfmali_blend.c`): linear 2D and 3D textures, samplers, BGRA/RGBA8,
+  RGBA16Float, 10-bit and integer formats. Fixed-function blending where the hardware allows it, Mesa's
+  blend shaders otherwise (RGBA16Float). Framebuffer fetch reads the tile buffer (`load_tile_pan`).
+- **Memory** (`mfmali_dev.c`): shader code, per-pass descriptors, a 4 MiB tiler heap and a 4 MiB spill
+  stack are process memory imported once. Metal buffers and textures are imported on first use and evicted
+  LRU. No-copy buffers (the 33 MB 4K wallpaper) are bound in place, falling back to a read-only import.
+- **Shader cache** (`mfmali_cache.c`): QuartzCore's uber shader `fixed_vert_lph_gen/fixed_frag_lph_cpf`
+  (62 210 NIR instructions) takes 20 s and 520 MB to compile and froze the board when compiled there.
+  Precompiled programs ship in the bundle (`Contents/Resources/mali-cache/<key>.bin`, key = BLAKE3 over the
+  compile inputs and the NIR before the Bifrost back end). A program is used only when its key matches;
+  otherwise the shader stays on the CPU. Host and board NIR must come from a clang build of Mesa.
+
+### What still runs on the CPU
+
+A pass goes to the GPU only if every draw in it is supported; otherwise the whole pass is drawn by mfcpu
+and the reason is logged. Not on the GPU yet: MSAA, depth/stencil, several colour targets (RenderBox),
+shaders above 10 000 NIR instructions without a cache entry, pipelines created after the shader-code
+region is full (code is never freed).
+
+## Findings that cost the most time
+
+| Symptom | Cause |
+|---|---|
+| Boot crash after the first GPU job | Freeing memory whose uncached Device alias was still mapped (no unmap KPI). Pools now use cached memory with explicit maintenance. |
+| Tiler `DATA_INVALID_FAULT` | The G52's tiler supports 2 hierarchy levels (`TILER_FEATURES 0x209`); mask `0x82` as in panfrost. |
+| `OUT_OF_MEMORY` in the tiler | Heaps below 2 MiB are too small. |
+| Compiler trap in `bi_emit_alu` | NIR still carried air2nir's compiler options, so `fsub` reached Bifrost. Bifrost's options are now set per shader. |
+| WindowServer's client denied (`0xe00002e2`) | Sandbox prefix rule: the class is now `IOAccelMalumRock3aMaliClient`. |
+| IMPRECISE_FAULT `0x5b` / `0x51` in 36 % of glass passes | Mesa compiled with no GPU model, assumed v7.0 and emitted `CLPER_OLD`, which the v7.4 core rejects. With the G52 r1 model: 2800 passes, 0 failures. |
+| `0x5b` with sampler 16 | Constexpr samplers sat above the sampler table Mesa sizes from the used textures; moved below 16. |
+| Grey login wallpaper | Not a GPU bug: SecurityAgent decoded the 4K HEIC in software after the only full-screen pass. The image now ships a PNG in `/var/db/Wallpapers/<uid>/`. |
+| WindowServer at 85–115 % while idle | First the Pi's hand-written rasteriser, then a 33 MB copy of the wallpaper per pass; fixed by the AIR path for every pipeline and in-place no-copy buffers. |
+
+## Tools and tests
+
+- Host tests: `tests/rock3a_gpu_driver.cpp`, `rock3a_gpu_job_driver.cpp` and `rock3a_gpu_vm_driver.cpp`
+  model CRU, PMU, GPU, MMU and job slots (run by `bash scripts/check-rock3a.sh`). `mali_frag_test.c`
+  (`python3 scripts/build-rock3a-mali-m3.py --out DIR fragtest`) checks pass bounds in the descriptors.
+- Milestone generators M3–M9 (`mali_m*.c`, `build-rock3a-mali-m3.py --out IMG m3|m5|…|m9`) build job images
+  on the host; the board tool `rock3a-mali` (`scripts/build-rock3a-mali-tool.py`) runs them and compares
+  every byte, M9 against the CPU renderer.
+- `mali_pipe_survey.c` compiles real macOS shaders on the host, produces shader-cache entries and prints
+  the NIR behind a cache key. `mali_decode.c` decodes pass dumps.
+- On the board: pass dumps `/private/tmp/mfmali-fail-N.bin`, framebuffer shots with
+  `touch /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`), diagnostic letters in
+  `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`).
+- `tests/metal/rock3a_mfcpu_probe.m` renders the same passes with the GPU path off and on and compares
+  every pixel.
+
+## Building
+
+- Host Mesa with the panfrost tools: `python3 scripts/build-rock3a-mesa.py --target host` (forces clang).
+- Darwin library: `python3 scripts/build-rock3a-mali-darwin.py --sdk build/MacOSX.sdk`.
+- Bundle: `python3 scripts/build-rock3a-metal-bundle.py` (`--mali-cache DIR` to include cache entries). A
+  fresh clone can use the committed bundle in [prebuilt/](../prebuilt/README.md) instead.
+
+A kernel or bundle change reaches the board through a new BOOT, because the bundle's CDHashes are in the
+BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#risky-boot-changes-one-shot-ab-boot).
+
+## Open
+
+- Job completion is polled with `kpi_IODelay` steps, so a CPU core busy-waits while the GPU renders.
+  GIC SPI interrupts would remove that.
+- At the login window the caret animation keeps WindowServer busy (about 4600 small passes per minute);
+  each pass still cleans the 33 MB wallpaper from the CPU cache when a draw binds it.
+- The first `fixed_vert_lph_spc/fixed_frag_lph_cpf` 1080p pass after boot failed with exception `0x04` on
+  two of three boots; cause unknown.
+- No clock or voltage scaling; the GPU runs at the rate BL31 set.

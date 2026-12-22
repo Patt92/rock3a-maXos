@@ -94,9 +94,12 @@ class TestProfile(unittest.TestCase):
             with patch.object(image, "WORK", tmp), patch.object(image, "BOOT", tmp / "boot"), \
                     patch.object(image, "ROOTFS", tmp / "rootfs"), patch.object(image, "run") as run, \
                     patch.object(image, "toolchain_env", return_value={}), \
+                    patch.object(image.extract_ipsw, "trustcache_names", return_value=["a.trustcache"]), \
+                    patch.object(image, "extraction_is_current", return_value=True), \
                     patch.object(image, "metal_bundle", return_value=None), patch("builtins.print"):
                 image.build_boot(cfg)
         pack = next(c.args[0] for c in run.call_args_list if str(c.args[0][1]).endswith("malum_pack.py"))
+        self.assertEqual(pack[pack.index("--trustcaches") + 1], str(tmp / "rootfs/a.trustcache"))  # the IPSW's own
         self.assertEqual(pack[pack.index("--serial-number") + 1], "C02ABC123DEF")
         self.assertEqual(pack[pack.index("--product-name") + 1], "Radxa ROCK 3A")
         self.assertEqual(pack[pack.index("--ecid") + 1], "1A2B")

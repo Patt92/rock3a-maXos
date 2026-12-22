@@ -92,6 +92,14 @@ class ProfileTests(LocalTest):
                 config.validate_settings(config.merge(config.defaults(), {'services': {'disabled': labels}}))
         with self.assertRaises(config.ConfigError):
             config.merge(config.defaults(), {'services': {'disabled': 'com.apple.homed'}})
+        self.assertEqual(config.defaults()['services']['feature_flags_off'], ['BluetoothFeatures/SmartRoutingMacOS'])
+        for flags in ([], ['A/B'], ['MediaExperience/Some_Flag', 'BluetoothFeatures/SmartRoutingMacOS']):
+            with self.subTest(flags=flags):
+                config.validate_settings(config.merge(config.defaults(), {'services': {'feature_flags_off': flags}}))
+        for flags in (['A/B', 'A/B'], ['NoSlash'], ['A/B/C'], ['A/..'], ['A b/C'], [3], [''],
+                      [f'D/F{i}' for i in range(65)]):
+            with self.subTest(flags=flags), self.assertRaises(config.ConfigError):
+                config.validate_settings(config.merge(config.defaults(), {'services': {'feature_flags_off': flags}}))
         with self.assertRaises(config.ConfigError):
             config.merge(config.defaults(), {'power': {'sleep': 0}})
 

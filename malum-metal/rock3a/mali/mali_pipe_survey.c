@@ -165,11 +165,12 @@ int main(int argc, char **argv) {
         free(fs);
     }
     static const unsigned types[3] = {nir_type_float32, nir_type_uint32, nir_type_int32};
-    for (unsigned k = 0; k < 3; ++k) {
+    for (unsigned k = 0; k < 6; ++k) { /* colour attachments 0 and 1 */
         char err[256] = "";
-        const struct mfmali_program *pre = mfmali_preload_program(types[k], err, sizeof(err));
-        fprintf(report, "preload type 0x%x: %s (fs output 0x%x)\n", types[k], pre ? "ok" : err,
-                pre ? pre->fs.info.bifrost.blend[0].type : 0);
+        const unsigned rt = k / 3;
+        const struct mfmali_program *pre = mfmali_preload_program(types[k % 3], rt, err, sizeof(err));
+        fprintf(report, "preload type 0x%x attachment %u: %s (fs output 0x%x)\n", types[k % 3], rt, pre ? "ok" : err,
+                pre ? pre->fs.info.bifrost.blend[rt].type : 0);
     }
     fprintf(report, "%u of %u pairs compile\n", ok, total);
     fclose(report);

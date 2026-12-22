@@ -31,15 +31,19 @@ bool mfmali_pack_texture(void *tex, void *surfaces, uint64_t surfaces_va, const 
                          const uint64_t *level_va, char *err, size_t err_size);
 void mfmali_pack_sampler(void *desc, const struct mfcs_sampler *s);
 struct pan_blend_equation;
-/* How render target 0 in `rt_format` is written: 0 in the blend descriptor (opaque or fixed function), 1 by
+/* How a render target in `rt_format` is written: 0 in the blend descriptor (opaque or fixed function), 1 by
  * a blend shader (mfmali_blend.c), -1 not at all (err). *eq: the Gallium equation. */
 int mfmali_blend_mode(const struct mfrp_color_desc *c, unsigned rt_format, struct pan_blend_equation *eq,
                       char *err, size_t err_size);
-/* The BLEND descriptor of render target 0 for a fragment output of nir_alu_type `out_type`; mode 1 needs
+/* The BLEND descriptor of render target `rt` for a fragment output of nir_alu_type `out_type`; mode 1 needs
  * the blend shader's address and return address (the fragment shader's code + its return offset, or 0).
  * *reads_dest tells whether the tile buffer is read (no forward pixel kill then). */
-bool mfmali_pack_blend(void *desc, const struct mfrp_color_desc *c, unsigned rt_format, unsigned out_type,
-                       uint64_t shader_pc, uint64_t shader_return, bool *reads_dest, char *err, size_t err_size);
+bool mfmali_pack_blend(void *desc, const struct mfrp_color_desc *c, unsigned rt, unsigned rt_format,
+                       unsigned out_type, uint64_t shader_pc, uint64_t shader_return, bool *reads_dest, char *err,
+                       size_t err_size);
+/* The BLEND descriptor of a render target a draw leaves alone (no attachment, write mask 0 or no fragment
+ * output for it), as panfrost_emit_blend disables unbacked targets. */
+void mfmali_pack_blend_off(void *desc);
 /* The conversion word LD_TILE needs to read render target `rt` of `rt_format` as 32-bit values (the upper
  * half of pan_blend_get_internal_desc, as Mesa's blend shaders load the destination). */
 uint32_t mfmali_tile_conversion(unsigned rt_format, unsigned rt);

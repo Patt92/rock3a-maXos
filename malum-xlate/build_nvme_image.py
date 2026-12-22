@@ -337,6 +337,30 @@ def disable_services(data: Path, system: Path, labels: list[str]) -> list[str]:
     return missing
 
 
+def disable_feature_flags(data: Path, flags: list[str]) -> None:
+    """Turn macOS feature flags off the way `ffctl` stores an override: `Flag: {Enabled: false}` in
+    /Library/Preferences/FeatureFlags/Domain/<Domain>.plist. flags are "Domain/Flag".
+    BluetoothFeatures/SmartRoutingMacOS: with it on, audiomxd at the login window asks audioaccessoryd, an
+    agent of user sessions only, for the Bluetooth audio route about 70 times a second (audiomxd 70 % and
+    configd 40 % of a core on the ROCK 3A); with it off audiomxd is not even started there."""
+    domains: dict[str, list[str]] = {}
+    for flag in flags:
+        domain, _, name = flag.partition("/")
+        if not re.fullmatch(r"[A-Za-z0-9_]+", domain) or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            sys.exit(f"--feature-flags-off: {flag!r} is not Domain/Flag")
+        domains.setdefault(domain, []).append(name)
+    for domain, names in domains.items():
+        path = data / "Library/Preferences/FeatureFlags/Domain" / f"{domain}.plist"
+        overrides = plistlib.loads(path.read_bytes()) if path.exists() else {}
+        for name in names:
+            overrides[name] = {**overrides.get(name, {}), "Enabled": False}
+        root_file(path, plistlib.dumps(overrides))
+        for directory in (path.parent, path.parent.parent):
+            os.chown(directory, 0, 0)
+            directory.chmod(0o755)
+    print(f"[NVME-IMG] feature flags off: {', '.join(flags)}", flush=True)
+
+
 # What `pmset -a sleep 0 disksleep 0 powernap 0 displaysleep 0` writes (read back from a ROCK 3A on 27.3). The
 # board has no suspend/resume path: with the default one-minute idle sleep it froze (picture standing, network
 # and USB dead). Display sleep does not switch HDMI off here: the last frame stays on screen and looks frozen
@@ -519,6 +543,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="ROCK 3A: WindowServer renders on the Mali-G52 from boot (needs --metal-bundle)")
     ap.add_argument("--disable-services", default="",
                     help="comma-separated launchd labels to disable (daemons, and agents of the first account)")
+    ap.add_argument("--feature-flags-off", default="",
+                    help="comma-separated macOS feature flags to turn off, as Domain/Flag")
     ap.add_argument("--login-wallpaper", action="store_true",
                     help="convert the default wallpaper to the PNG the login window loads for --account")
     ap.add_argument("--no-sleep", action="store_true", help="no idle system, disk or display sleep, no Power Nap")
@@ -616,6 +642,8 @@ def main() -> None:
             set_language(data_mnt, args.language)
         if args.disable_services:
             disable_services(data_mnt, sys_mnt, [x for x in args.disable_services.split(",") if x])
+        if args.feature_flags_off:
+            disable_feature_flags(data_mnt, [x for x in args.feature_flags_off.split(",") if x])
         if args.no_sleep:
             disable_sleep(data_mnt)
         if args.account:

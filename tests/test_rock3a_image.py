@@ -170,6 +170,13 @@ class TestConfig(unittest.TestCase):
                 labels = cmd[cmd.index('--disable-services') + 1].split(',') if '--disable-services' in cmd else []
                 self.assertEqual(labels, cfg["services"]["disabled"])
                 self.assertEqual(len(labels), count)
+                self.assertEqual(cmd[cmd.index('--feature-flags-off') + 1], 'BluetoothFeatures/SmartRoutingMacOS')
+        cfg = image.load_config(self.write(out=str(self.dir / 'test.img'), services={"feature_flags_off": []}))
+        with patch.object(sys, 'platform', 'darwin'), patch.object(image, 'run') as run, \
+                patch.object(image, 'metal_bundle', return_value=None), \
+                patch.object(image, 'account_record', return_value=(self.dir / 'a', None)), patch('builtins.print'):
+            image.build_image(cfg)
+        self.assertNotIn('--feature-flags-off', run.call_args.args[0])
 
     def test_default_language_is_german(self) -> None:
         self.assertEqual(image.defaults()["language"], "de-DE")
@@ -233,6 +240,34 @@ class TestBootArgs(unittest.TestCase):
             cfg["log"] = True
             self.assertEqual(len(image.boot_token(cfg)), 32)
         self.assertNotIn("unlink", Path(image.__file__).read_text().split("def build_boot")[1].split("def account_record")[0])
+
+    def test_extracted_ipsw_data_is_reused_only_for_its_own_release(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work, downloads, rootfs = (Path(tmp.name) / name for name in ("work", "downloads", "rootfs"))
+        for d in (work, downloads, rootfs):
+            d.mkdir()
+        names = ["141-1.dmg.trustcache", "141-2.dmg.aea.trustcache"]
+        current = lambda build: image.extraction_is_current(work, downloads, rootfs, build, names)  # noqa: E731
+        self.assertFalse(current("26C91"))  # nothing extracted
+        (work / "vma2_raw.img").write_bytes(b"kernel")
+        (downloads / "DeviceTree.vma2macosap.bin").write_bytes(b"dt")
+        for name in names:
+            (rootfs / name).write_bytes(b"tc")
+        (rootfs / "141-9.dmg.trustcache").write_bytes(b"another release")
+        with patch.object(image.kb, "detect", return_value=image.kb.BUILDS["26C62"]):
+            self.assertTrue(current("26C62"))
+            self.assertFalse(current("26C91"))  # 27.3's kernel left in the work directory
+        with patch.object(image.kb, "detect", return_value=image.kb.BUILDS["26C91"]):
+            self.assertTrue(current("26C91"))
+            (rootfs / names[1]).unlink()
+            self.assertFalse(current("26C91"))  # one of this release's TrustCaches is missing
+            (rootfs / names[1]).write_bytes(b"tc")
+            self.assertFalse(image.extraction_is_current(work, downloads, rootfs, "26C91", []))
+        with patch.object(image.kb, "detect", side_effect=ValueError("unknown kernelcache")):
+            self.assertFalse(current("26C91"))
+        source = Path(image.__file__).read_text().split("def build_boot")[1].split("def account_record")[0]
+        self.assertNotIn('glob("*.trustcache")', source)  # only the TrustCaches the IPSW names are packed
 
     def test_profile_names(self) -> None:
         cfg = image.defaults()

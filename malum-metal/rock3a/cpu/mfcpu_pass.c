@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "compiler/shader_enums.h"
 #ifdef MFCPU_WITH_MALI
@@ -54,12 +55,7 @@ static bool varying_slot(unsigned loc) {
  * "MFPIPE02", vs name[64], fs name[64], has_vs, has_fs (u32 each), the colour targets' pixel formats
  * (u32 each, MFRP_MAX_RTS: a fragment function that reads its target is compiled for that format), vs
  * constants, fs constants. */
-static void dump_constants(const struct mfrp_pipeline *pl) {
-    static uint32_t dumped;
-    const uint32_t n = __atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED);
-    if (n >= 32) return; /* also the shader cache's input (mfmali_cache.h) */
-    char path[64];
-    snprintf(path, sizeof(path), "/private/tmp/mfmali-pipe-%u.bin", n);
+static void dump_constants_to(const struct mfrp_pipeline *pl, const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
     char names[2][64] = {{0}};
@@ -77,6 +73,40 @@ static void dump_constants(const struct mfrp_pipeline *pl) {
     fwrite(&pl->fs_constants, sizeof(pl->fs_constants), 1, f);
     fclose(f);
     mfcpu_log("GPU: constants of %s written to %s", pl->name, path);
+}
+
+static void dump_constants(const struct mfrp_pipeline *pl) {
+    static uint32_t dumped;
+    const uint32_t n = __atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED);
+    if (n >= 32) return; /* also the shader cache's input (mfmali_cache.h) */
+    char path[64];
+    snprintf(path, sizeof(path), "/private/tmp/mfmali-pipe-%u.bin", n);
+    dump_constants_to(pl, path);
+}
+
+/* Diagnostics (knob X, mfmali_dev.h): the AIR and constants of the pipelines a process builds (its first 64), as
+ * the host survey reads them: /private/tmp/mfair/<function>.bc and <vertex>-<fragment>.pipe. Functions an
+ * application stitches at run time exist nowhere else. */
+static void dump_air(const struct mfrp_pipeline *pl, const struct mfrp_pipeline_desc *d) {
+    static uint32_t dumped;
+    if (!mfmali_knob('X') || __atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED) >= 64) return;
+    mkdir("/private/tmp/mfair", 0777);
+    const char *names[2] = {d->vs_name, d->fs_name};
+    const void *code[2] = {d->vs_bitcode, d->fs_bitcode};
+    const size_t size[2] = {d->vs_size, d->fs_size};
+    char path[224];
+    for (unsigned i = 0; i < 2; i++) {
+        if (!names[i] || !code[i] || strchr(names[i], '/')) continue;
+        snprintf(path, sizeof(path), "/private/tmp/mfair/%.80s.bc", names[i]);
+        FILE *f = access(path, F_OK) ? fopen(path, "wb") : NULL;
+        if (!f) continue;
+        fwrite(code[i], size[i], 1, f);
+        fclose(f);
+    }
+    snprintf(path, sizeof(path), "/private/tmp/mfair/%.80s-%.80s.pipe", d->vs_name ? d->vs_name : "", d->fs_name ? d->fs_name : "");
+    if (!strchr(path + 19, '/') && access(path, F_OK)) dump_constants_to(pl, path);
+    mfcpu_log("GPU: AIR of %s in /private/tmp/mfair (%u + %u linked functions)", pl->name, d->vs_linked_count,
+              d->fs_linked_count);
 }
 #endif
 
@@ -110,6 +140,7 @@ static void build_mali(struct mfrp_pipeline *pl, const struct mfrp_pipeline_desc
     }
     free(vfc);
     free(ffc);
+    dump_air(pl, d);
     if (!p) {
         memcpy(pl->mali_err, err, sizeof(err));
         mfcpu_log("CPU: pipeline %s stays on the CPU: %s", pl->name, err);
@@ -607,6 +638,232 @@ static int run_on_gpu(struct mfrp_pass *pass) {
 }
 #endif
 
+/* Diagnostics (knob C, mfmali_dev.h): a pass of at most 512x512 with a second colour attachment or a stencil
+ * attachment is drawn on the GPU and then again on the CPU from the same start. The colour attachments are
+ * compared, the CPU's result stays, the first 12 such passes are logged in full and the first 6 that differ
+ * are written to /private/tmp/mfcmp-N.bin: "MFCMP001", width, height, attachments; per attachment format,
+ * pitch, bytes (u32 each); then per attachment its rows before the pass, after the GPU and after the CPU. */
+struct compare {
+    uint8_t *before[MFRP_MAX_RTS], *gpu[MFRP_MAX_RTS];
+    size_t bytes[MFRP_MAX_RTS];
+    uint32_t serial;
+    bool on;
+};
+
+static void compare_free(struct compare *c) {
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        free(c->before[i]);
+        free(c->gpu[i]);
+    }
+    memset(c, 0, sizeof(*c));
+}
+
+static void compare_begin(const struct mfrp_pass *pass, struct compare *c) {
+    memset(c, 0, sizeof(*c));
+#ifdef MFCPU_WITH_MALI
+    static uint32_t serial;
+    if (!mfmali_knob('C') || pass->d.width > 512 || pass->d.height > 512 ||
+        (!pass->color[1].p && !pass->d.stencil.pixel_format))
+        return;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        if (!pass->color[i].p) continue;
+        c->bytes[i] = (size_t)pass->d.color[i].pitch * pass->d.height;
+        c->before[i] = malloc(c->bytes[i]);
+        c->gpu[i] = malloc(c->bytes[i]);
+        if (!c->before[i] || !c->gpu[i]) {
+            compare_free(c);
+            return;
+        }
+        memcpy(c->before[i], pass->color[i].p, c->bytes[i]);
+    }
+    c->serial = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
+    c->on = true;
+    if (c->serial <= 12) {
+        char what[32];
+        snprintf(what, sizeof(what), "compared #%u", c->serial);
+        mfmali_log_pass(pass, what);
+    }
+#endif
+}
+
+/* The GPU drew the pass: its result is kept aside and the attachments are put back for the CPU. */
+static void compare_gpu_done(const struct mfrp_pass *pass, struct compare *c) {
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        if (!c->before[i]) continue;
+        memcpy(c->gpu[i], pass->color[i].p, c->bytes[i]);
+        memcpy(pass->color[i].p, c->before[i], c->bytes[i]);
+    }
+}
+
+static float half_value(uint16_t h) {
+    const int e = h >> 10 & 31, m = h & 1023;
+    const float v = e == 0 ? (float)m / 16777216.0f : e == 31 ? 65536.0f : (float)(m + 1024) * (float)(1u << e) / 33554432.0f;
+    return h & 0x8000 ? -v : v;
+}
+
+/* The largest channel difference of two pixels, in thousandths of the channel's range (floats: of 1.0). */
+static uint32_t pixel_delta(uint32_t format, unsigned bpp, const uint8_t *a, const uint8_t *b) {
+    uint32_t worst = 0;
+    if (format == 115 || format == 65 || format == 25) { /* RGBA16Float, RG16Float, R16Float */
+        for (unsigned k = 0; k + 2 <= bpp; k += 2) {
+            uint16_t x, y;
+            memcpy(&x, a + k, 2);
+            memcpy(&y, b + k, 2);
+            const float d = half_value(x) - half_value(y);
+            const uint32_t t = (uint32_t)((d < 0 ? -d : d) * 1000.0f);
+            if (t > worst) worst = t;
+        }
+    } else if ((format == 94 || format == 90) && bpp == 4) { /* 10-bit colour, 2-bit alpha */
+        uint32_t x, y;
+        memcpy(&x, a, 4);
+        memcpy(&y, b, 4);
+        for (unsigned k = 0; k < 4; k++) {
+            const int range = k < 3 ? 1023 : 3;
+            const int d = (int)(x >> (10 * k) & (uint32_t)range) - (int)(y >> (10 * k) & (uint32_t)range);
+            const uint32_t t = (uint32_t)(d < 0 ? -d : d) * 1000u / (uint32_t)range;
+            if (t > worst) worst = t;
+        }
+    } else {
+        for (unsigned k = 0; k < bpp; k++) {
+            const int d = (int)a[k] - (int)b[k];
+            const uint32_t t = (uint32_t)(d < 0 ? -d : d) * 1000u / 255u;
+            if (t > worst) worst = t;
+        }
+    }
+    return worst;
+}
+
+/* c->gpu against the attachments as they are now (the CPU's result); true if a pixel differs. `what` names
+ * the comparison in the log line. */
+static bool compare_targets(const struct mfrp_pass *pass, const struct compare *c, const char *what) {
+    bool differs = false;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        if (!c->before[i]) continue;
+        const struct mfrp_attachment *a = &pass->d.color[i];
+        const unsigned bpp = pass->color[i].bpp ? pass->color[i].bpp : 4;
+        static const uint8_t zero[16];
+        uint32_t off = 0, worst = 0, gpu_set = 0, cpu_set = 0;
+        for (uint32_t y = 0; y < pass->d.height; y++)
+            for (uint32_t x = 0; x < pass->d.width; x++) {
+                const size_t at = (size_t)y * a->pitch + (size_t)x * bpp;
+                const uint8_t *g = c->gpu[i] + at, *p = pass->color[i].p + at;
+                const uint32_t d = pixel_delta(a->pixel_format, bpp, g, p);
+                off += d > 8;
+                if (d > worst) worst = d;
+                gpu_set += bpp <= 16 && memcmp(g, zero, bpp) != 0;
+                cpu_set += bpp <= 16 && memcmp(p, zero, bpp) != 0;
+            }
+        differs |= off != 0;
+        mfcpu_log("CMP: #%u %s, pass %ux%u colour %u format %u load %u: %u of %u pixels differ between GPU and CPU "
+                  "(largest %u/1000); not zero: GPU %u, CPU %u", c->serial, what, pass->d.width, pass->d.height, i,
+                  a->pixel_format, a->load, off, pass->d.width * pass->d.height, worst, gpu_set, cpu_set);
+    }
+    return differs;
+}
+
+/* The dump: `start` (the attachments the compared draws began from), c->gpu, the attachments now. */
+static void compare_write(const struct mfrp_pass *pass, const struct compare *c, uint8_t *const start[MFRP_MAX_RTS],
+                          const char *suffix) {
+    static uint32_t written;
+    if (__atomic_add_fetch(&written, 1, __ATOMIC_RELAXED) > 8) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/private/tmp/mfcmp-%u%s.bin", c->serial, suffix);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t n = 0;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        n += c->before[i] != NULL;
+    const uint32_t head[3] = {pass->d.width, pass->d.height, n};
+    fwrite("MFCMP001", 8, 1, f);
+    fwrite(head, sizeof(head), 1, f);
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        const uint32_t t[3] = {pass->d.color[i].pixel_format, pass->d.color[i].pitch, (uint32_t)c->bytes[i]};
+        if (c->before[i]) fwrite(t, sizeof(t), 1, f);
+    }
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        if (!c->before[i]) continue;
+        fwrite(start[i], c->bytes[i], 1, f);
+        fwrite(c->gpu[i], c->bytes[i], 1, f);
+        fwrite(pass->color[i].p, c->bytes[i], 1, f);
+    }
+    fclose(f);
+    mfcpu_log("CMP: #%u written to %s", c->serial, path);
+}
+
+static void compare_restore(const struct mfrp_pass *pass, uint8_t *const from[MFRP_MAX_RTS], const struct compare *c) {
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        if (c->before[i]) memcpy(pass->color[i].p, from[i], c->bytes[i]);
+}
+
+#ifdef MFCPU_WITH_MALI
+
+/* The first three compared passes of a process: the first 0, 1, 2, .. draws on the GPU and on the CPU, each from
+ * the pass's start, until the results differ; that draw is named and the attachments before it, after it on
+ * the GPU and after it on the CPU are written to /private/tmp/mfcmp-N-draw.bin. Leaves the attachments as
+ * they were. */
+static void compare_bisect(struct mfrp_pass *pass, struct compare *c) {
+    const uint32_t count = pass->rec_count;
+    uint8_t *prev[MFRP_MAX_RTS] = {0};
+    bool ok = true;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        if (c->before[i]) {
+            prev[i] = malloc(c->bytes[i]);
+            ok = ok && prev[i];
+            if (prev[i]) memcpy(prev[i], c->before[i], c->bytes[i]);
+        }
+    for (uint32_t n = 0; ok && n <= count; n++) { /* 0: the load and store actions alone */
+        char why[512] = "", what[48];
+        snprintf(what, sizeof(what), "first %u of %u draws", n, count);
+        compare_restore(pass, c->before, c);
+        pass->rec_count = n;
+        const int r = mfmali_pass_run(pass, why, sizeof(why));
+        pass->rec_count = count;
+        if (r != 1) {
+            mfcpu_log("CMP: #%u %s: not on the GPU (%d): %s", c->serial, what, r, why);
+            break;
+        }
+        compare_gpu_done(pass, c);
+        clear_targets(pass);
+        if (!mfcpu_pass_run_first(pass, n, why, sizeof(why))) {
+            mfcpu_log("CMP: #%u %s: the CPU failed: %s", c->serial, what, why);
+            break;
+        }
+        if (compare_targets(pass, c, what)) {
+            if (n)
+                mfcpu_log("CMP: #%u the GPU and the CPU differ from draw %u (%s)", c->serial, n - 1u,
+                          pass->rec[n - 1u].st.pipeline->name);
+            else
+                mfcpu_log("CMP: #%u the GPU and the CPU differ without a draw (load and store actions)", c->serial);
+            compare_write(pass, c, prev, "-draw");
+            for (unsigned t = 0; n && t < 4; t++) { /* the draw's first fragment textures: w, h, pitch, format, rows */
+                const struct mfcs_texture *x = &pass->rec[n - 1u].st.fs.textures[t];
+                const uint64_t bytes = (uint64_t)x->pitch * x->height;
+                const uint8_t *p = x->handle && bytes && bytes < (16u << 20) ? mfcpu_mem_host(x->handle, x->offset, bytes, NULL) : NULL;
+                snprintf(why, sizeof(why), "/private/tmp/mfcmp-%u-tex%u.raw", c->serial, t);
+                FILE *f = p ? fopen(why, "wb") : NULL;
+                if (!f) continue;
+                const uint32_t head[4] = {x->width, x->height, x->pitch, x->pixel_format};
+                fwrite(head, sizeof(head), 1, f);
+                fwrite(p, bytes, 1, f);
+                fclose(f);
+            }
+            break;
+        }
+        for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+            if (prev[i]) memcpy(prev[i], pass->color[i].p, c->bytes[i]);
+    }
+    compare_restore(pass, c->before, c);
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        free(prev[i]);
+}
+#endif
+
+/* The CPU drew the pass too: compare, log, write the first passes that differ. */
+static void compare_end(const struct mfrp_pass *pass, struct compare *c) {
+    if (compare_targets(pass, c, "whole pass")) compare_write(pass, c, c->before, "");
+    compare_free(c);
+}
+
 /* Diagnostics: a screenshot of WindowServer's framebuffer. Each time /private/tmp/malum_shot changes (touch it),
  * the next pass into an output surface at least 1000 pixels wide logs its draws (before they run and are
  * released) and, once drawn, is written to /private/tmp/malum-shot.raw: "MFSHOT01", width, height, pitch,
@@ -657,19 +914,30 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
     if (!pass) return 0;
     const bool shot = screenshot_due(pass);
     int on_gpu = 0;
+    struct compare cmp;
+    compare_begin(pass, &cmp);
 #ifdef MFCPU_WITH_MALI
+    if (cmp.on && cmp.serial <= 3) compare_bisect(pass, &cmp);
     on_gpu = run_on_gpu(pass);
 #endif
+    if (on_gpu && cmp.on) { /* diagnostics: the CPU draws it again */
+        compare_gpu_done(pass, &cmp);
+        on_gpu = 0;
+    } else {
+        compare_free(&cmp);
+    }
     if (on_gpu) {
         mfcpu_pass_drop_draws(pass);
     } else {
         clear_targets(pass);
         if (!mfcpu_pass_run_draws(pass, err, err_size)) {
+            compare_free(&cmp);
             free(pass);
             return 0;
         }
         for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
             mfcpu_resolve_target(&pass->color[i], pass->d.width, pass->d.height);
+        if (cmp.on) compare_end(pass, &cmp);
     }
     if (shot) write_screenshot(pass, "/private/tmp/malum-shot.raw");
     if (pass->shot_after) {

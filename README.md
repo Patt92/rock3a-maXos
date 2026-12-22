@@ -43,16 +43,17 @@ the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, a fresh installation from a bu
 
 ### Mali-G52 GPU (experimental, optional)
 
-- Kernel driver behind `rock3a_mali=1` (profile `graphics.mali`): power-up, GPU MMU, job submission and
-  import of the plug-in's memory.
-- The plug-in compiles WindowServer's own Metal shaders (AIR → NIR → Mesa's Bifrost compiler) and runs its
-  render passes as vertex, tiler and fragment jobs.
-- On the board (bundle mali36): the login screen, wallpaper and glass effects included, is drawn on the GPU;
-  2800 passes ran with no failures.
-- Passes the GPU cannot take are drawn on the CPU, each logged with its reason in
-  `/private/tmp/malum-rock3a-cpu.log`. That covers shaders above 10 000 NIR instructions (QuartzCore's uber
-  shader) and passes compiled for the GPU in the background but not finished yet. Processes other than
-  WindowServer always use the CPU back end.
+Design, status and tools: [docs/GPU.md](docs/GPU.md).
+
+- Kernel driver behind `rock3a_mali=1` (profile `graphics.mali`): power-up, GPU MMU with an address space
+  per process, job submission and import of process memory.
+- The plug-in compiles Apple's own Metal shaders (AIR → NIR → Mesa's Bifrost compiler) and runs render
+  passes as vertex, tiler and fragment jobs. QuartzCore's largest shader comes precompiled from a shader
+  cache in the bundle.
+- On the board (bundle mali45, macOS 27.3/27.3.1): login window and session drawn on the GPU; an idle
+  session uses 12 % of one core instead of 114 % with the CPU renderer.
+- Passes the GPU cannot take (MSAA, depth, several colour targets) are drawn on the CPU, each logged with
+  its reason in `/private/tmp/malum-rock3a-cpu.log`.
 - Off after every boot unless `/private/tmp/malum_mali_on` exists or the profile sets `graphics.autostart`
   (experimental). `/private/var/db/malum_mali_off` overrides both.
 

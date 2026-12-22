@@ -310,6 +310,63 @@ static int m4(io_connect_t c, const char *path, uint32_t dump_off, uint32_t dump
     return buffer_close(c, &buf) || err;
 }
 
+/* Two clients of one process: `b` runs the image's chain in memory of its own while `a` holds memory at the
+ * same GPU address, then a chain whose pointers lie beyond b's memory, where a has memory mapped. Each
+ * client has its own GPU address space, so a's bytes must not change and the second chain must fault. */
+static int iso(io_connect_t a, io_connect_t b, const char *path) {
+    struct MaliImage f;
+    if (load_image(path, &f)) return 1;
+    const uint32_t bytes = f.pages * kPage, total = (f.pages + f.zero_pages) * kPage;
+    struct Buffer am = {0}, bm = {0};
+    int err = buffer_open(a, &am, 2 * total, 1) || buffer_open(b, &bm, total, 1);
+    if (!err && am.va != bm.va) {
+        fprintf(stderr, "FAIL: the two clients got GPU VAs 0x%llx and 0x%llx: they share one address space\n", am.va,
+                bm.va);
+        err = 1;
+    }
+    uint64_t v[15] = {0};
+    for (unsigned round = 0; !err && round < 2; ++round) {
+        /* round 0: pointers into b's own memory; round 1: one buffer length further, mapped only for a */
+        const uint64_t target = bm.va + (round ? total : 0u);
+        memset(am.host, 0xa5, 2 * total);
+        memcpy(bm.host, image_pages, bytes);
+        memset(bm.host + bytes, 0, total - bytes);
+        for (uint32_t i = 0; i < f.relocs; ++i) {
+            uint64_t ptr;
+            memcpy(&ptr, &image_pages[0][0] + f.reloc[i], 8);
+            ptr = ptr - f.base_va + target;
+            memcpy(bm.host + f.reloc[i], &ptr, 8);
+        }
+        dcache_clean_inv(am.host, 2 * total);
+        dcache_clean_inv(bm.host, total);
+        const uint64_t head = bm.va + f.head_offset;
+        uint32_t n = 15;
+        const kern_return_t rc = IOConnectCallMethod(b, 11, &head, 1, 0, 0, v, &n, 0, 0);
+        dcache_clean_inv(am.host, 2 * total);
+        dcache_clean_inv(bm.host, total);
+        if (rc != KERN_SUCCESS || n != 15u) {
+            fprintf(stderr, "FAIL run: 0x%08x\n", (unsigned)rc);
+            err = 1;
+            break;
+        }
+        print_chain(v, "AS1");
+        unsigned touched = 0;
+        for (uint32_t i = 0; i < 2 * total; ++i) touched += am.host[i] != 0xa5;
+        if (round == 0) {
+            const unsigned wrong = compare(bm.host + f.out_offset, &f);
+            printf("GPU: isolation, own memory: chain %s, %u of %u output bytes as expected, %u bytes of the other "
+                   "client changed\n", v[1] ? "ok" : "failed", f.out_bytes - wrong, f.out_bytes, touched);
+            err = !v[1] || wrong || touched;
+        } else {
+            printf("GPU: isolation, other client's addresses: chain %s (%s), %u bytes of the other client changed\n",
+                   v[1] ? "ran" : "refused", v[3] < 7 ? kOutcome[v[3]] : "?", touched);
+            err = v[1] || touched;
+        }
+    }
+    printf("GPU: isolation %s\n", err ? "FAILED" : "ok");
+    return (buffer_close(a, &am) | buffer_close(b, &bm)) || err;
+}
+
 static uint64_t parse_hex(const char *s) {
     uint64_t v = 0;
     for (; *s; ++s) {
@@ -334,12 +391,14 @@ int main(int argc, char **argv) {
     setbuf(stdout, 0);
     const char *cmd = argc >= 2 ? argv[1] : "";
     const int run = !strcmp(cmd, "run"), m3cmd = !strcmp(cmd, "m3"), m10cmd = !strcmp(cmd, "m10");
-    const int m4cmd = !strcmp(cmd, "m4") || m10cmd;
+    const int m4cmd = !strcmp(cmd, "m4") || m10cmd, isocmd = !strcmp(cmd, "iso");
     const unsigned rounds = run && argc == 3 ? parse_count(argv[2]) : 1u;
-    if (!(argc == 2 || (run && argc == 3) || ((m3cmd || m4cmd) && argc == 3) || (m4cmd && argc == 5)) || !rounds ||
+    if (!((argc == 2 && !isocmd) || (run && argc == 3) || ((m3cmd || m4cmd || isocmd) && argc == 3) ||
+          (m4cmd && argc == 5)) ||
+        !rounds ||
         (strcmp(cmd, "status") && strcmp(cmd, "step") && strcmp(cmd, "slow") && strcmp(cmd, "dump") && !run &&
-         !m3cmd && !m4cmd)) {
-        fprintf(stderr, "usage: rock3a-mali status|step|slow|dump|run [N]|m3 FILE|m4|m10 FILE [HEXOFF HEXLEN]\n");
+         !m3cmd && !m4cmd && !isocmd)) {
+        fprintf(stderr, "usage: rock3a-mali status|step|slow|dump|run [N]|m3 FILE|m4|m10 FILE [HEXOFF HEXLEN]|iso FILE\n");
         return 2;
     }
     const io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("MalumRock3aMali"));
@@ -347,11 +406,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: MalumRock3aMali not registered (rock3a_mali=1 and M1 passed?)\n");
         return 1;
     }
-    io_connect_t c = 0;
-    const kern_return_t rc = IOServiceOpen(svc, mach_task_self(), 0, &c);
+    io_connect_t c = 0, second = 0;
+    kern_return_t rc = IOServiceOpen(svc, mach_task_self(), 0, &c);
+    if (rc == KERN_SUCCESS && isocmd) rc = IOServiceOpen(svc, mach_task_self(), 0, &second);
     IOObjectRelease(svc);
     if (rc != KERN_SUCCESS) {
-        fprintf(stderr, "FAIL open: 0x%08x (root required)\n", (unsigned)rc);
+        fprintf(stderr, "FAIL open: 0x%08x\n", (unsigned)rc);
         return 1;
     }
     uint64_t next = 0;
@@ -363,6 +423,8 @@ int main(int argc, char **argv) {
         if (!err) printf("GPU: CLKSEL_CON6=0x%08llx (divider %u)\n", v[0], divider_of(v[0]));
     } else if (!err && m3cmd) {
         err = m3(c, next, argv[2]);
+    } else if (!err && isocmd) {
+        err = iso(c, second, argv[2]);
     } else if (!err && m4cmd) {
         err = m4(c, argv[2], argc == 5 ? (uint32_t)parse_hex(argv[3]) : 0u, argc == 5 ? (uint32_t)parse_hex(argv[4]) : 0u,
                  m10cmd);
@@ -391,6 +453,7 @@ int main(int argc, char **argv) {
         }
         if (!err) printf("GPU: %u rounds ok\n", rounds);
     }
+    if (second) IOServiceClose(second);
     IOServiceClose(c);
     return err;
 }

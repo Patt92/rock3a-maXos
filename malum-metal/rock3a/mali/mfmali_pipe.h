@@ -8,6 +8,7 @@
  *   bytes 0..127    address of buffer slot n at 8n
  *   bytes 128..151  viewport scale x, y, z, offset x, y, z (float; Metal's y-down window)
  *   byte  152       raw vertex offset (int; the draw's offset_start)
+ *   byte  156       the instance being drawn (uint; an instanced draw runs once per instance, mfmali_draw.c)
  *   bytes 160..415  width, height, depth, mip levels of texture slot n at 160 + 16n (uint; textureSize and
  *                   textureQueryLevels, as panfrost's sysvals on v7)
  *   from word 104   the compiler's own constants (pan_shader_info.fau, copied per draw)
@@ -25,6 +26,7 @@
 
 #define MFMALI_PUSH_VIEWPORT 128u
 #define MFMALI_PUSH_VERTEX_OFFSET 152u
+#define MFMALI_PUSH_INSTANCE 156u
 #define MFMALI_PUSH_TEX_INFO 160u
 #define MFMALI_PUSH_RESERVED_WORDS 104u
 
@@ -59,8 +61,8 @@ int mfmali_guarded(void (*fn)(void *), void *ctx);
 #define MFMALI_GPU_ID 0x74021000ull
 struct pan_model;
 const struct pan_model *mfmali_gpu_model(void);
-/* The program that copies colour attachment 0 into the tile buffer (load action), for a float, uint32 or
+/* The program that copies colour attachment `rt` into the tile buffer (load action), for a float, uint32 or
  * int32 attachment (nir_alu_type); each built once, kept. */
-struct mfmali_program *mfmali_preload_program(unsigned dest_type, char *err, size_t err_size);
+struct mfmali_program *mfmali_preload_program(unsigned dest_type, unsigned rt, char *err, size_t err_size);
 
 #endif

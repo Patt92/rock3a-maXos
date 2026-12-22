@@ -397,6 +397,14 @@ bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size) {
     return ok;
 }
 
+/* Diagnostics: the first n recorded draws, the recording kept (mfcpu_pass.c compares them with the GPU's). */
+bool mfcpu_pass_run_first(struct mfrp_pass *pass, uint32_t n, char *err, size_t err_size) {
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < n && i < pass->rec_count; i++)
+        ok = run_draw(pass, &pass->rec[i].st, &pass->rec[i].dr, err, err_size);
+    return ok;
+}
+
 void mfcpu_pass_drop_draws(struct mfrp_pass *pass) {
     for (uint32_t i = 0; i < pass->rec_count; i++)
         release(&pass->rec[i]);

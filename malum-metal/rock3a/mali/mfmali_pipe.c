@@ -1,4 +1,5 @@
 /* mfmali_pipe.c - see mfmali_pipe.h. */
+#include "mfmali_frag.h"
 #include "mfmali_pipe.h"
 
 #include "compiler/glsl_types.h"
@@ -95,6 +96,21 @@ static bool lower_point_coord_input(nir_builder *b, nir_intrinsic_instr *intr, v
     b->cursor = nir_before_instr(&intr->instr);
     nir_def *pc = nir_load_point_coord(b);
     nir_def_replace(&intr->def, nir_trim_vector(b, pc, intr->def.num_components));
+    return true;
+}
+
+/* Metal's [[instance_id]] and [[base_instance]]: an instanced draw runs once per instance with the instance
+ * in the push uniforms (mfmali_draw.c), so the hardware's instance id stays 0; draws with a base instance are
+ * left to the CPU, so that is 0 here. */
+static bool lower_instance(nir_builder *b, nir_intrinsic_instr *intr, void *data) {
+    (void)data;
+    if (intr->intrinsic != nir_intrinsic_load_instance_id && intr->intrinsic != nir_intrinsic_load_base_instance)
+        return false;
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def *v = intr->intrinsic == nir_intrinsic_load_instance_id
+                     ? nir_load_push_constant(b, 1, 32, nir_imm_int(b, MFMALI_PUSH_INSTANCE))
+                     : nir_imm_int(b, 0);
+    nir_def_replace(&intr->def, v);
     return true;
 }
 
@@ -199,6 +215,7 @@ static nir_shader *from_air(const struct mfrp_pipeline_desc *d, const void *bitc
         }
     }
     nir_shader_instructions_pass(s, lower_tex_query, nir_metadata_control_flow, NULL);
+    nir_shader_intrinsics_pass(s, lower_instance, nir_metadata_control_flow, NULL);
     if (!mfmali_lower_buffers(s, &st->buffers, err, err_size)) {
         ralloc_free(s);
         return NULL;
@@ -475,8 +492,12 @@ static unsigned nir_shader_instr_count(nir_shader *s) {
 struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
                                             const struct mf_air_constants *fs_fc, char *err, size_t err_size) {
     if (!d->fs_bitcode || !d->rasterization_enabled || d->sample_count > 1 || d->alpha_to_coverage ||
-        d->alpha_to_one || d->depth_format || d->stencil_format) {
-        snprintf(err, err_size, "GPU: pipeline without a fragment function, rasterization, or with MSAA / depth");
+        d->alpha_to_one || d->depth_format) {
+        snprintf(err, err_size,
+                 "GPU: pipeline not drawn on the Mali-G52 yet: fragment function %d, rasterization %d, %u samples, "
+                 "alpha to coverage %d, alpha to one %d, depth format %u",
+                 d->fs_bitcode != NULL, d->rasterization_enabled, d->sample_count, d->alpha_to_coverage,
+                 d->alpha_to_one, d->depth_format);
         return NULL;
     }
     struct mfmali_program *p = calloc(1, sizeof(*p));
@@ -520,6 +541,14 @@ struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, 
         cache_only = size > limit;
     }
     ok = vs && fs && link_program(p, vs, fs, cache_only, d->vs_name, d->fs_name, err, err_size);
+    /* colour attachments 0 .. 3 and no depth: what a pass's tile buffer holds here (mfmali_frag.h) */
+    if (ok && (p->fs.info.fs.writes_depth || p->fs.info.fs.writes_stencil ||
+               p->fs.info.outputs_written >> (FRAG_RESULT_DATA0 + MFMALI_MAX_TARGETS))) {
+        snprintf(err, err_size, "GPU: %s writes depth, stencil or a colour attachment past %u (outputs 0x%llx)",
+                 d->fs_name, MFMALI_MAX_TARGETS - 1u, (unsigned long long)p->fs.info.outputs_written);
+        ok = false;
+        vs = fs = NULL; /* freed by link_program */
+    }
     if (!ok) {
         if (vs && !fs) ralloc_free(vs);
         mfmali_program_free(p);
@@ -536,9 +565,9 @@ static void lower_builder_io(nir_shader *s) {
     nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
 }
 
-/* Copies colour attachment 0 into the tile buffer: a clip-space triangle from attribute 0, and a fragment
+/* Copies colour attachment `rt` into the tile buffer: a clip-space triangle from attribute 0, and a fragment
  * function that fetches the texel under the fragment from texture 0 (the attachment itself). */
-static struct mfmali_program *build_preload(nir_alu_type type, char *err, size_t err_size) {
+static struct mfmali_program *build_preload(nir_alu_type type, unsigned rt, char *err, size_t err_size) {
     const struct glsl_type *vec4 = type == nir_type_uint32  ? glsl_uvec4_type()
                                    : type == nir_type_int32 ? glsl_ivec4_type()
                                                             : glsl_vec4_type();
@@ -560,7 +589,7 @@ static struct mfmali_program *build_preload(nir_alu_type type, char *err, size_t
         MESA_SHADER_FRAGMENT, pan_get_nir_shader_compiler_options(kArch, MESA_SHADER_FRAGMENT, false),
         "mfmali_preload_fs");
     nir_variable *color = nir_variable_create(fb.shader, nir_var_shader_out, vec4, "color");
-    color->data.location = FRAG_RESULT_DATA0;
+    color->data.location = FRAG_RESULT_DATA0 + (int)rt;
     nir_def *xy = nir_f2i32(&fb, nir_trim_vector(&fb, nir_load_frag_coord(&fb), 2));
     nir_tex_instr *tex = nir_tex_instr_create(fb.shader, 2);
     tex->op = nir_texop_txf;
@@ -588,20 +617,24 @@ static struct mfmali_program *build_preload(nir_alu_type type, char *err, size_t
 }
 
 static pthread_mutex_t preload_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct mfmali_program *preload[3];
-static bool preload_tried[3];
-static char preload_err[3][256];
+static struct mfmali_program *preload[3][MFMALI_MAX_TARGETS];
+static bool preload_tried[3][MFMALI_MAX_TARGETS];
+static char preload_err[3][MFMALI_MAX_TARGETS][256];
 
-struct mfmali_program *mfmali_preload_program(unsigned dest_type, char *err, size_t err_size) {
+struct mfmali_program *mfmali_preload_program(unsigned dest_type, unsigned rt, char *err, size_t err_size) {
     const unsigned k = dest_type == nir_type_uint32 ? 1 : dest_type == nir_type_int32 ? 2 : 0;
-    pthread_mutex_lock(&preload_lock);
-    if (!preload_tried[k]) {
-        preload_tried[k] = true;
-        preload[k] = build_preload(k == 1 ? nir_type_uint32 : k == 2 ? nir_type_int32 : nir_type_float32,
-                                   preload_err[k], sizeof(preload_err[k]));
+    if (rt >= MFMALI_MAX_TARGETS) {
+        snprintf(err, err_size, "GPU: load of colour attachment %u", rt);
+        return NULL;
     }
-    struct mfmali_program *p = preload[k];
-    if (!p) snprintf(err, err_size, "%s", preload_err[k]);
+    pthread_mutex_lock(&preload_lock);
+    if (!preload_tried[k][rt]) {
+        preload_tried[k][rt] = true;
+        preload[k][rt] = build_preload(k == 1 ? nir_type_uint32 : k == 2 ? nir_type_int32 : nir_type_float32, rt,
+                                       preload_err[k][rt], sizeof(preload_err[k][rt]));
+    }
+    struct mfmali_program *p = preload[k][rt];
+    if (!p) snprintf(err, err_size, "%s", preload_err[k][rt]);
     pthread_mutex_unlock(&preload_lock);
     return p;
 }

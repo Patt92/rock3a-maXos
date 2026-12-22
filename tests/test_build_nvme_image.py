@@ -240,6 +240,24 @@ class TestServicesAndSleep(unittest.TestCase):
                 mock.patch("builtins.print"):
             self.assertIn("com.apple.odd", bni.launchd_labels(agents))
 
+    def test_feature_flags_are_switched_off_per_domain(self) -> None:
+        domain = self.data / "Library/Preferences/FeatureFlags/Domain"
+        domain.mkdir(parents=True)
+        (domain / "BluetoothFeatures.plist").write_bytes(plistlib.dumps(
+            {"Other": {"Enabled": True}, "SmartRoutingMacOS": {"Enabled": True, "Note": 1}}))
+        with mock.patch("os.chown"), mock.patch("builtins.print"):
+            bni.disable_feature_flags(self.data, ["BluetoothFeatures/SmartRoutingMacOS", "MediaExperience/Some_Flag",
+                                                  "BluetoothFeatures/Second"])
+        self.assertEqual(plistlib.loads((domain / "BluetoothFeatures.plist").read_bytes()), {
+            "Other": {"Enabled": True}, "SmartRoutingMacOS": {"Enabled": False, "Note": 1},
+            "Second": {"Enabled": False}})
+        self.assertEqual(plistlib.loads((domain / "MediaExperience.plist").read_bytes()),
+                         {"Some_Flag": {"Enabled": False}})
+        self.assertEqual(domain.stat().st_mode & 0o777, 0o755)
+        for bad in ("NoSlash", "A/../B", "A/B/C", "/Flag", "Domain/"):
+            with self.subTest(bad=bad), mock.patch("os.chown"), self.assertRaises(SystemExit):
+                bni.disable_feature_flags(self.data, [bad])
+
     def test_no_sleep_keeps_other_power_settings(self) -> None:
         path = self.data / "Library/Preferences/com.apple.PowerManagement.plist"
         path.parent.mkdir(parents=True)
@@ -293,6 +311,8 @@ class TestServicesAndSleep(unittest.TestCase):
         self.assertEqual((args.disable_services, args.no_sleep), ("", False))
         args = bni.build_parser().parse_args(["--disable-services", "a.b,c.d", "--no-sleep"])
         self.assertEqual((args.disable_services, args.no_sleep), ("a.b,c.d", True))
+        self.assertEqual(bni.build_parser().parse_args([]).feature_flags_off, "")
+        self.assertEqual(bni.build_parser().parse_args(["--feature-flags-off", "A/B"]).feature_flags_off, "A/B")
 
 
 class TestMaliAutostart(unittest.TestCase):

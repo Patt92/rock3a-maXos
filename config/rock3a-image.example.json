@@ -85,6 +85,9 @@
       "com.apple.syncdefaultsd",
       "com.apple.iCloudNotificationAgent",
       "com.apple.contacts.donation-agent"
+    ],
+    "feature_flags_off": [
+      "BluetoothFeatures/SmartRoutingMacOS"
     ]
   },
   "hardware": {

@@ -150,6 +150,11 @@ def validate_settings(cfg: dict) -> None:
     if len(labels) > 256 or len(set(labels)) != len(labels) or not all(
             isinstance(label, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', label) for label in labels):
         raise ConfigError('services.disabled: höchstens 256 verschiedene launchd-Labels wie com.apple.homed')
+    flags = cfg['services']['feature_flags_off']
+    if len(flags) > 64 or len(set(flags)) != len(flags) or not all(
+            isinstance(flag, str) and re.fullmatch(r'[A-Za-z0-9_]{1,64}/[A-Za-z0-9_]{1,64}', flag) for flag in flags):
+        raise ConfigError('services.feature_flags_off: höchstens 64 verschiedene Einträge wie '
+                          'BluetoothFeatures/SmartRoutingMacOS')
     hw = cfg['hardware']
     try:
         for _, field, _ in hw_identity.TEXT_FIELDS:
@@ -257,7 +262,8 @@ def summary(cfg):
     print('Grafik: ' + ', '.join(f'{key}={value if key == "hdmi_hz" else mode(value)}' for key, value in gfx.items()))
     print(f"USB-OTG-Port als Host (5 V am Port): {mode(cfg['usb']['otg_host'])}")
     print(f"Ruhezustand: {mode(cfg['power']['sleep'])} · abgeschaltete Dienste: {len(cfg['services']['disabled'])}"
-          ' (services.disabled im Profil)')
+          f" (services.disabled im Profil) · abgeschaltete Feature-Flags: "
+          f"{', '.join(cfg['services']['feature_flags_off']) or 'keine'}")
     hw = cfg['hardware']
     print(f"Modellname: {hw['product_name']} · Seriennummer: {hw['serial_number'] or 'leer'}" +
           ''.join(f" · {label}: {hw[key]}" for key, label in (

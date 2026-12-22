@@ -249,7 +249,7 @@ class TestRock3aPeripherals(unittest.TestCase):
                                              "superspeed_state", "dwc3_values", "clocks_and_gpio"])
 
     def test_sensors_and_board(self):
-        self.run_driver("rock3a_board_driver", ["identity", "tsadc", "pipe", "cpu", "storage"])
+        self.run_driver("rock3a_board_driver", ["identity", "tsadc", "tsadc_setup", "pipe", "cpu", "storage"])
 
     def test_mali_bring_up(self):
         self.run_driver("rock3a_gpu_driver", ["ready", "refused_before_gpu", "not_g52", "resets",

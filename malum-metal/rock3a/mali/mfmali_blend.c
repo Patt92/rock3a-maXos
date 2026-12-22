@@ -17,6 +17,7 @@
 enum { kMaxShaders = 64 };
 
 struct cached {
+    unsigned rt;
     enum pipe_format format;
     struct pan_blend_equation eq;
     unsigned src_type;
@@ -40,23 +41,29 @@ static void compile_blend(void *ctx) {
     pan_shader_compile(c->nir, &inputs, c->bin, &info);
 }
 
-uint64_t mfmali_blend_shader(unsigned rt_format, const struct pan_blend_equation *eq, unsigned src_type, char *err,
-                             size_t err_size) {
+uint64_t mfmali_blend_shader(unsigned rt, unsigned rt_format, const struct pan_blend_equation *eq, unsigned src_type,
+                             char *err, size_t err_size) {
     const enum pipe_format format = (enum pipe_format)rt_format;
     for (unsigned i = 0; i < cached_count; ++i)
-        if (cache[i].format == format && cache[i].src_type == src_type && !memcmp(&cache[i].eq, eq, sizeof(*eq)))
+        if (cache[i].rt == rt && cache[i].format == format && cache[i].src_type == src_type &&
+            !memcmp(&cache[i].eq, eq, sizeof(*eq)))
             return cache[i].va;
+    if (rt >= ARRAY_SIZE(((struct pan_blend_state *)0)->rts)) {
+        snprintf(err, err_size, "GPU: blend shader for render target %u", rt);
+        return 0;
+    }
     if (cached_count == kMaxShaders) {
         snprintf(err, err_size, "GPU: more than %u blend shaders", kMaxShaders);
         return 0;
     }
     struct pan_blend_state state;
     memset(&state, 0, sizeof(state));
-    state.rt_count = 1;
-    state.rts[0].format = format;
-    state.rts[0].nr_samples = 1;
-    state.rts[0].equation = *eq;
-    nir_shader *nir = GENX(pan_blend_create_shader)(&state, (nir_alu_type)src_type, nir_type_invalid, 0);
+    /* the shader loads and stores this target only (pan_blend.c reads state->rts[rt]) */
+    state.rt_count = rt + 1;
+    state.rts[rt].format = format;
+    state.rts[rt].nr_samples = 1;
+    state.rts[rt].equation = *eq;
+    nir_shader *nir = GENX(pan_blend_create_shader)(&state, (nir_alu_type)src_type, nir_type_invalid, rt);
     struct util_dynarray bin = UTIL_DYNARRAY_INIT;
     struct blend_compile c = {nir, &bin};
     const int sig = mfmali_guarded(compile_blend, &c);
@@ -71,7 +78,7 @@ uint64_t mfmali_blend_shader(unsigned rt_format, const struct pan_blend_equation
     if (code) {
         memcpy(code, bin.data, bin.size);
         mfmali_cache_flush(code, bin.size);
-        cache[cached_count++] = (struct cached){format, *eq, src_type, va};
+        cache[cached_count++] = (struct cached){rt, format, *eq, src_type, va};
     } else {
         snprintf(err, err_size, "GPU: shader region full");
     }

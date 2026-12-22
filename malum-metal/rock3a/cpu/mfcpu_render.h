@@ -86,6 +86,7 @@ struct mfrp_pass {
 /* mfcpu_draw.c: run the pass's recorded draws in order (false + err when one fails), or drop
  * them (an aborted or failed pass); both release what the draws hold */
 bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size);
+bool mfcpu_pass_run_first(struct mfrp_pass *pass, uint32_t n, char *err, size_t err_size);
 void mfcpu_pass_drop_draws(struct mfrp_pass *pass);
 /* mfcpu_pass.c: a pipeline reference for a recorded draw (released by mfrp_pipeline_destroy) */
 void mfcpu_pipeline_retain(struct mfrp_pipeline *p);

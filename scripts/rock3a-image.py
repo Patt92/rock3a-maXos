@@ -57,6 +57,8 @@ BUNDLES = ("build/rock3a-metal/MalumRock3aMetal.bundle",
            "prebuilt/rock3a-metal/MalumRock3aMetal.bundle")
 
 sys.path.insert(0, str(XLATE))
+import extract_ipsw  # noqa: E402
+import kernel_builds as kb  # noqa: E402
 import macos_account  # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 import rock3a_config as profiles  # noqa: E402
@@ -114,6 +116,22 @@ def toolchain_env() -> dict:
     return {**os.environ, **module.prepare()}
 
 
+def extraction_is_current(work: Path, downloads: Path, rootfs: Path, build: str, trustcaches: list[str]) -> bool:
+    """Whether the IPSW data extracted earlier belongs to `build`: the kernelcache in the work directory is
+    that build's (kernel_builds.detect; 26C62 and 26C91 differ only in their LC_UUID), the DeviceTree is
+    there and so is every TrustCache the IPSW names. A work directory left by another release is not
+    reused: its kernel and TrustCaches under a newer system left that system's binaries untrusted
+    (`not in trust cache` for the dyld shared cache on the board, 2026-12-22)."""
+    raw = work / "vma2_raw.img"
+    if not raw.is_file() or not (downloads / "DeviceTree.vma2macosap.bin").is_file():
+        return False
+    try:
+        found = kb.detect(raw.read_bytes()).build
+    except ValueError:
+        return False
+    return found == build and bool(trustcaches) and all((rootfs / name).is_file() for name in trustcaches)
+
+
 def build_boot(cfg: dict) -> None:
     BOOT.mkdir(parents=True, exist_ok=True)
     work = WORK / "work"
@@ -124,19 +142,21 @@ def build_boot(cfg: dict) -> None:
                MALUM_ROOTFS_DIR=str(ROOTFS), MALUM_IPSW=str(path_of(cfg["ipsw"])),
                MALUM_BUILD=SUPPORTED[cfg["os"]])
     ipsw = path_of(cfg["ipsw"])
-    extract = WORK / "downloads/DeviceTree.vma2macosap.bin"
-    if (work / "vma2_raw.img").is_file() and extract.is_file() and list(ROOTFS.glob("*.trustcache")):
-        print(f"reusing the extracted IPSW data in {work} and {extract.parent}", flush=True)
+    build = SUPPORTED[cfg["os"]]
+    names = extract_ipsw.trustcache_names(ipsw)
+    if extraction_is_current(work, WORK / "downloads", ROOTFS, build, names):
+        print(f"reusing the extracted IPSW data of {build} in {work} and {WORK / 'downloads'}", flush=True)
     else:
         run([sys.executable, XLATE / "extract_ipsw.py", ipsw], env)
+        if not extraction_is_current(work, WORK / "downloads", ROOTFS, build, names):
+            raise SystemExit(f"{ipsw.name}: the extracted kernelcache or TrustCaches are not those of {build}")
     run([sys.executable, "-I", XLATE / "malum_xlate.py"], env)
     run([sys.executable, "-I", XLATE / "inject_el1_shim.py", "--board", "rock3a", "--work-dir", work], env)
     run([sys.executable, KEXT / "build_malum_kext.py", "--board", "rock3a",
          "--kc-ref", work / "vma2_arm64.img", "--kc-in", work / "vma2_arm64_e.img",
          "--kc-out", work / "vma2_arm64_e.img", "--build-dir", work / "kext", "--ipsw", ipsw], env)
-    trustcaches = ",".join(str(p) for p in sorted(ROOTFS.glob("*.trustcache")))
-    if not trustcaches:
-        raise SystemExit(f"no TrustCache in {ROOTFS}; extract_ipsw.py did not finish")
+    # only this IPSW's: the directory may hold the TrustCaches of other releases built here
+    trustcaches = ",".join(str(ROOTFS / name) for name in names)
     kernel = BOOT / kernel_name(cfg)
     pack = [sys.executable, XLATE / "malum_pack.py", "--board", "rock3a", "--trustcaches", trustcaches,
             "--out", kernel, "--extra-args", boot_args(cfg)]
@@ -215,6 +235,8 @@ def build_image(cfg: dict) -> None:
         cmd.append("--no-sleep")
     if cfg["services"]["disabled"]:
         cmd += ["--disable-services", ",".join(cfg["services"]["disabled"])]
+    if cfg["services"]["feature_flags_off"]:
+        cmd += ["--feature-flags-off", ",".join(cfg["services"]["feature_flags_off"])]
     if cfg["ssh"]["enabled"]:
         key = path_of(cfg["ssh"]["authorized_keys"])
         cmd += ["--root-ssh-key" if cfg["ssh"]["root"] else "--user-ssh-key", key]

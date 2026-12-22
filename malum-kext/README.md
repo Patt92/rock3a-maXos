@@ -39,7 +39,7 @@ Pi-only drivers, headers and hardware tools live in [old/malum-kext](../old/malu
 | `eth_rp1_macb.cpp/.hpp`, `eth_tx.hpp`, `link_state.hpp` | RP1 gigabit Ethernet (`en0`). Cadence GEM with 64-bit SG DMA (512 RX / 1024 TX descriptors in 16 KiB uncached rings), an 8-slot TX bounce pool, SG splits at page boundaries, bounded reclaim-wait backpressure, hardware checksum offload and BCM54213PE link state over MDIO. The `EthTx*` counters on `RavynPi5Status` break TX stats down by reason. |
 | `xhci_host_rk3568.cpp`, `xhci_host_rp1.cpp` | One board adapter per build. The shared xHCI driver polls HID and storage; RK3568 uses identity DMA, not the RP1 window. |
 | `eth_dwmac_rk3568.cpp` | GMAC1 + RTL8211F with polling and cache maintenance, using the common Ethernet registry interface. |
-| `rtc_hym8563.cpp`, `tsadc_rk3568.cpp` | I2C5 real-time clock and read-only monitoring of firmware-enabled CPU/GPU sensors. |
+| `rtc_hym8563.cpp`, `tsadc_rk3568.cpp` | I2C5 real-time clock; CPU/GPU temperature sensors (TSADC set up by the kext when firmware left it off). |
 | `usb_storage_rp1.cpp/.hpp`, `usb_attachment.hpp`, `usb_bulk_storage.hpp` | RP1 USB mass storage: lock-free hot-unplug lifecycle (`Attachment`), BOT 1.0 framing with retry and reset recovery, chunks capped at 120 KiB on USB 2.0 and 256 KiB on SuperSpeed. USB SSDs work as startup disks. |
 | `rtc_bcm2712.cpp/.hpp` | `IORTC` backed by the DA9091 PMIC RTC through VideoCore mailbox tags: read and set the epoch, the alarm, and the RTC battery voltage. |
 | `smc_pi5.cpp/.hpp`, `smc_keys.hpp`, `pmic_rails.hpp` | An `AppleSMC` subclass (`RavynPi5SMC` / `RavynPi5SMCClient`, selector 2) and Apple silicon-style `IOHIDEventService` thermal sensors (`0xFF00/0x0005`). They expose SoC and NVMe die temperatures, the DA9091 PMIC `VDD_CORE` voltage and current, all 14 PMIC rails on `RavynPi5Status`, and the RP1 PWM1 fan RPM (read-only). Malum's fan controller and overclock safeguards stay in charge. |
@@ -88,6 +88,7 @@ These are the kext's defaults. Your packed image can already set some, like `rav
 | `malum_eth_phyreset` | `1` | ROCK 3A: `0` skips the GPIO3_B0 PHY reset; still configures MDIO. |
 | `rock3a_hdmi` | `1` | `0` skips VOP2 and DW-HDMI boot framebuffer setup, and with it the boot logo (`bootlogo_rk3568.cpp`, [ROCK3A.md](../docs/ROCK3A.md#boot-screen-logo-and-progress-bar)). |
 | `rock3a_hdmi_hz` | `60` | `50` selects 1080p50 for capture devices; all other values select 1080p60. |
+| `rock3a_tsadc` | `1` | If firmware left the TSADC off, set it up as Linux does (clocks, reset, GRF analog enable, auto mode) and publish CPU/GPU temperatures. No TSHUT routing: there is no hardware over-temperature shutdown. `0` keeps it off. |
 | `rock3a_hdmi_rails` | `1` | `0` skips the RK809 LDO1/LDO9 check and enable sequence before HDMI. |
 | `rock3a_bootfb` | `0` | `1` attempts to attach Apple's IOBootFramebuffer after HDMI lock. |
 | `rock3a_present` | `0` | `1` requires `rock3a_bootfb=1` and enables experimental CPU presentation from linear BGRA IOSurfaces. Not a Metal driver. |

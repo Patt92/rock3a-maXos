@@ -24,7 +24,7 @@ evidence predates it); 27.2.1 stays supported.
 | Mali-G52 | Power-up, MMU, compute and render jobs from WindowServer's own shaders (M1–M10). Since bundle mali36 (compiler given the G52 r1 model) 0 of 2800 WindowServer passes failed on the login screen. | [Mali-G52](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) |
 | Login wallpaper | Full screen after the cached `Wallpaper.png` was created on the board. | PiKVM and framebuffer dump, 2026-12-21 |
 
-Not working or not checked: TSADC (`temp-`, `Rock3aCpuTempValid = No`), HDMI hotplug/EDID, USB SuperSpeed,
+Not working or not checked: TSADC (set-up code new on 2026-12-22, not yet booted; before it `temp-`), HDMI hotplug/EDID, USB SuperSpeed,
 the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, LEDs, 8 GB boards.
 
 Running configuration (2026-12-21): BOOT `build/rock3a-boot-mali51/BOOT-disk0s1.new.img` (`3b68b653…`, kernel
@@ -45,7 +45,7 @@ rock3a_usb_otg=1`. The GPU path is on only while `/private/tmp/malum_mali_on` ex
 | Display service | [IOMobileFramebuffer](../malum-kext/rock3a/mfb_rk3568.cpp) (`rock3a_mfb=1`) for WindowServer, with the kernel's RGBA16F conversion. |
 | Metal | Plug-in with the [CPU shader back end](#cpu-shader-back-end-mfcpu) and the [Mali-G52 path](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) (`rock3a_metal=1`, `rock3a_mali=1`). |
 | Clock | [HYM8563](../malum-kext/rock3a/rtc_hym8563.cpp) at I2C5 address 0x51 via IORTC. No wake alarms. Invalid battery-backed dates use the existing time floor; this is not accurate wall time. |
-| Thermal | [Read-only TSADC](../malum-kext/rock3a/tsadc_rk3568.cpp), only when firmware already configured it (it does not on this board: `temp-`). No thermal throttling, fan control or changes to hardware shutdown settings. |
+| Thermal | [TSADC](../malum-kext/rock3a/tsadc_rk3568.cpp): firmware leaves it off on this board, so the kext sets it up as Linux does and publishes CPU/GPU temperatures (`rock3a_tsadc=0` keeps it off). No hardware over-temperature shutdown (TSHUT is not routed), no throttling or fan control. See [Temperature sensors](#temperature-sensors-tsadc). |
 | Halt/restart | The shared halt action requests GMAC and xHCI DMA stop and NVMe normal shutdown. Check logs for timeouts. |
 
 No Wi-Fi, Bluetooth, onboard audio or LED driver is included in this target.
@@ -224,6 +224,43 @@ A FAT volume label alone does not provide `extlinux.conf` or an EFI executable.
 `malum-install` and `install_compose.py` are Pi 5 specific (armstub, `config.txt`, `kernel_2712.img`);
 they are not used for this board. `extract_ipsw.py --decrypt` also works on Linux but needs the
 `cryptography` package; `extract_os_images.py` is the macOS path (`/usr/bin/aea`, no pip packages).
+
+## Temperature sensors (TSADC)
+
+The firmware on this board leaves the RK3568 TSADC off. Before 2026-12-22 the read-only driver therefore
+reported `temp-`. [tsadc_rk3568.hpp](../malum-kext/rock3a/tsadc_rk3568.hpp) now sets it up in the order of
+Linux 6.18 `rockchip_thermal.c` (`rk3568_tsadc_data`, `rk_tsadcv7_initialize`):
+
+1. Clocks: `clk_tsadc_tsen` = gpll_100m / 6 and `clk_tsadc` = tsen / 24, about 16.5 MHz and 687 kHz. These
+   are the rates that Linux and U-Boot derive from the DT's 17 MHz / 700 kHz. The kext refuses with no write
+   at all unless GPLL is in normal mode, locked and powered, and gpll_100m is ungated.
+2. Ungates `pclk_tsadc`, `clk_tsadc_tsen` and `clk_tsadc`, then holds the three TSADC resets for 15 µs.
+3. Sets controller timing (2.5 ms auto period, debounce 4) and the GRF analog enable, with the TRM's waits
+   of at least 10 µs and 90 µs.
+4. Enables channel 0 (CPU) and channel 1 (GPU) in auto mode with Q_SEL. The code table is Linux's
+   `rk3568_code_table`, -40 to 125 °C.
+
+The kext then waits up to 50 ms for a conversion. A first reading outside -20…105 °C stops the sensor
+instead of publishing it, because that points to a wrong clock or analog setup. Results go to the kernel
+log as `[ROCK3A-TSADC] Malum setup: CPU … mC, GPU … mC`, and to the platform service as
+`Rock3aCpuMilliC`/`Rock3aGpuMilliC` with `Rock3aCpuTempValid`/`Rock3aGpuTempValid`, refreshed every 2 s.
+To read them: `ioreg -rd1 -c IOPlatformExpertDevice | grep Rock3a`.
+
+**Deliberately not enabled:** TSHUT. `INT_EN` stays 0, so the 95 °C comparator is set but routed neither to
+the PMIC GPIO (`hw-tshut-mode = 1` in the ROCK 3A DTS) nor to the CRU. There is no hardware
+over-temperature shutdown. There was none before either, since firmware leaves the TSADC off. Routing it
+needs the `tsadc_shutorg` pin mux and a check that a first boot does not run into a reset loop. That is
+a separate step. There is no throttling and no fan control.
+
+Host test: `tests/rock3a_board_driver.cpp` `tsadc_setup` checks:
+- the exact write sequence and the waits;
+- that every CRU/GRF write is hi-word masked to TSADC fields;
+- that `INT_EN` is never set;
+- that a clock source that is off leads to no write at all;
+- the readings after setup.
+
+**Not verified on hardware yet:** whether the setup produces conversions on the board, and how accurate the
+values are.
 
 ## Boot screen: logo and progress bar
 
@@ -1259,8 +1296,8 @@ The kext writes short markers directly to UART2. Example only, **not a captured 
 `PD_PIPE-off` blocks NVMe access. `nvme+` is not proof of a matching partition. `root resolved`
 means only that the BSD lookup succeeded, not that APFS mounted or userspace started. USB starts
 later so a copied partition UUID on USB cannot win root selection. `eth+` does not mean link up;
-`hdmi+` indicates hardware frame and PHY lock, not that the monitor displayed them. `temp-` is
-expected if firmware did not enable TSADC. When monitoring is active, read `Rock3aCpuMilliC` and
+`hdmi+` indicates hardware frame and PHY lock, not that the monitor displayed them. `temp+` means a
+plausible first reading from both sensors ([Temperature sensors](#temperature-sensors-tsadc)). When monitoring is active, read `Rock3aCpuMilliC` and
 `Rock3aGpuMilliC` as signed 32-bit values on the platform service only if their respective
 `Rock3aCpuTempValid` / `Rock3aGpuTempValid` flags are set. Samples are taken every two seconds.
 
@@ -1470,6 +1507,8 @@ Faster ALU build, **installed** 2026-12-20 (board time 14:02):
   - These are other shaders than the 10–12 s passes measured before, so they are no before/after comparison.
 
 ## Mali-G52 (experimental, boot-arg `rock3a_mali=1`, default off)
+
+Overview of the design, current state and tools: [GPU.md](GPU.md). This section is the bring-up log.
 
 **Current state (2026-12-21):**
 - M1–M10 reached on the board. WindowServer's render passes run on the GPU when `/private/tmp/malum_mali_on`
@@ -2097,6 +2136,50 @@ Still open:
       no pass at all in 120 s, WindowServer 0.29 s CPU.
     - Left per pass: the 33 MB wallpaper is cleaned from the CPU cache whenever a draw binds it
       (21 of 98 samples of pass end), and the kernel polls for the job.
+  - audiomxd and configd at the login window (27.3.1, 2026-12-22):
+    - With nobody logged in, audiomxd repeats `BTAudioRoutingRequest ... UpdateAudioState failed to start
+      XPC: kUnexpectedErr (No user logged in)` / `audioaccessoryd died` about 70 times a second. The
+      service it asks for, `audioaccessoryd` (launchd label `com.apple.BTServer.cloudpairing`), has
+      `LimitLoadToSessionType: Aqua`, so it only exists in a user session. With a user logged in both
+      daemons use no CPU (0.00 s and 0.01 s in 20 s).
+    - With the feature flag `BluetoothFeatures/SmartRoutingMacOS` off
+      (`/Library/Preferences/FeatureFlags/Domain/BluetoothFeatures.plist`, `SmartRoutingMacOS: {Enabled:
+      false}`) audiomxd is not started at the login window at all and configd uses 0.0 s in 60 s, so
+      configd's 40 % was the answer to audiomxd's requests. All processes: 110 % of one core instead of
+      about 230 %. The profile key `services.feature_flags_off` writes the override into new images.
+    - Not checked: what a session loses without Smart Routing (the board has no Bluetooth controller:
+      `APPLE_VIRTUAL`, state off).
+  - Every process on the GPU, with its own GPU address space (kernel of 2026-12-22):
+    - Until now `MalumRock3aMali` took root and WindowServer only; every other process drew on the CPU
+      (`CPU: MalumRock3aMali refused this process (0xe00002c1)`; at the login window all 499 plug-in log
+      lines of SecurityAgent were CPU passes). All clients also shared one set of page tables in AS1.
+    - `gpu_mali_bo_rk3568.cpp` keeps page tables per client (`ClientVm`, made with the client's first
+      import, freed with it); a chain enables AS1 with its client's `TRANSTAB`, and `enable_as` before every
+      submit drops the TLB. Limits: 48 address spaces, 256 buffers per client, 1024 buffers and 1 GiB of
+      wired memory for all clients; an import beyond them is refused and that process stays on the CPU.
+      `gpu_mali_client_rk3568.cpp`: any process may open the client for itself and call 0 and 7..11; the
+      stages, the clock divider and the M3 page pool stay root-only.
+    - Board test `rock3a-mali iso m3-v7.img` (two clients of one process): on the old kernel it fails
+      ("the two clients got GPU VAs 0x41551000 and 0x4157d000: they share one address space"). On the new
+      one both get `0x40000000`; the chain in the client's own memory gives 256 of 256 output bytes with
+      0 bytes of the other client changed; the chain relocated to the other client's addresses ends in an
+      MMU fault (`AS1 fault=0x4002c3 at 0x40003180`) with 0 bytes changed.
+    - Tested as a one-shot A/B boot, then written as `rock-boot.img` without a reboot. WindowServer:
+      5323 passes on the Mali-G52, 53 on the CPU. SecurityAgent now compiles pipelines for the Mali-G52;
+      its passes still run on the CPU for what the GPU path does not draw yet: pipelines "with MSAA /
+      depth" and passes with "more targets" (RenderBox). Not checked: a session with many clients, the
+      limits, a boot from the promoted BOOT image.
+  - The Mac-built BOOT of the 27.3.1 image carried 27.3's kernel and TrustCaches (LC_UUID `7ac4bf2a...`,
+    TrustCache names `...-086/-088/-089`): `rock3a-image boot` reused the IPSW data extracted for 27.3.
+    On the board the dyld shared cache files were `not in trust cache`. `build_boot` now reuses extracted
+    data only if the kernelcache is the profile's build and every TrustCache the IPSW names is there, and
+    packs only those TrustCaches. The kernel written above is 26C91's with 26C91's TrustCaches; the
+    message is gone.
+  - 10-bit targets and textures (bundle mali46): `mfmali_pixel_format` knows MTLPixelFormat 90 and 94
+    (`R10G10B10A2`/`B10G10R10A2`, blendable in `pan_format.c`). The clock digits' passes sampled format 94
+    and ran on the CPU (65 passes after a start, then a trickle). With mali46 no pass of the login window
+    runs on the CPU for a format any more (47 CPU passes, all while pipelines compiled), and the clock is
+    drawn correctly (PiKVM).
     - Not checked: long runs, a target on read-only memory (it would fault in the GPU and fail the pass).
   - Pipeline dumps now carry the colour target formats ("MFPIPE02"): the session's second uber-shader
     variant renders to format 80 (BGRA8) instead of 115; both are in the cache of bundle mali40.
