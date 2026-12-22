@@ -24,6 +24,14 @@
 #include "mfmali.h"
 #endif
 
+int mfcpu_gpu_ready(void) {
+#ifdef MFCPU_WITH_MALI
+    return mfmali_dev_ready();
+#else
+    return 0;
+#endif
+}
+
 static pthread_mutex_t translate_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t stat_translations;
 
@@ -41,13 +49,15 @@ static bool varying_slot(unsigned loc) {
 }
 
 #ifdef MFCPU_WITH_MALI
-/* Diagnostics: the function constants of the first eight pipelines the Mali compiler refused, for
+/* Diagnostics: the function constants of the first 32 pipelines the Mali compiler refused, for
  * reproducing their compile on the host (malum-metal/rock3a/mali/mali_pipe_survey.c). File:
- * "MFPIPE01", vs name[64], fs name[64], has_vs, has_fs (u32 each), vs constants, fs constants. */
+ * "MFPIPE02", vs name[64], fs name[64], has_vs, has_fs (u32 each), the colour targets' pixel formats
+ * (u32 each, MFRP_MAX_RTS: a fragment function that reads its target is compiled for that format), vs
+ * constants, fs constants. */
 static void dump_constants(const struct mfrp_pipeline *pl) {
     static uint32_t dumped;
     const uint32_t n = __atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED);
-    if (n >= 8) return;
+    if (n >= 32) return; /* also the shader cache's input (mfmali_cache.h) */
     char path[64];
     snprintf(path, sizeof(path), "/private/tmp/mfmali-pipe-%u.bin", n);
     FILE *f = fopen(path, "wb");
@@ -56,9 +66,13 @@ static void dump_constants(const struct mfrp_pipeline *pl) {
     snprintf(names[0], sizeof(names[0]), "%s", pl->d.vs_name ? pl->d.vs_name : "");
     snprintf(names[1], sizeof(names[1]), "%s", pl->d.fs_name ? pl->d.fs_name : "");
     const uint32_t has[2] = {pl->has_vs_constants, pl->has_fs_constants};
-    fwrite("MFPIPE01", 8, 1, f);
+    uint32_t formats[MFRP_MAX_RTS];
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        formats[i] = pl->d.color[i].pixel_format;
+    fwrite("MFPIPE02", 8, 1, f);
     fwrite(names, sizeof(names), 1, f);
     fwrite(has, sizeof(has), 1, f);
+    fwrite(formats, sizeof(formats), 1, f);
     fwrite(&pl->vs_constants, sizeof(pl->vs_constants), 1, f);
     fwrite(&pl->fs_constants, sizeof(pl->fs_constants), 1, f);
     fclose(f);

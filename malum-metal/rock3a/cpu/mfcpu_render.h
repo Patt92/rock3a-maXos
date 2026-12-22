@@ -116,6 +116,9 @@ void mfcpu_resolve_target(const struct mfcpu_target *t, uint32_t w, uint32_t h);
 
 /* mfcpu_api.c */
 void mfcpu_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* Whether this process draws passes on the Mali-G52 (mfmali_dev_ready; 0 in a build without the GPU path).
+ * CpuDevice.m asks before WindowServer makes its first pipeline. */
+int mfcpu_gpu_ready(void);
 uint64_t mfcpu_now_us(void);
 /* The CPU threads that run work (the caller and the workers). */
 unsigned mfcpu_workers(void);

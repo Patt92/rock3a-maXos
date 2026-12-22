@@ -63,7 +63,8 @@ def main() -> None:
         raise SystemExit(f'{args.out} exists')
     if not (TREE / 'meson.build').is_file() or not NIR.is_file():
         raise SystemExit('run scripts/build-rock3a-mesa.py --target host first')
-    env = dict(os.environ, PATH=f'{TOOLS}:{os.environ["PATH"]}')
+    # clang like the plug-in's Darwin build (see build-rock3a-mesa.py: argument evaluation order)
+    env = dict(os.environ, PATH=f'{TOOLS}:{os.environ["PATH"]}', CC='clang', CXX='clang++')
     if not (BUILD / 'build.ninja').is_file():
         sp.run([TOOLS / 'meson', 'setup', BUILD, TREE, '--wrap-mode=nodownload', *OPTIONS], env=env, check=True)
     sp.run([TOOLS / 'ninja', '-C', BUILD, f'{PAN}/genxml/v7_pack.h', *LIBS], env=env, check=True)
@@ -89,7 +90,7 @@ def main() -> None:
                 'survey': 'mali_pipe_survey.c', 'decode': 'mali_decode.c'}[args.tool]
     sources = [MALI / 'mfmali_job.c', MALI / main_src]
     if args.tool == 'survey':
-        sources += [MALI / 'mfmali_pipe.c', MALI / 'mfmali_desc.c']
+        sources += [MALI / 'mfmali_pipe.c', MALI / 'mfmali_cache.c', MALI / 'mfmali_desc.c']
     if m5:
         sources.append(MALI / 'mfmali_nir.c')
     if args.tool in ('m6', 'm7', 'm8', 'm9'):

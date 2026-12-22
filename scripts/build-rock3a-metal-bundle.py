@@ -55,7 +55,7 @@ CXX_IMAGES = {'/usr/lib/libc++.1.dylib'}
 IMAGES = {
     'System': ('/usr/lib/libSystem.B.dylib',
                r'_(access|calloc|close|dlsym|free|getenv|getpid|getprogname|lseek|malloc|memcmp|memcpy|memmove|'
-               r'memset|mmap|munmap|open|realloc|sched_yield|snprintf|strcmp|strlen|sysctlbyname|usleep|vsnprintf|write|'
+               r'memset|mmap|munmap|open|realloc|sched_yield|setenv|snprintf|strcmp|strlen|sysctlbyname|usleep|vsnprintf|write|'
                r'clock_gettime_nsec_np|dispatch_\w+|mach_\w+|os_unfair_lock_\w+|_os_log_\w+|__udivti3)'),
     'objc': ('/usr/lib/libobjc.A.dylib',
              r'_(objc_\w+|_objc_empty_cache|class_\w+|method_\w+|object_\w+|protocol_\w+|sel_\w+)'
@@ -361,7 +361,20 @@ size_t strlen(const char *s);
             '-I', METAL/'freestanding', '-I', METAL/'compositor', '-I', ROOT/'malum-air2v3d/runtime']
 
 
-def build(out):
+def add_mali_cache(bundle, cache):
+    """Precompiled Bifrost programs (malum-metal/rock3a/mali/mfmali_cache.h) into Contents/Resources/mali-cache.
+    Resources are not sealed into the signature either: the CDHashes do not change with the cache."""
+    files = sorted(f for f in cache.iterdir() if re.fullmatch(r'[0-9a-f]{64}\.bin', f.name))
+    require(files, f'{cache}: no shader cache files')
+    dest = bundle/'Contents/Resources/mali-cache'
+    dest.mkdir(parents=True)
+    for f in files:
+        require(f.read_bytes()[:8] == b'MFMC0001', f'{f}: not a shader cache file')
+        (dest/f.name).write_bytes(f.read_bytes())
+    print(f'MALI_CACHE={len(files)} programs')
+
+
+def build(out, mali_cache=None):
     if out.exists() or out.is_symlink():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -401,6 +414,8 @@ def build(out):
         exe = bundle/'Contents/MacOS'/NAME
         exe.parent.mkdir(parents=True)
         (bundle/'Contents/Info.plist').write_text(INFO_PLIST)
+        if mali_cache:
+            add_mali_cache(bundle, mali_cache)
         sp.run(['llvm-lipo', '-create', slices['arm64'][0], slices['arm64e'][0], '-output', exe],
                check=True, timeout=30)
         exe.chmod(0o755)
@@ -424,4 +439,6 @@ def build(out):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--out', type=Path, required=True, help='new MalumRock3aMetal.bundle path')
-    build(parser.parse_args().out.resolve())
+    parser.add_argument('--mali-cache', type=Path, help='directory of precompiled Mali programs (mfmali_cache.h)')
+    args = parser.parse_args()
+    build(args.out.resolve(), args.mali_cache.resolve() if args.mali_cache else None)

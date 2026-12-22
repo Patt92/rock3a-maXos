@@ -6,6 +6,8 @@
 #include "compiler/pan_nir.h"
 #include "model/pan_model.h"
 #include "mfcpu.h"
+#include "mfcpu_render.h"
+#include "mfmali_cache.h"
 #include "mfmali_desc.h"
 #include "mfmali_dev.h"
 #include "mfmali_nir.h"
@@ -339,14 +341,42 @@ static void compile_stage(void *ctx) {
 #endif
 }
 
+/* cache_only: the stage is too large to compile here (mfmali_cache.h); it is used only if the bundle carries
+ * its program */
 static bool compile(nir_shader *s, struct pan_compile_inputs *in, struct mfmali_stage *st, uint32_t noperspective,
-                    const char *name, char *err, size_t err_size) {
+                    bool cache_only, const char *name, char *err, size_t err_size) {
     struct util_dynarray bin = UTIL_DYNARRAY_INIT;
-    struct stage_compile c = {s, in, st, noperspective, &bin};
-    const int sig = mfmali_guarded(compile_stage, &c);
-    if (sig) {
-        snprintf(err, err_size, "GPU: %s: the Bifrost compiler stopped with signal %d (unsupported NIR)", name, sig);
+    uint8_t key[MFMALI_CACHE_KEY_BYTES];
+    mfmali_cache_key(s, in, noperspective, key);
+    if (mfmali_cache_load(key, &st->info, &bin)) {
+        mfcpu_log("GPU: %s: precompiled program from the shader cache (%u bytes)", name, bin.size);
+    } else if (cache_only) {
+        /* diagnostics: what the key was computed from, for the host survey to compare (mfmali_cache.h) */
+        char path[96];
+#ifdef MFMALI_SURVEY
+        const char *dir = getenv("MFMALI_KEY_DUMP");
+#else
+        const char *dir = "/private/tmp";
+#endif
+        if (dir) {
+            snprintf(path, sizeof(path), "%s/mfmali-key-%02x%02x%02x%02x.bin", dir, key[0], key[1], key[2], key[3]);
+            mfmali_cache_dump_material(s, in, noperspective, path);
+        }
+        snprintf(err, err_size,
+                 "GPU: %s is too large to compile on the board and not in the shader cache "
+                 "(key %02x%02x%02x%02x%02x%02x%02x%02x)",
+                 name, key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]);
         return false;
+    } else {
+        struct stage_compile c = {s, in, st, noperspective, &bin};
+        const int sig = mfmali_guarded(compile_stage, &c);
+        if (sig) {
+            snprintf(err, err_size, "GPU: %s: the Bifrost compiler stopped with signal %d (unsupported NIR)", name,
+                     sig);
+            util_dynarray_fini(&bin);
+            return false;
+        }
+        mfmali_cache_store(key, &st->info, bin.data, bin.size);
     }
     /* the sampler table must cover every sampler used, not just as many as textures */
     const uint32_t samplers = st->air.sampler_mask & 0xffffu;
@@ -408,8 +438,8 @@ const struct pan_model *mfmali_gpu_model(void) {
 }
 
 /* Lay out the varyings and compile both stages; frees vs and fs. */
-static bool link_program(struct mfmali_program *p, nir_shader *vs, nir_shader *fs, const char *vs_name,
-                         const char *fs_name, char *err, size_t err_size) {
+static bool link_program(struct mfmali_program *p, nir_shader *vs, nir_shader *fs, bool cache_only,
+                         const char *vs_name, const char *fs_name, char *err, size_t err_size) {
     pan_varying_collect_formats(&p->layout, vs, kArch);
     pan_build_varying_layout_compact(&p->layout, vs, kArch);
     bool ok = set_varying_bases(vs, &p->layout);
@@ -421,8 +451,9 @@ static bool link_program(struct mfmali_program *p, nir_shader *vs, nir_shader *f
         struct pan_compile_inputs vin = {.arch = kArch, .model = mfmali_gpu_model(), .no_idvs = true,
                                          .varying_layout = &p->layout,
                                          .fau.reserved = MFMALI_PUSH_RESERVED_WORDS};
-        ok = compile(fs, &fin, &p->fs, 0, fs_name, err, err_size) &&
-             compile(vs, &vin, &p->vs, noperspective, vs_name, err, err_size) && interface_supported(p, err, err_size);
+        ok = compile(fs, &fin, &p->fs, 0, cache_only, fs_name, err, err_size) &&
+             compile(vs, &vin, &p->vs, noperspective, cache_only, vs_name, err, err_size) &&
+             interface_supported(p, err, err_size);
     }
     ralloc_free(vs);
     ralloc_free(fs);
@@ -477,19 +508,18 @@ struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, 
 #endif
     /* QuartzCore's largest fixed_frag_lph_cpf specialisation (about 60 000 NIR instructions) needs minutes and
      * over 500 MB in the Bifrost register allocator on the A55; compiling it in WindowServer froze the board
-     * (BOOT mali37/38). Shaders that large stay on the CPU; WindowServer's others are a few thousand at most. */
+     * (BOOT mali37/38). Shaders that large are taken only from the shader cache (mfmali_cache.h), otherwise they
+     * stay on the CPU; WindowServer's others are a few thousand at most. */
+    bool cache_only = false;
     if (vs && fs) {
         const unsigned size = nir_shader_instr_count(vs) + nir_shader_instr_count(fs);
-        if (size > kMaxNirInstructions) {
-            snprintf(err, err_size, "GPU: %s/%s has %u NIR instructions, more than the %u compiled for the Mali-G52",
-                     d->vs_name, d->fs_name, size, kMaxNirInstructions);
-            ralloc_free(vs);
-            ralloc_free(fs);
-            mfmali_program_free(p);
-            return NULL;
-        }
+        unsigned limit = kMaxNirInstructions;
+#ifdef MFMALI_SURVEY /* host survey only: MFMALI_NIR_LIMIT=N raises the cap to study large shaders */
+        if (getenv("MFMALI_NIR_LIMIT")) limit = (unsigned)strtoul(getenv("MFMALI_NIR_LIMIT"), NULL, 10);
+#endif
+        cache_only = size > limit;
     }
-    ok = vs && fs && link_program(p, vs, fs, d->vs_name, d->fs_name, err, err_size);
+    ok = vs && fs && link_program(p, vs, fs, cache_only, d->vs_name, d->fs_name, err, err_size);
     if (!ok) {
         if (vs && !fs) ralloc_free(vs);
         mfmali_program_free(p);
@@ -550,7 +580,7 @@ static struct mfmali_program *build_preload(nir_alu_type type, char *err, size_t
     BITSET_SET(fb.shader->info.samplers_used, 0);
     p->fs.air.texture_mask = p->fs.air.sampler_mask = 1;
     p->vs.air.vertex_input_mask = 1;
-    if (!link_program(p, vb.shader, fb.shader, "mfmali_preload_vs", "mfmali_preload_fs", err, err_size)) {
+    if (!link_program(p, vb.shader, fb.shader, false, "mfmali_preload_vs", "mfmali_preload_fs", err, err_size)) {
         mfmali_program_free(p);
         return NULL;
     }

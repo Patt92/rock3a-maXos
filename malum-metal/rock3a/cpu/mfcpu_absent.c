@@ -12,6 +12,10 @@ extern int snprintf(char *out, unsigned long n, const char *fmt, ...);
 
 static const char kUnavailable[] = "CPU shader back end not built into this bundle (no Darwin mfcpu)";
 
+int mfcpu_gpu_ready(void) { // mfcpu_render.h: no back end, no GPU path
+    return 0;
+}
+
 static void reason(char *err, size_t err_size) {
     if (err && err_size) snprintf(err, err_size, "%s", kUnavailable);
 }

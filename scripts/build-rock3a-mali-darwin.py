@@ -25,7 +25,7 @@ ARCHIVES = ('libpanfrost_compiler.a.p', 'libpanfrost_bifrost.a.p', 'libpanfrost_
             'libpanfrost_midgard_disasm.a.p', 'libpanfrost_valhall_disasm.a.p', 'libpanfrost_lib.a.p',
             'libpan-format-v7.a.p', 'libpan-arch-v7.a.p')
 # The render path of the Metal bundle (mfmali.h): it also includes mfcpu's and air2nir's headers.
-MFMALI = [MALI / f'mfmali_{n}.c' for n in ('nir', 'job', 'frag', 'desc', 'pipe', 'dev', 'draw', 'blend')]
+MFMALI = [MALI / f'mfmali_{n}.c' for n in ('nir', 'job', 'frag', 'desc', 'pipe', 'cache', 'dev', 'draw', 'blend')]
 CPU = ROOT / 'malum-metal/rock3a/cpu'
 AIR = ROOT / 'malum-air2v3d/runtime'
 

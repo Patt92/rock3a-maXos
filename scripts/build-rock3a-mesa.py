@@ -99,6 +99,10 @@ def main() -> None:
         extra = ['--cross-file', str(cross_file(out, args.sdk.resolve()))] if args.target == 'darwin' else []
         if args.target == 'host':
             extra += ['-Dc_args=-fPIC', '-Dcpp_args=-fPIC']
+            # clang like the Darwin build: C leaves the order of argument evaluation open and GCC differs,
+            # so nested nir_builder calls would emit instructions in another order than on the board and
+            # the host-built shader cache keys (malum-metal/rock3a/mali/mfmali_cache.h) would not match
+            env.update(CC='clang', CXX='clang++')
         sp.run([TOOLS / 'meson', 'setup', build, tree, '--wrap-mode=nodownload', *extra, *OPTIONS],
                env=env, check=True)
     sp.run([TOOLS / 'ninja', '-C', build, *TARGETS], env=env, check=True)

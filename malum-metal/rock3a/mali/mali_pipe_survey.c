@@ -2,12 +2,17 @@
  * extract-all) for the Mali-G52 exactly as the Metal plug-in does at translation, and prints per pair
  * whether it compiles and why not. A compiler abort shows which pair caused it (the line before).
  * usage: mali_pipe_survey AIRDIR VS FS [VS FS ...] REPORT.txt   (built by build-rock3a-mali-m3.py survey)
- *        mali_pipe_survey AIRDIR PIPE.bin REPORT.txt   a pipeline whose constants the plug-in dumped
+ *        mali_pipe_survey AIRDIR PIPE.bin REPORT.txt   a pipeline whose constants the plug-in dumped; a dump
+ *                                                      without target formats ("MFPIPE01") is compiled for
+ *                                                      MFMALI_SURVEY_FORMAT (default 115, RGBA16Float)
  *                                                      (/private/tmp/mfmali-pipe-N.bin, mfcpu_pass.c) */
 #include "air2nir.h"
 #include "compiler/glsl_types.h"
 #include "mfcs.h"
 #include "mfmali_pipe.h"
+#include "compiler/nir/nir_serialize.h"
+#include "compiler/pan_nir.h"
+#include "util/blob.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,10 +42,14 @@ static void air_constants(const struct mfcs_constants *in, struct mf_air_constan
 static int dumped_pipeline(const char *dir, const char *dump, const char *report_path) {
     FILE *f = fopen(dump, "rb");
     char magic[8], names[2][64];
-    uint32_t has[2];
+    uint32_t has[2], formats[MFRP_MAX_RTS] = {0};
     static struct mfcs_constants vc, fc;
-    if (!f || fread(magic, 8, 1, f) != 1 || memcmp(magic, "MFPIPE01", 8) || fread(names, sizeof(names), 1, f) != 1 ||
-        fread(has, sizeof(has), 1, f) != 1 || fread(&vc, sizeof(vc), 1, f) != 1 || fread(&fc, sizeof(fc), 1, f) != 1) {
+    const char *fallback = getenv("MFMALI_SURVEY_FORMAT");
+    formats[0] = fallback ? (uint32_t)strtoul(fallback, NULL, 10) : 115u; /* WindowServer's RGBA16Float */
+    bool ok = f && fread(magic, 8, 1, f) == 1 && (!memcmp(magic, "MFPIPE01", 8) || !memcmp(magic, "MFPIPE02", 8)) &&
+              fread(names, sizeof(names), 1, f) == 1 && fread(has, sizeof(has), 1, f) == 1;
+    if (ok && magic[7] == '2') ok = fread(formats, sizeof(formats), 1, f) == 1;
+    if (!ok || fread(&vc, sizeof(vc), 1, f) != 1 || fread(&fc, sizeof(fc), 1, f) != 1) {
         fprintf(stderr, "%s is not a pipeline dump\n", dump);
         return 1;
     }
@@ -59,9 +68,10 @@ static int dumped_pipeline(const char *dir, const char *dump, const char *report
     d.vs_bitcode = vs, d.vs_size = vs_size, d.vs_name = names[0];
     d.fs_bitcode = fs, d.fs_size = fs_size, d.fs_name = names[1];
     d.rasterization_enabled = 1;
-    d.color[0].pixel_format = 115; /* WindowServer's RGBA16Float */
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        d.color[i].pixel_format = formats[i];
     char err[256] = "";
-    printf("pipeline %s/%s (constants %u/%u)\n", names[0], names[1], has[0], has[1]);
+    printf("pipeline %s/%s (constants %u/%u, target format %u)\n", names[0], names[1], has[0], has[1], formats[0]);
     fflush(stdout);
     struct mfmali_program *p = mfmali_program_build(&d, has[0] ? &vac : NULL, has[1] ? &fac : NULL, err, sizeof(err));
     FILE *r = fopen(report_path, "w");
@@ -72,7 +82,35 @@ static int dumped_pipeline(const char *dir, const char *dump, const char *report
     return 0;
 }
 
+/* mali_pipe_survey --print-key KEY.bin OUT.txt: the NIR inside a key dump (mfmali_cache.c key_material) */
+static int print_key(const char *in, const char *out) {
+    size_t size = 0;
+    FILE *f = fopen(in, "rb");
+    if (!f) return 1;
+    fseek(f, 0, SEEK_END);
+    size = (size_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *data = malloc(size);
+    if (!data || fread(data, 1, size, f) != size) return 1;
+    fclose(f);
+    const uint8_t *nir = memmem(data, size, "!RIN", 4);
+    if (!nir) return 1;
+    nir += 4;
+    struct blob_reader r;
+    blob_reader_init(&r, nir, size - (size_t)(nir - data));
+    nir_shader *s = nir_deserialize(NULL, pan_get_nir_shader_compiler_options(7, MESA_SHADER_FRAGMENT, false), &r);
+    FILE *o = s ? fopen(out, "w") : NULL;
+    if (!o) return 1;
+    nir_print_shader(s, o);
+    fclose(o);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--print-key")) {
+        glsl_type_singleton_init_or_ref();
+        return print_key(argv[2], argv[3]);
+    }
     if (argc == 4 && strstr(argv[2], ".bin")) {
         glsl_type_singleton_init_or_ref();
         return dumped_pipeline(argv[1], argv[2], argv[3]);

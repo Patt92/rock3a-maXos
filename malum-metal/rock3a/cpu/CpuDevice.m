@@ -15,6 +15,8 @@
 #include "../../MalumV3DMetal.m"
 
 extern int access(const char *path, int mode);
+extern int setenv(const char *name, const char *value, int overwrite);
+extern int mfcpu_gpu_ready(void); // mfcpu_render.h (mfcpu_pass.c, or mfcpu_absent.c without the back end)
 
 // Renderer contract published by the kernel service (malum-kext/rock3a/accel_rk3568.hpp kRenderer).
 static const char kRock3aRenderer[] = "cpu-software-v1";
@@ -25,6 +27,13 @@ static const char kRock3aWindowServerOptIn[] = "/private/var/db/malum-rock3a-ws-
 // the CPU back end that held all four cores for over 20 minutes (load ~340 on 27.3), Apple's CGContext
 // path keeps the board responsive. MALUM_NO_METAL_APP does the same for any process.
 static const char *const kRock3aNoMetal[] = {"iconservicesagent"};
+
+// With the Mali-G52 path on, WindowServer draws every render pipeline from its AIR (the plug-in's level
+// "2m", MalumV3DMetal.m rv_ws_air_mode) instead of only Liquid Glass: the hand-written rasteriser that draws
+// the others kept one A55 core busy on an idle desktop (docs/ROCK3A.md, M10). Without the GPU the default
+// stays, as those hand paths are faster than the shader interpreter. MALUM_WS_AIR set by hand wins;
+// this file keeps the default level for an A/B comparison (diagnostics, read once at WindowServer's start).
+static const char kRock3aKeepAirLevel[] = "/private/tmp/malum_ws_air1";
 
 static bool rock3a_no_metal(const char *prog) {
     if (getenv("MALUM_NO_METAL_APP")) return true;
@@ -64,6 +73,8 @@ static bool rock3a_renderer_matches(mach_port_t port) {
     gDev.accelPort = port;
     if (IORegistryEntryGetRegistryEntryID(port, &gDev.registryID) != KERN_SUCCESS) gDev.registryID = 0;
     if (!gDev.conn && mfcs_init(0)) gDev.conn = MALUM_ROCK3A_CPU_CONN; // mfcpu is in this bundle
+    if (gDev.isWindowServer && gDev.conn && mfcpu_gpu_ready() && access(kRock3aKeepAirLevel, 0) != 0)
+        setenv("MALUM_WS_AIR", "2m", 0);
     gDev.useHwBo = gDev.conn && !gDev.isWindowServer && !getenv("MALUM_CPU_ONLY");
     return self;
 }
