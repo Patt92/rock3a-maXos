@@ -39,6 +39,19 @@ int mfmali_emit_pass(void *fbd, void *job, const struct mfmali_pass *p, char *er
                  rt->pipe_format);
         return 0;
     }
+    /* pan_emit_fbd / the fragment job of a partial update (pan_fb_info.draw_extent): pixels in the
+     * framebuffer parameters, 16-pixel tiles in the job payload */
+    const unsigned mask = (1u << MALI_TILE_SHIFT) - 1u;
+    if (p->bounded && (p->min_x > p->max_x || p->min_y > p->max_y || p->max_x >= rt->width || p->max_y >= rt->height ||
+                       (p->min_x & mask) || (p->min_y & mask) ||
+                       ((p->max_x & mask) != mask && p->max_x != rt->width - 1) ||
+                       ((p->max_y & mask) != mask && p->max_y != rt->height - 1))) {
+        snprintf(err, err_size, "GPU: pass bounds %u,%u..%u,%u are not tiles of %ux%u", p->min_x, p->min_y, p->max_x,
+                 p->max_y, rt->width, rt->height);
+        return 0;
+    }
+    const unsigned min_x = p->bounded ? p->min_x : 0, min_y = p->bounded ? p->min_y : 0;
+    const unsigned max_x = p->bounded ? p->max_x : rt->width - 1, max_y = p->bounded ? p->max_y : rt->height - 1;
     /* pan_select_tile_size: the budget over the pixel size, at most 16x16 on v7. */
     const unsigned bytes_per_pixel = util_next_power_of_two(desc->block.bits / 8);
     unsigned tile = kTibBytes / bytes_per_pixel;
@@ -50,8 +63,10 @@ int mfmali_emit_pass(void *fbd, void *job, const struct mfmali_pass *p, char *er
         cfg.tiler = p->tiler_va;
         cfg.width = rt->width;
         cfg.height = rt->height;
-        cfg.bound_max_x = rt->width - 1;
-        cfg.bound_max_y = rt->height - 1;
+        cfg.bound_min_x = min_x;
+        cfg.bound_min_y = min_y;
+        cfg.bound_max_x = max_x;
+        cfg.bound_max_y = max_y;
         cfg.effective_tile_size = tile;
         cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
         cfg.render_target_count = 1;
@@ -95,8 +110,10 @@ int mfmali_emit_pass(void *fbd, void *job, const struct mfmali_pass *p, char *er
         cfg.render_target_count = 1;
     }
     pan_section_pack(job, FRAGMENT_JOB, PAYLOAD, payload) {
-        payload.bound_max_x = (rt->width - 1) >> MALI_TILE_SHIFT;
-        payload.bound_max_y = (rt->height - 1) >> MALI_TILE_SHIFT;
+        payload.bound_min_x = min_x >> MALI_TILE_SHIFT;
+        payload.bound_min_y = min_y >> MALI_TILE_SHIFT;
+        payload.bound_max_x = max_x >> MALI_TILE_SHIFT;
+        payload.bound_max_y = max_y >> MALI_TILE_SHIFT;
         payload.framebuffer = p->fbd_va | tag.opaque[0];
     }
     pan_section_pack(job, FRAGMENT_JOB, HEADER, header) {

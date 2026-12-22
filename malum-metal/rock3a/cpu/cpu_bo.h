@@ -24,4 +24,14 @@
 #define IOConnectMapMemory64 rock3a_bo_map
 #define IOConnectUnmapMemory64 rock3a_bo_unmap
 
+/* A no-copy buffer's memory (-newBufferWithBytesNoCopy:) bound in place: registered like a buffer of this
+ * file, but neither mapped nor freed by it. MalumV3DMetal.m calls these where the Pi keeps a mirror copy it
+ * refreshes for every pass (WindowServer's 33 MB wallpaper: 45 % of its drawing thread). adopt answers 0
+ * for memory that is not page-aligned (the GPU imports whole pages); the caller then mirrors it. disown
+ * ignores a handle that is not an adoption of `host` (a buffer that only borrows a texture's handle). */
+int rock3a_bo_adopt(void *host, unsigned long length, unsigned *handle, unsigned *va);
+void rock3a_bo_disown(unsigned handle, const void *host);
+#define MALUM_HOST_BUFFER_ADOPT rock3a_bo_adopt
+#define MALUM_HOST_BUFFER_DISOWN rock3a_bo_disown
+
 #endif

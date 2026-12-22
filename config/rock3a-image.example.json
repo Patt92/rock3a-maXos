@@ -89,10 +89,10 @@
   },
   "hardware": {
     "product_name": "Radxa ROCK 3A",
-    "serial_number": "",
-    "mlb_serial_number": "",
-    "model_number": "",
-    "region_info": "",
+    "serial_number": "Z6K4Q9M2RJ",
+    "mlb_serial_number": "Z6K4Q9M2RJ0000001",
+    "model_number": "VM0001",
+    "region_info": "LL/A",
     "regulatory_model_number": "",
     "ecid": ""
   }

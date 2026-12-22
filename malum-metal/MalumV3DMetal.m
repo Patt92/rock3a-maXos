@@ -4523,6 +4523,12 @@ static void *rv_buf_null_getter(id self, SEL cmd) {
         return;
     }
     if (_isNoCopy) {
+#ifdef MALUM_HOST_BUFFER_DISOWN
+        if (_boHandle && !_conn) { /* adopted in rv_buf_gpu: no job may still read the memory */
+            mfrp_wait_resource(_boHandle);
+            MALUM_HOST_BUFFER_DISOWN(_boHandle, _contents);
+        }
+#endif
         if (_deallocator) {
             struct malum_block_literal *b = (struct malum_block_literal *)_deallocator;
             uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
@@ -4685,6 +4691,21 @@ static BOOL rv_buf_gpu(MalumV3DBuffer *b, uint32_t *handle, uint32_t *va) {
     }
     if (!b->_contents || !b->_length) return NO;
     rv_mir_lock();
+#ifdef MALUM_HOST_BUFFER_ADOPT
+    /* ROCK 3A (rock3a/cpu/cpu_bo.h): its back end reads host memory in place, so a no-copy buffer needs no
+     * mirror and no copy per pass. Not owned: -dealloc gives the handle back with MALUM_HOST_BUFFER_DISOWN. */
+    if (!b->_mirHandle && !b->_boHandle && b->_isNoCopy && !b->_iosurface && gDev.conn) {
+        unsigned ah = 0, ava = 0;
+        if (MALUM_HOST_BUFFER_ADOPT(b->_contents, b->_length, &ah, &ava)) {
+            b->_gpuVa = ava;
+            b->_boHandle = ah;
+            rv_mir_unlock();
+            *handle = ah;
+            *va = ava;
+            return YES;
+        }
+    }
+#endif
     {
         /* WindowServer's buffers live in host memory (useHwBo is off there: its compositor reads
          * them on the CPU), so a GPU job that binds one - a QuartzCore pass run from its AIR,

@@ -56,7 +56,7 @@ LIBS = [f'{PAN}/compiler/libpanfrost_compiler.a', f'{PAN}/compiler/bifrost/libpa
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--out', type=Path, required=True)
-    ap.add_argument('tool', nargs='?', default='m3', choices=('m3', 'm5', 'm6', 'm7', 'm8', 'm9', 'survey', 'decode'))
+    ap.add_argument('tool', nargs='?', default='m3', choices=('m3', 'm5', 'm6', 'm7', 'm8', 'm9', 'survey', 'decode', 'fragtest'))
     ap.add_argument('tool_args', nargs='*')
     args = ap.parse_args()
     if args.out.exists():
@@ -87,13 +87,14 @@ def main() -> None:
              '-I' + sp.check_output(['llvm-config', '--includedir'], text=True).strip()] if m5 else []
     main_src = {'m3': 'mali_m3_compute.c', 'm5': 'mali_m5_air.c', 'm6': 'mali_m6_clear.c',
                 'm7': 'mali_m7_draw.c', 'm8': 'mali_m8_texture.c', 'm9': 'mali_m9_skylight.c',
-                'survey': 'mali_pipe_survey.c', 'decode': 'mali_decode.c'}[args.tool]
+                'survey': 'mali_pipe_survey.c', 'decode': 'mali_decode.c',
+                'fragtest': 'mali_frag_test.c'}[args.tool]
     sources = [MALI / 'mfmali_job.c', MALI / main_src]
     if args.tool == 'survey':
         sources += [MALI / 'mfmali_pipe.c', MALI / 'mfmali_cache.c', MALI / 'mfmali_desc.c']
     if m5:
         sources.append(MALI / 'mfmali_nir.c')
-    if args.tool in ('m6', 'm7', 'm8', 'm9'):
+    if args.tool in ('m6', 'm7', 'm8', 'm9', 'fragtest'):
         sources += [MALI / 'mfmali_frag.c', TREE / 'src/panfrost/lib/pan_samples.c',
                     TREE / 'src/panfrost/lib/pan_util.c']
     objects = []

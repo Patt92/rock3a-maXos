@@ -29,6 +29,10 @@ struct mfmali_pass {
     struct mfmali_target rt;
     uint16_t job_index;
     bool invalidate_cache; /* the fragment job header's Invalidate Cache (diagnostics) */
+    /* bounded: only the tiles of [min, max] (pixels, inclusive, on 16-pixel tile edges) are loaded, drawn and
+     * written back; every other pixel of the target keeps its value. Not bounded: the whole target. */
+    bool bounded;
+    uint16_t min_x, min_y, max_x, max_y;
 };
 
 /* Writes the sample position table (MFMALI_SAMPLE_TABLE_BYTES). */

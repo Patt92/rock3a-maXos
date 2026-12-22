@@ -2024,7 +2024,7 @@ Still open:
     on the board and read back after a reboot as `sleep 0`, `disksleep 0`, `powernap 0`.
   - Display sleep (2026-12-22): `pmset -g log` has `Display is turned off` at 09:52:52, ten minutes after
     the boot, and `turned on` at 10:23:12 with the user's first key press. In between the login window
-    stood still (c‍ursor not blinking), the waking key was swallowed and a wait c‍ursor showed before input
+    stood still (cursor not blinking), the waking key was swallowed and a wait cursor showed before input
     worked. HDMI stays on with the last frame, so it looks like a freeze. The board stayed reachable for
     those 31 idle minutes with system sleep off, where it froze hard the night before with `sleep 1`.
     `displaysleep 0` is now set on the board and part of `power.sleep: false`.
@@ -2043,6 +2043,45 @@ Still open:
     `a56493a3…`): same constants, but another render target format (the tile conversion constant in
     `load_tile_pan` is `0x010ed000` instead of `0x010df000`). The pipeline dump does not record the target
     formats yet, and the survey assumes format 115.
+  - WindowServer on the AIR path for every pipeline (bundle mali40, 2026-12-22): with the Mali path on,
+    `CpuDevice.m` sets the plug-in's AIR level to "2m" (`MALUM_WS_AIR`), so no draw takes the hand-written
+    rasteriser any more: 12 294 draws in 4096 passes with 0 on the hand path, 44 pipelines translated; the
+    login window with the wallpaper is correct (PiKVM). `/private/tmp/malum_ws_air1` keeps the old level
+    for comparisons. WindowServer still uses 85 % CPU at the login window (51.3 s in 60 s, 38 passes per
+    second), because the time moved: `rv_ws_air_pass_end` copies a 33 177 600-byte host buffer (the 4K
+    BGRA wallpaper, a no-copy buffer) to its GPU mirror for every pass that binds it (84 of 193 samples in
+    `memmove`, 33 in `mfmali_cache_flush`).
+  - Removing that copy (kernel gpuro2, bundle mali43, 2026-12-22):
+    - `useHwBo` for WindowServer (bundle mali41) changed nothing measurable and is not in the tree: the
+      wallpaper is not a buffer the plug-in allocates.
+    - No-copy buffers are now bound in place: `rv_buf_gpu` registers the memory with `mfcpu_mem`
+      (`rock3a_bo_adopt`, hooks `MALUM_HOST_BUFFER_ADOPT/DISOWN` that only `rock3a/cpu/cpu_bo.h` defines)
+      instead of making a mirror. With the old kernel that made things worse (bundle mali42): the import
+      wired memory with `kIODirectionInOut`, the wallpaper's memory is read-only, the import failed after
+      evicting every other import and 410 of 2300 passes ran on the CPU.
+    - Kernel: a range imported read-only is wired with `kIODirectionOut`, mapped read-only in the kernel
+      (`kIOMapReadOnly`; without it the first test kernel still refused) and read-only for the GPU
+      (`gpu_mali_bo_rk3568.cpp`). `mfmali_dev.c` asks for a writable import first and falls back to
+      read-only; an object refused with everything else evicted is remembered until it is forgotten.
+      The refusal's step is in the kernel log: three writable imports refused at `prepare` (33 177 600,
+      180 224 and 49 152 bytes), no read-only import refused.
+    - Tested as two one-shot A/B boots (`GPUTEST.IMG` next to `rock-boot.img`, marker consumed by U-Boot,
+      no watchdog; 8 cases simulated), then written as `rock-boot.img` without a reboot.
+    - Session idle, 12 minutes after the login, 2-minute delta: all processes 13.8 s CPU (12 % of one
+      core, before 114 %), WindowServer 0.34 s (before 115.5 s), load average 0.87; 256 Mali passes in
+      120 s (before about 25 per second), no pass on the CPU in that time. System Settings and the
+      App Store drew correctly (PiKVM).
+    - A boot from the promoted BOOT image: `malum_tag=gpuro2` in `kern.bootargs`, the autostart put
+      WindowServer on the Mali-G52 with bundle mali43 at AIR level 2, the login window with the wallpaper
+      is complete, no GPU failure and no refused read-only import in the first six minutes.
+    - The login window is not idle like the session: 2236 Mali passes and 68 CPU passes in 60 s (37 per
+      second), WindowServer 49.2 s CPU in 60 s, audiomxd 67 % and configd 41 % as before. What redraws
+      there is not determined.
+    - Not checked: long runs, a target on read-only memory (it would fault in the GPU and fail the pass).
+  - Pipeline dumps now carry the colour target formats ("MFPIPE02"): the session's second uber-shader
+    variant renders to format 80 (BGRA8) instead of 115; both are in the cache of bundle mali40.
+  - Passes that still run on the CPU in steady state: textures of format 94 (BGR10A2Unorm) are not in
+    `mfmali_pixel_format` (36 passes at the login window).
   - Still open: the kernel waits for every job with `kpi_IODelay` steps (`rk3568_vo::poll`), so a CPU core
     busy-waits while the GPU renders (WindowServer 81 % at the login window). The first
     `fixed_vert_lph_spc/fixed_frag_lph_cpf` 1080p pass after boot failed once with exception 0x04 on two of

@@ -61,6 +61,12 @@ static int count_bad(const uint8_t *img, uint32_t pitch, const uint8_t in[4], co
     return bad;
 }
 
+/* mfcpu_render.h: where a triangle draw's pixels can lie (the Mali path bounds its passes with it) */
+bool mfcpu_draw_extent(const struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
+                       uint32_t r[4]);
+static uint32_t rect_extent[4];
+static int rect_extent_known, point_extent_known, empty_extent_ok;
+
 static int draw_rect(struct mfrp_pipeline *pl, uint32_t samples, uint32_t handle, uint32_t pitch, uint32_t rhandle,
                      const float color[4], char *err) {
     struct mfrp_pass_desc pd;
@@ -102,6 +108,14 @@ static int draw_rect(struct mfrp_pipeline *pl, uint32_t samples, uint32_t handle
     dr.indexed = 1;
     dr.index.bytes = idx;
     dr.index.bytes_len = sizeof(idx);
+    rect_extent_known = mfcpu_draw_extent(pass, &st, &dr, rect_extent);
+    struct mfrp_draw other = dr;
+    uint32_t r[4] = {1, 1, 1, 1};
+    other.primitive = 0; /* points: their size is not in the positions */
+    point_extent_known = mfcpu_draw_extent(pass, &st, &other, r);
+    other = dr;
+    other.vertex_count = 0;
+    empty_extent_ok = mfcpu_draw_extent(pass, &st, &other, r) && !r[0] && !r[1] && !r[2] && !r[3];
     if (!mfrp_draw(pass, &st, &dr, err, 256)) {
         mfrp_pass_abort(pass);
         return 0;
@@ -337,6 +351,12 @@ int main(int argc, char **argv) {
     check(ok, "opaque draw");
     if (!ok) printf("  %s\n", err);
     check(count_bad(img, W * 4, red, blue, 0) == 0, "opaque red rectangle on blue, exact edges");
+    /* the rectangle is x in [16, 48), y in [12, 36): the extent is that plus the 2-pixel margin */
+    check(rect_extent_known && rect_extent[0] == 14 && rect_extent[1] == 10 && rect_extent[2] == 50 &&
+              rect_extent[3] == 38,
+          "draw extent covers the rectangle with its margin");
+    check(!point_extent_known, "no extent for points");
+    check(empty_extent_ok, "a draw without vertices has an empty extent");
 
     ok = draw_rect(pl, 1, h_img, W * 4, 0, (const float[4]){0.5f, 0, 0, 0.5f}, err);
     check(ok, "blended draw");

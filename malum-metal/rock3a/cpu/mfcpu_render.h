@@ -98,6 +98,13 @@ void mfcpu_vertex_fetch(uint8_t format, const uint8_t *p, uint32_t out[4]);
 bool mfcpu_shade_vertices(const struct mfrp_pipeline *pl, const struct mfrp_draw_state *st, const uint32_t *ids,
                           unsigned count, uint32_t instance, uint32_t base_instance, int32_t base_vertex,
                           struct mfcpu_vertex *out, char *err, size_t err_size);
+/* mfcpu_draw.c: the pixels a triangle draw can touch as x0, y0, x1, y1 (x1, y1 exclusive, inside the pass;
+ * all 0 for a draw without vertices), from its vertices shaded here, with a margin of 2 pixels for the
+ * difference to another vertex stage (the Mali-G52's). The draw's scissor is not applied. false when that is
+ * not known: other primitives, more than 1024 vertices or 16 instances, a vertex at or behind w = 0 (clipping
+ * moves the edge), a position that is not finite, or vertices that cannot be shaded. */
+bool mfcpu_draw_extent(const struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
+                       uint32_t r[4]);
 /* Resolve a stage's bindings to host memory. */
 void mfcpu_resolve_stage(const struct mfrp_stage_bindings *b, const struct mfcs_sampler *inline_samplers,
                          struct mfcpu_buf *bufs, struct mfcpu_image *images, struct mfcs_sampler *samplers);

@@ -69,10 +69,13 @@ class TestIdentity(unittest.TestCase):
 
 
 class TestProfile(unittest.TestCase):
-    def test_defaults_keep_the_current_identity(self) -> None:
+    def test_template_identity_is_valid_and_keeps_the_uuid(self) -> None:
+        # The template carries a sample identity in the format of an Apple VM (VM0001 + LL/A);
+        # ECID stays empty, so the Hardware UUID stays the board's current one.
         hw = image.defaults()["hardware"]
         self.assertEqual(hw["product_name"], "Radxa ROCK 3A")
-        self.assertFalse(any(value for key, value in hw.items() if key != "product_name"))
+        self.assertEqual((hw["model_number"], hw["region_info"], hw["ecid"]), ("VM0001", "LL/A", ""))
+        image.profiles.validate_settings(image.defaults())
 
     def test_invalid_profile_values(self) -> None:
         for key, value in (("serial_number", "c02"), ("ecid", "0xZZ"), ("product_name", " ")):
@@ -83,7 +86,7 @@ class TestProfile(unittest.TestCase):
 
     def test_values_reach_malum_pack(self) -> None:
         cfg = image.defaults()
-        cfg["hardware"].update(serial_number="C02ABC123DEF", ecid="1A2B")
+        cfg["hardware"].update(serial_number="C02ABC123DEF", mlb_serial_number="", ecid="1A2B")
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "rootfs").mkdir()

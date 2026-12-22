@@ -7,6 +7,7 @@
 #include "mfcpu_render.h"
 #include "mfcpu_internal.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -213,6 +214,47 @@ static void dump_empty_draw(const struct mfrp_pipeline *pl, const struct mfrp_dr
     }
     fclose(f);
     mfcpu_log("CPU: empty draw input written to /private/tmp/mfcpu-empty.bin");
+}
+
+bool mfcpu_draw_extent(const struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
+                       uint32_t r[4]) {
+    enum { kMaxVertices = 1024, kMaxInstances = 16, kMargin = 2 };
+    const struct mfrp_pipeline *pl = st->pipeline;
+    r[0] = r[1] = r[2] = r[3] = 0;
+    if (!dr->vertex_count || !dr->instance_count) return true;
+    if ((dr->primitive != PRIM_TRIANGLE && dr->primitive != PRIM_TRIANGLE_STRIP) || !pl || !pl->vs ||
+        dr->vertex_count > kMaxVertices || dr->instance_count > kMaxInstances)
+        return false;
+    uint32_t *ids = malloc((size_t)dr->vertex_count * 4);
+    struct mfcpu_vertex *v = malloc((size_t)dr->vertex_count * sizeof(*v));
+    char err[160];
+    const double ox = st->viewport[0], oy = st->viewport[1], vw = st->viewport[2], vh = st->viewport[3];
+    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    bool ok = ids && v && read_ids(dr, dr->vertex_start, dr->vertex_count, dr->indexed ? dr->base_vertex : 0, ids, err,
+                                   sizeof(err));
+    for (uint32_t inst = 0; ok && inst < dr->instance_count; inst++) {
+        ok = mfcpu_shade_vertices(pl, st, ids, dr->vertex_count, inst, dr->base_instance, dr->base_vertex, v, err,
+                                  sizeof(err));
+        for (uint32_t i = 0; ok && i < dr->vertex_count; i++) {
+            const double w = v[i].pos[3];
+            /* at or behind w = 0 the clipped edge lies elsewhere; NaN fails every comparison */
+            if (!(w > 1e-6)) ok = false;
+            const double x = ox + (v[i].pos[0] / w + 1) * vw * 0.5, y = oy + (1 - v[i].pos[1] / w) * vh * 0.5;
+            if (!(fabs(x) < 1e7 && fabs(y) < 1e7)) ok = false;
+            x0 = x < x0 ? x : x0, x1 = x > x1 ? x : x1;
+            y0 = y < y0 ? y : y0, y1 = y > y1 ? y : y1;
+        }
+    }
+    free(ids);
+    free(v);
+    if (!ok) return false;
+    const double w = pass->d.width, h = pass->d.height;
+    x0 = floor(x0) - kMargin, y0 = floor(y0) - kMargin, x1 = ceil(x1) + kMargin, y1 = ceil(y1) + kMargin;
+    r[0] = (uint32_t)(x0 < 0 ? 0 : x0 > w ? w : x0);
+    r[1] = (uint32_t)(y0 < 0 ? 0 : y0 > h ? h : y0);
+    r[2] = (uint32_t)(x1 < 0 ? 0 : x1 > w ? w : x1);
+    r[3] = (uint32_t)(y1 < 0 ? 0 : y1 > h ? h : y1);
+    return true;
 }
 
 static bool run_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,

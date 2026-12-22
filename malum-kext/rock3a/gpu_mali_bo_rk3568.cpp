@@ -6,6 +6,9 @@
 // only the 64-byte header of its first job, and the caller maintains everything else from user space.
 // Wired pages stay with the descriptor even if the task unmaps the range. Buffers belong to the client
 // object that imported them and are released with it.
+// A range imported read-only is wired for reading only (kIODirectionOut) and mapped read-only for the GPU,
+// so memory the task itself cannot write (a no-copy Metal buffer over a read-only mapping) can be bound;
+// asking for a writable import of such memory still fails in prepare.
 // AS1 is enabled only for the duration of a chain, so a new mapping needs no separate TLB flush.
 #include "gpu_mali_core_rk3568.hpp"
 #include "gpu_mali_steps_rk3568.hpp"
@@ -44,6 +47,7 @@ struct Bo {
     uintptr_t cpu;
     uint64_t va, bytes;
     uint32_t pages;
+    IODirection direction; // of prepare, for the matching complete
     bool prepared, own_md;
 };
 
@@ -76,7 +80,7 @@ void drop(Bo &b) noexcept {
         if (!st->space.unreserve(b.va, b.pages)) klog("[ROCK3A-MALI] M4: free list full, 0x%llx lost\n", b.va);
     }
     if (b.map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(b.map));
-    if (b.prepared) kpi_IOGeneralMemoryDescriptor_complete(b.md, kIODirectionInOut);
+    if (b.prepared) kpi_IOGeneralMemoryDescriptor_complete(b.md, b.direction);
     if (b.own_md) kpi_OSObject_release(reinterpret_cast<const OSObject *>(b.md));
     if (b.surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(b.surface));
     b = Bo{};
@@ -99,26 +103,36 @@ bool ready() noexcept {
     return st->space_ready && root;
 }
 
-/* Lock held. Wires, maps and enters `b.md`; on failure `b` is left for drop(). */
-bool attach(Bo &b, bool writable) noexcept {
-    if (!b.md) return false;
+// IOKit's kIOMapReadOnly (IOTypes.h): a descriptor wired for reading only cannot be mapped writable.
+constexpr IOOptionBits kMapReadOnly = 0x00001000u;
+// The step at which the import in progress was refused (lock held; import() copies it out).
+const char *refusal = "";
+
+/* Lock held. Wires (for `direction`), maps and enters `b.md`; on failure `b` is left for drop(). */
+bool attach(Bo &b, bool writable, IODirection direction) noexcept {
+    const auto refuse = [](const char *step) noexcept {
+        refusal = step;
+        return false;
+    };
+    if (!b.md) return refuse("descriptor");
     b.bytes = kpi_IOMemoryDescriptor_getLength(b.md);
-    if (!b.bytes || b.bytes > kMaxBoBytes || (b.bytes & (job::kPage - 1u))) return false;
-    if (kpi_IOGeneralMemoryDescriptor_prepare(b.md, kIODirectionInOut) != kIOReturnSuccess) return false;
+    if (!b.bytes || b.bytes > kMaxBoBytes || (b.bytes & (job::kPage - 1u))) return refuse("size");
+    if (kpi_IOGeneralMemoryDescriptor_prepare(b.md, direction) != kIOReturnSuccess) return refuse("prepare");
+    b.direction = direction;
     b.prepared = true;
-    b.map = kpi_IOMemoryDescriptor_map(b.md, 0u);
+    b.map = kpi_IOMemoryDescriptor_map(b.md, direction == kIODirectionOut ? kMapReadOnly : 0u);
     b.cpu = b.map ? kpi_IOMemoryMap_getVirtualAddress(b.map) : 0u;
-    if (!b.cpu || kpi_IOMemoryMap_getLength(b.map) < b.bytes) return false;
+    if (!b.cpu || kpi_IOMemoryMap_getLength(b.map) < b.bytes) return refuse("kernel mapping");
     b.pages = static_cast<uint32_t>(b.bytes / job::kPage);
     const uint64_t va = st->space.reserve(b.pages);
-    if (!va) return false;
+    if (!va) return refuse("GPU address space");
     b.va = va;
     for (uint64_t off = 0; off < b.bytes;) {
         uint64_t len = 0;
         const uint64_t pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(b.md, off, &len, 0u);
-        if (!pa || (pa & (job::kPage - 1u)) || len < job::kPage) return false;
+        if (!pa || (pa & (job::kPage - 1u)) || len < job::kPage) return refuse("physical segment");
         for (uint64_t in = 0; in + job::kPage <= len && off < b.bytes; in += job::kPage, off += job::kPage)
-            if (!st->space.map(va + off, pa + in, writable)) return false;
+            if (!st->space.map(va + off, pa + in, writable)) return refuse("page table");
     }
     return true;
 }
@@ -126,15 +140,18 @@ bool attach(Bo &b, bool writable) noexcept {
 bool attach_surface(Bo &b, uint32_t surface_id, bool writable) noexcept {
     b.surface = kpi_IOSurfaceRoot_lookupSurface(root, surface_id, kpi_current_task());
     b.md = b.surface ? kpi_IOSurface_getMemoryDescriptor(b.surface) : nullptr;
-    return attach(b, writable);
+    return attach(b, writable, kIODirectionInOut);
 }
 
 bool attach_range(Bo &b, uint64_t address, uint64_t bytes, bool writable) noexcept {
-    if (!address || (address & (job::kPage - 1u)) || !bytes || bytes > kMaxBoBytes || (bytes & (job::kPage - 1u)))
+    if (!address || (address & (job::kPage - 1u)) || !bytes || bytes > kMaxBoBytes || (bytes & (job::kPage - 1u))) {
+        refusal = "range";
         return false;
-    b.md = kpi_IOMemoryDescriptor_withAddressRange(address, bytes, kIODirectionInOut, kpi_current_task());
+    }
+    const IODirection direction = writable ? kIODirectionInOut : kIODirectionOut;
+    b.md = kpi_IOMemoryDescriptor_withAddressRange(address, bytes, direction, kpi_current_task());
     b.own_md = b.md != nullptr;
-    return attach(b, writable);
+    return attach(b, writable, direction);
 }
 
 /* Lock held. A free slot owned by `owner`, or nullptr. */
@@ -148,11 +165,16 @@ Bo *claim(const void *owner) noexcept {
     return nullptr;
 }
 
-template <typename Attach> bool import(const void *owner, Import &out, Attach &&attach_fn) noexcept {
+/* `why` names the step that refused (a string literal), for the caller's log line. */
+template <typename Attach>
+bool import(const void *owner, Import &out, const char *&why, Attach &&attach_fn) noexcept {
+    why = "GPU off";
     if (!owner || !core::powered()) return false;
     kpi_IOLockLock(core::lock());
     Bo *slot = claim(owner);
+    refusal = "no free buffer";
     bool ok = slot && attach_fn(*slot);
+    why = refusal;
     if (ok) out = Import{static_cast<uint32_t>(slot - st->bos) + 1u, slot->va, slot->bytes};
     else if (slot) drop(*slot);
     kpi_IOLockUnlock(core::lock());
@@ -166,14 +188,18 @@ void sync_owner(const void *owner) noexcept {
 } // namespace
 
 bool import_surface(const void *owner, uint32_t surface_id, bool writable, Import &out) noexcept {
-    const bool ok = import(owner, out, [&](Bo &b) { return attach_surface(b, surface_id, writable); });
-    klog("[ROCK3A-MALI] M4 import surface %u: %s\n", surface_id, ok ? "mapped" : "refused");
+    const char *why = "";
+    const bool ok = import(owner, out, why, [&](Bo &b) { return attach_surface(b, surface_id, writable); });
+    klog("[ROCK3A-MALI] M4 import surface %u: %s\n", surface_id, ok ? "mapped" : why);
     return ok;
 }
 
 bool import_range(const void *owner, uint64_t address, uint64_t bytes, bool writable, Import &out) noexcept {
-    const bool ok = import(owner, out, [&](Bo &b) { return attach_range(b, address, bytes, writable); });
-    if (!ok) klog("[ROCK3A-MALI] M10 import of %llu bytes refused\n", static_cast<unsigned long long>(bytes));
+    const char *why = "";
+    const bool ok = import(owner, out, why, [&](Bo &b) { return attach_range(b, address, bytes, writable); });
+    if (!ok)
+        klog("[ROCK3A-MALI] M10 %s import of %llu bytes refused: %s\n", writable ? "writable" : "read-only",
+             static_cast<unsigned long long>(bytes), why);
     return ok;
 }
 

@@ -68,17 +68,21 @@ static void *alloc(struct emit *e, uint32_t bytes, uint32_t align, uint64_t *va)
     return p;
 }
 
-/* GPU address of [offset, offset + bytes) of a plug-in object; its CPU cache lines are written back (and
- * dropped) once per pass, before the GPU reads it. */
-static uint64_t object_va(struct emit *e, uint32_t object, uint64_t offset, uint64_t bytes) {
-    const uint64_t va = mfmali_object_va(object, offset, bytes, e->serial, e->err, e->err_size);
-    if (!va) return 0;
+/* The CPU cache lines of [offset, offset + bytes) of a plug-in object are written back (and dropped), once per
+ * pass, before the GPU reads the range. */
+static void flush_once(struct emit *e, uint32_t object, uint64_t offset, uint64_t bytes) {
     for (unsigned i = 0; i < e->nflushed; ++i)
         if (e->flushed[i].object == object && e->flushed[i].offset <= offset &&
             offset + bytes <= e->flushed[i].offset + e->flushed[i].bytes)
-            return va;
+            return;
     mfmali_cache_flush(mfcpu_mem_host(object, offset, bytes, NULL), bytes);
     if (e->nflushed < kMaxFlushed) e->flushed[e->nflushed++] = (struct flushed){object, offset, bytes};
+}
+
+/* GPU address of [offset, offset + bytes) of a plug-in object the GPU may read anywhere in that range. */
+static uint64_t object_va(struct emit *e, uint32_t object, uint64_t offset, uint64_t bytes) {
+    const uint64_t va = mfmali_object_va(object, offset, bytes, e->serial, e->err, e->err_size);
+    if (va) flush_once(e, object, offset, bytes);
     return va;
 }
 
@@ -609,31 +613,63 @@ static void viewport_words(const double v[6], float out[6]) {
     out[5] = (float)v[4];
 }
 
-/* The VIEWPORT descriptor: the scissor inside the pass; *va 0 when it is empty (the draw is skipped). */
-static bool viewport_desc(struct emit *e, const struct mfrp_draw_state *st, uint64_t *va) {
-    const uint32_t w = e->pass->d.width, h = e->pass->d.height;
-    uint32_t x0 = 0, y0 = 0, x1 = w, y1 = h;
+/* A draw's scissor inside the pass as x0, y0, x1, y1 (x1, y1 exclusive); the whole pass without a scissor. */
+static void scissor_rect(const struct mfrp_pass *pass, const struct mfrp_draw_state *st, uint32_t r[4]) {
+    const uint32_t w = pass->d.width, h = pass->d.height;
+    r[0] = 0, r[1] = 0, r[2] = w, r[3] = h;
     if (st && st->has_scissor) {
-        x0 = MIN2(st->scissor[0], w);
-        y0 = MIN2(st->scissor[1], h);
-        x1 = (uint32_t)MIN2(st->scissor[0] + (uint64_t)st->scissor[2], w);
-        y1 = (uint32_t)MIN2(st->scissor[1] + (uint64_t)st->scissor[3], h);
+        r[0] = MIN2(st->scissor[0], w);
+        r[1] = MIN2(st->scissor[1], h);
+        r[2] = (uint32_t)MIN2(st->scissor[0] + (uint64_t)st->scissor[2], w);
+        r[3] = (uint32_t)MIN2(st->scissor[1] + (uint64_t)st->scissor[3], h);
     }
+}
+
+/* The pixels a pass can change, as x0, y0, x1, y1 on 16-pixel tile edges: the union over its draws of the
+ * scissor cut to where the draw's triangles lie (mfcpu_draw_extent; the scissor alone where that is not
+ * known). A pass that loads its target leaves every other tile alone, so the fragment job, the load and the
+ * cache maintenance of the attachment are limited to these tiles (WindowServer redraws a 2x16 text caret in
+ * a 1920x1080 pass 30 times a second, between two draws with a full-screen scissor). A clear, a pass whose
+ * draws are all empty and the diagnostic knob F cover the target. */
+static void pass_bounds(const struct mfrp_pass *pass, uint32_t b[4]) {
+    const uint32_t w = pass->d.width, h = pass->d.height;
+    uint32_t u[4] = {w, h, 0, 0};
+    for (uint32_t i = 0; i < pass->rec_count && pass->d.color[0].load != 2 && !mfmali_knob('F'); ++i) {
+        uint32_t r[4], x[4];
+        scissor_rect(pass, &pass->rec[i].st, r);
+        if (mfcpu_draw_extent(pass, &pass->rec[i].st, &pass->rec[i].dr, x)) {
+            r[0] = MAX2(r[0], x[0]), r[1] = MAX2(r[1], x[1]);
+            r[2] = MIN2(r[2], x[2]), r[3] = MIN2(r[3], x[3]);
+        }
+        if (r[0] >= r[2] || r[1] >= r[3]) continue;
+        u[0] = MIN2(u[0], r[0]), u[1] = MIN2(u[1], r[1]);
+        u[2] = MAX2(u[2], r[2]), u[3] = MAX2(u[3], r[3]);
+    }
+    if (u[0] >= u[2] || u[1] >= u[3]) u[0] = 0, u[1] = 0, u[2] = w, u[3] = h;
+    b[0] = u[0] & ~15u;
+    b[1] = u[1] & ~15u;
+    b[2] = MIN2((u[2] + 15u) & ~15u, w);
+    b[3] = MIN2((u[3] + 15u) & ~15u, h);
+}
+
+/* The VIEWPORT descriptor for the scissor r (scissor_rect); *va 0 when it is empty (the draw is skipped). */
+static bool viewport_desc(struct emit *e, const uint32_t r[4], uint64_t *va) {
     *va = 0;
-    if (x0 >= x1 || y0 >= y1) return true;
+    if (r[0] >= r[2] || r[1] >= r[3]) return true;
     uint8_t *p = alloc(e, pan_size(VIEWPORT), 64, va);
     if (!p) return false;
     pan_cast_and_pack(p, VIEWPORT, cfg) {
-        cfg.scissor_minimum_x = x0;
-        cfg.scissor_minimum_y = y0;
-        cfg.scissor_maximum_x = x1 - 1;
-        cfg.scissor_maximum_y = y1 - 1;
+        cfg.scissor_minimum_x = r[0];
+        cfg.scissor_minimum_y = r[1];
+        cfg.scissor_maximum_x = r[2] - 1;
+        cfg.scissor_maximum_y = r[3] - 1;
     }
     return true;
 }
 
-/* The load action: the attachment as texture 0 under a triangle that covers the pass. */
-static bool emit_preload(struct emit *e, uint64_t rt_va) {
+/* The load action: the attachment as texture 0 under a triangle that covers the pass, scissored to the
+ * pass's bounds. */
+static bool emit_preload(struct emit *e, uint64_t rt_va, const uint32_t bounds[4]) {
     struct draw d = {.primitive = kPrimTriangles, .count = 3, .verts = 3};
     const unsigned type = util_format_is_pure_uint(e->rt_format)   ? nir_type_uint32
                           : util_format_is_pure_sint(e->rt_format) ? nir_type_int32
@@ -651,7 +687,7 @@ static bool emit_preload(struct emit *e, uint64_t rt_va) {
     float *vbuf = alloc(e, 3 * 16, 64, &vbuf_va);
     uint8_t *attr = alloc(e, pan_size(ATTRIBUTE), 64, &own.attr);
     uint8_t *attr_bufs = alloc(e, 2 * pan_size(ATTRIBUTE_BUFFER), 64, &own.attr_bufs);
-    if (!tex || !surf || !smp || !vbuf || !attr || !attr_bufs || !viewport_desc(e, NULL, &viewport_va) ||
+    if (!tex || !surf || !smp || !vbuf || !attr || !attr_bufs || !viewport_desc(e, bounds, &viewport_va) ||
         !mfmali_pack_texture(tex, surf, surf_va, &t, &rt_va, e->err, e->err_size))
         return false;
     const struct mfcs_sampler nearest = {.valid = 1};
@@ -712,14 +748,17 @@ static bool target_supported(struct emit *e) {
 }
 
 /* Everything but the fragment job; false + e->err when the pass cannot be drawn on the GPU. */
-static bool emit_pass(struct emit *e, struct mfmali_pass *fp, uint64_t *rt_va, uint64_t *rt_bytes) {
+static bool emit_pass(struct emit *e, struct mfmali_pass *fp, uint64_t *rt_va) {
     struct mfrp_pass *pass = e->pass;
     const struct mfrp_attachment *a = &pass->d.color[0];
     if (!target_supported(e)) return false;
-    *rt_bytes = (uint64_t)a->pitch * pass->d.height;
-    /* through object_va: no dirty CPU line of the attachment may be written back over the GPU's tiles */
-    *rt_va = object_va(e, a->handle, a->offset, *rt_bytes);
+    *rt_va = mfmali_object_va(a->handle, a->offset, (uint64_t)a->pitch * pass->d.height, e->serial, e->err,
+                              e->err_size);
     if (!*rt_va) return false;
+    uint32_t bounds[4];
+    pass_bounds(pass, bounds);
+    /* no dirty CPU line of the rows the GPU loads and writes may be written back over its tiles */
+    flush_once(e, a->handle, a->offset + (uint64_t)bounds[1] * a->pitch, (uint64_t)(bounds[3] - bounds[1]) * a->pitch);
     if (*rt_va & 63u) {
         snprintf(e->err, e->err_size, "GPU: colour attachment at 0x%llx is not 64-byte aligned",
                  (unsigned long long)*rt_va);
@@ -763,12 +802,14 @@ static bool emit_pass(struct emit *e, struct mfmali_pass *fp, uint64_t *rt_va, u
     mfmali_emit_sample_table(samples);
     *fp = (struct mfmali_pass){.fbd_va = fbd_va, .sample_table_va = samples_va, .tiler_va = e->tiler_va,
                                .invalidate_cache = mfmali_knob('I'),
+                               .bounded = true, .min_x = (uint16_t)bounds[0], .min_y = (uint16_t)bounds[1],
+                               .max_x = (uint16_t)(bounds[2] - 1u), .max_y = (uint16_t)(bounds[3] - 1u),
                                .rt = {.base_va = *rt_va, .row_stride = a->pitch, .width = pass->d.width,
                                       .height = pass->d.height, .pipe_format = e->rt_format}};
     if (a->load == 2) {
         fp->rt.clear_enable = 1;
         mfmali_clear_words(e->rt_format, a->clear, fp->rt.clear);
-    } else if (!mfmali_knob('P') && !emit_preload(e, *rt_va)) { /* load, and don't care as the CPU keeps them */
+    } else if (!mfmali_knob('P') && !emit_preload(e, *rt_va, bounds)) { /* load, and don't care as the CPU keeps them */
         return false;
     }
     for (uint32_t i = 0; i < pass->rec_count; ++i) {
@@ -776,8 +817,10 @@ static bool emit_pass(struct emit *e, struct mfmali_pass *fp, uint64_t *rt_va, u
         struct draw d;
         uint64_t viewport_va = 0;
         float vp[6];
+        uint32_t scissor[4];
         viewport_words(r->st.viewport, vp);
-        if (!supported(e, r, &d) || !viewport_desc(e, &r->st, &viewport_va) || !emit_draw(e, &d, viewport_va, vp, NULL))
+        scissor_rect(pass, &r->st, scissor);
+        if (!supported(e, r, &d) || !viewport_desc(e, scissor, &viewport_va) || !emit_draw(e, &d, viewport_va, vp, NULL))
             return false;
     }
     if (!e->njobs) fp->tiler_va = 0; /* a clear without draws (mfmali_frag.h) */
@@ -862,9 +905,9 @@ int mfmali_pass_run(struct mfrp_pass *pass, char *why, size_t why_size) {
     e->err = why;
     e->err_size = why_size;
     struct mfmali_pass fp;
-    uint64_t rt_va = 0, rt_bytes = 0, frag_va = 0;
+    uint64_t rt_va = 0, frag_va = 0;
     uint8_t *frag = NULL;
-    bool ok = emit_pass(e, &fp, &rt_va, &rt_bytes);
+    bool ok = emit_pass(e, &fp, &rt_va);
     if (ok) frag = alloc(e, MFMALI_FRAGMENT_JOB_BYTES, 64, &frag_va);
     ok = frag && mfmali_emit_pass(e->r->host + (fp.fbd_va - e->r->va), frag, &fp, why, (unsigned)why_size);
     int result = 0;
@@ -885,8 +928,11 @@ int mfmali_pass_run(struct mfrp_pass *pass, char *why, size_t why_size) {
         } else {
             result = 1;
         }
-        /* drop the attachment's lines the CPU may have fetched while the GPU wrote it */
-        mfmali_cache_flush(mfcpu_mem_host(pass->d.color[0].handle, pass->d.color[0].offset, rt_bytes, NULL), rt_bytes);
+        /* drop the lines the CPU may have fetched of the rows the GPU wrote (the pass's bounds) */
+        const uint64_t pitch = pass->d.color[0].pitch, first = (uint64_t)fp.min_y * pitch;
+        const uint64_t written = ((uint64_t)fp.max_y + 1u) * pitch - first;
+        mfmali_cache_flush(mfcpu_mem_host(pass->d.color[0].handle, pass->d.color[0].offset + first, written, NULL),
+                           written);
     }
     mfmali_unlock();
     free(e);

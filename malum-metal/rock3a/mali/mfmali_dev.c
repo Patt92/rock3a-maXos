@@ -54,6 +54,14 @@ static bool ready;
 static char knobs[16];
 static struct mfmali_region shaders, pass, heap, stack;
 static struct import imports[kMaxImports];
+/* Objects the kernel refused with every other import evicted: not tried again (each try would evict
+ * everything once more) until the object is forgotten. */
+static struct {
+    uint32_t object;
+    const uint8_t *host;
+    uint64_t bytes;
+} refused[16];
+static unsigned refused_next;
 
 void mfmali_lock(void) {
     pthread_mutex_lock(&lock);
@@ -70,14 +78,21 @@ void mfmali_cache_flush(const void *p, size_t bytes) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* Writable for the GPU if the kernel can wire the memory for writing, else read-only: a no-copy buffer may
+ * sit on memory this process cannot write (WindowServer's wallpaper). A target on such memory faults in
+ * the GPU and its pass fails like any other. */
 static bool import_range(const void *host, uint64_t bytes, uint64_t *va, uint32_t *handle) {
-    const uint64_t in[3] = {(uint64_t)(uintptr_t)host, bytes, 1};
-    uint64_t out[3] = {0};
-    uint32_t n = 3;
-    if (IOConnectCallMethod(conn, kSelImport, in, 3, NULL, 0, out, &n, NULL, NULL) != 0 || n != 3) return false;
-    *handle = (uint32_t)out[0];
-    *va = out[1];
-    return true;
+    for (uint64_t writable = 1;; writable = 0) {
+        const uint64_t in[3] = {(uint64_t)(uintptr_t)host, bytes, writable};
+        uint64_t out[3] = {0};
+        uint32_t n = 3;
+        if (IOConnectCallMethod(conn, kSelImport, in, 3, NULL, 0, out, &n, NULL, NULL) == 0 && n == 3) {
+            *handle = (uint32_t)out[0];
+            *va = out[1];
+            return true;
+        }
+        if (!writable) return false;
+    }
 }
 
 static void release(uint32_t handle) {
@@ -194,7 +209,10 @@ uint64_t mfmali_object_va(uint32_t object, uint64_t offset, uint64_t need, uint3
             imports[i].serial = serial;
             return imports[i].va + offset;
         }
-    if (((uintptr_t)base & (kGpuPage - 1u)) || bytes > kMaxImportBytes) {
+    bool known_refused = false;
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        known_refused |= refused[i].object == object && refused[i].host == base && refused[i].bytes == bytes;
+    if (((uintptr_t)base & (kGpuPage - 1u)) || bytes > kMaxImportBytes || known_refused) {
         snprintf(err, err_size, "GPU: object %u (%llu bytes) cannot be imported", object, (unsigned long long)bytes);
         return 0;
     }
@@ -215,6 +233,10 @@ uint64_t mfmali_object_va(uint32_t object, uint64_t offset, uint64_t need, uint3
         drop(old);
         if (!slot) slot = old;
     }
+    refused[refused_next].object = object;
+    refused[refused_next].host = base;
+    refused[refused_next].bytes = bytes;
+    refused_next = (refused_next + 1u) % (sizeof(refused) / sizeof(refused[0]));
     snprintf(err, err_size, "GPU: no GPU address space for object %u (%llu bytes)", object, (unsigned long long)bytes);
     return 0;
 }
@@ -224,6 +246,8 @@ void mfmali_dev_forget(uint32_t object) {
     pthread_mutex_lock(&lock);
     for (unsigned i = 0; i < kMaxImports; ++i)
         if (imports[i].object == object) drop(&imports[i]);
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        if (refused[i].object == object) refused[i].object = 0;
     pthread_mutex_unlock(&lock);
 }
 

@@ -130,6 +130,33 @@ int main(void) {
     CHECK(rock3a_bo_call_scalar(cpu, MALUM_RELEASE_BUFFER, &h64, 1, NULL, NULL) == 0);
     CHECK(cf_released == 1 && unmapped == 1 && !mfcpu_mem_host(imported, 0, 1, NULL));
 
+    /* a no-copy buffer's memory: registered in place, never unmapped by us; unaligned memory is refused */
+    static _Alignas(16384) uint8_t app_memory[2 * 16384];
+    unsigned adopted = 0, adopted_va = 0, other = 0, other_va = 0;
+    CHECK(!rock3a_bo_adopt(app_memory + 64, 4096, &adopted, &adopted_va) && !adopted);
+    CHECK(!rock3a_bo_adopt(app_memory, 0, &adopted, &adopted_va) && !rock3a_bo_adopt(NULL, 64, &adopted, &adopted_va));
+    CHECK(rock3a_bo_adopt(app_memory, 20000, &adopted, &adopted_va) && adopted && adopted_va);
+    app_memory[19999] = 0x7e;
+    CHECK(mfcpu_mem_host(adopted, 19999, 1, &avail) == app_memory + 19999 && avail == 1);
+    CHECK(!mfcpu_mem_host(adopted, 20000, 1, NULL));
+    CHECK(rock3a_bo_map(cpu, adopted, 0, &addr, &size, 0) == 0 && addr == (uint64_t)(uintptr_t)app_memory);
+    CHECK(rock3a_bo_adopt(app_memory, 20000, &other, &other_va) && other != adopted); /* a second buffer on it */
+    const int unmapped_before = unmapped;
+    rock3a_bo_disown(adopted, app_memory + 16384); /* not this handle's memory: ignored */
+    CHECK(mfcpu_mem_host(adopted, 0, 1, NULL));
+    in = 4096;
+    n = 3;
+    CHECK(rock3a_bo_call_scalar(cpu, MALUM_CREATE_BUFFER, &in, 1, out, &n) == 0);
+    rock3a_bo_disown((unsigned)out[0], app_memory); /* a buffer of ours is not an adoption: ignored */
+    CHECK(mfcpu_mem_host((uint32_t)out[0], 0, 1, NULL));
+    h64 = out[0];
+    CHECK(rock3a_bo_call_scalar(cpu, MALUM_RELEASE_BUFFER, &h64, 1, NULL, NULL) == 0);
+    rock3a_bo_disown(adopted, app_memory);
+    CHECK(!mfcpu_mem_host(adopted, 0, 1, NULL) && mfcpu_mem_host(other, 0, 1, NULL));
+    rock3a_bo_disown(adopted, app_memory); /* twice: ignored */
+    rock3a_bo_disown(other, app_memory);
+    CHECK(unmapped == unmapped_before + 1 && app_memory[19999] == 0x7e); /* only our own buffer was unmapped */
+
     /* invalid sizes */
     in = 0;
     CHECK(rock3a_bo_call_scalar(cpu, MALUM_CREATE_BUFFER, &in, 1, out, &n) != 0);

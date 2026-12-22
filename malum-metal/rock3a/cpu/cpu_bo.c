@@ -65,11 +65,13 @@ enum {
 };
 #define MAX_BYTES (1ull << 31) /* the registry's limit per object */
 
-/* What a handle stands for: memory this file mapped, or an imported IOSurface it holds. */
+/* What a handle stands for: memory this file mapped, an imported IOSurface it holds, or a no-copy buffer's
+ * memory it only registered (adopted). */
 struct slot {
     uint8_t *host;
     uint64_t length;
     void *surface;
+    int adopted;
 };
 static struct slot *slots;
 static uint32_t slot_cap;
@@ -124,7 +126,7 @@ static kern_return_t create(uint64_t bytes, uint64_t *out, uint32_t *outCnt) {
     uint8_t *host = mmap(NULL, (size_t)length, kProtReadWrite, kMapPrivateAnon, -1, 0);
     if (host == (uint8_t *)-1 || !host) return kNoMemory;
     uint32_t va = 0;
-    const uint32_t handle = publish((struct slot){host, length, NULL}, &va);
+    const uint32_t handle = publish((struct slot){host, length, NULL, 0}, &va);
     if (!handle) {
         munmap(host, (size_t)length);
         return kNoMemory;
@@ -140,7 +142,7 @@ static kern_return_t import(uint64_t surface_id, uint64_t *out, uint32_t *outCnt
     uint8_t *host = IOSurfaceGetBaseAddress(surface);
     const uint64_t length = IOSurfaceGetAllocSize(surface);
     uint32_t va = 0, handle = 0;
-    if (host && length && length <= MAX_BYTES) handle = publish((struct slot){host, length, surface}, &va);
+    if (host && length && length <= MAX_BYTES) handle = publish((struct slot){host, length, surface, 0}, &va);
     if (!handle) {
         CFRelease(surface);
         return kNoMemory;
@@ -162,9 +164,24 @@ static kern_return_t release(uint64_t handle) {
     mfcpu_mem_unregister((uint32_t)handle);
     if (s.surface)
         CFRelease(s.surface);
-    else
+    else if (!s.adopted)
         munmap(s.host, (size_t)s.length);
     return kSuccess;
+}
+
+int rock3a_bo_adopt(void *host, unsigned long length, unsigned *handle, unsigned *va) {
+    if (!host || ((uintptr_t)host & (kPage - 1)) || !length || length > MAX_BYTES) return 0;
+    uint32_t at = 0;
+    const uint32_t h = publish((struct slot){host, length, NULL, 1}, &at);
+    if (!h) return 0;
+    *handle = h;
+    *va = at;
+    return 1;
+}
+
+void rock3a_bo_disown(unsigned handle, const void *host) {
+    const struct slot s = find(handle);
+    if (s.adopted && s.host == host) release(handle);
 }
 
 static kern_return_t unsupported(uint32_t sel) {
