@@ -185,7 +185,7 @@ struct Composer {
 // Smart0 reads an entire linear 1080p surface. Never truncate a high DMA address,
 // overlap the reserved console, or reuse a possibly live buffer after a timeout.
 constexpr bool dma_range(uint64_t pa, uint64_t capacity) noexcept {
-    return pa >= 0x42f04000ULL && !(pa & 0x3fffu) && pa < kFramebuffer && capacity >= bytes &&
+    return pa >= kXnuDramBase && !(pa & 0x3fffu) && pa < kFramebuffer && capacity >= bytes &&
            capacity <= kFramebuffer - pa;
 }
 

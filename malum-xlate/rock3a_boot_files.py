@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE))
 import board_rock3a  # noqa: E402
 import boot_scr  # noqa: E402
 
-KC_PA = 0x43004000            # malum_pack.py: the kernelcache is copied flat to this address
+KC_PA = board_rock3a.KC_PA    # stage 1 copies the kernelcache flat to this address
 KC_VA = 0xFFFFFE0007004000    # vma2 kernelcache base (first segment); VA - KC_VA == file offset
 MSG_MAGIC = 0x063061
 HDR_DUMP_LEN = 0x2000         # MSGHDR.BIN: two pages, the struct may straddle a page boundary
@@ -64,8 +64,10 @@ def render(template: str, kernel_name: str, kernel_size: int, dtb_size: int, msg
         raise ValueError("struct msgbuf is outside its MSGHDR.BIN dump")
     for lo, hi in ((msgbuf["hdr_dump_pa"], msgbuf["hdr_dump_pa"] + HDR_DUMP_LEN),
                    (msgbuf["buf_dump_pa"], msgbuf["buf_dump_pa"] + msgbuf["buf_dump_len"])):
-        if not (board_rock3a.SCRATCH_PA + board_rock3a.SCRATCH_SIZE <= lo and hi <= board_rock3a.FB_PA):
+        if not (board_rock3a.PHYS_BASE <= lo and hi <= board_rock3a.FB_PA):
             raise ValueError(f"msgbuf dump {lo:#x}..{hi:#x} is outside XNU's kernel memory")
+        if not board_rock3a.outside_uboot_reset_ram(lo, hi):
+            raise ValueError(f"msgbuf dump {lo:#x}..{hi:#x} overlaps RAM that U-Boot writes on restart")
     values = {"@KERNEL_NAME@": kernel_name, "@KERNEL_HEX@": format(kernel_size, "x"),
               "@DTB_HEX@": format(dtb_size, "x"), "@MSGHDR_PA@": f"{msgbuf['hdr_dump_pa']:#x}",
               "@MSGBUF_PA@": f"{msgbuf['buf_dump_pa']:#x}", "@MSGBUF_HEX@": format(msgbuf["buf_dump_len"], "x")}

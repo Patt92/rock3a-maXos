@@ -65,6 +65,7 @@ inline HdmiTiming g_hdmi_timing = kHdmi60;
 inline const HdmiTiming &hdmi_timing() noexcept { return g_hdmi_timing; }
 inline void select_hdmi_refresh(uint32_t hz) noexcept { g_hdmi_timing = hz == 50u ? kHdmi50 : kHdmi60; }
 inline constexpr uint32_t kFramebuffer = 0xef800000u, kReserve = 8u << 20;
+inline constexpr uint32_t kXnuDramBase = 0x02f04000u; // board_rock3a.py PHYS_BASE: XNU RAM is kXnuDramBase..kFramebuffer
 static_assert(kPixelHz == 148500000 && kStride == 7680);
 static_assert(kStride * kHeight <= kReserve && kFramebuffer + uint64_t{kReserve} == 0xf0000000ULL);
 

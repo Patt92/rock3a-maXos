@@ -1,6 +1,9 @@
 /* vma2_el2.S — 4-Core SMP ARMv8.2-A (Cortex-A76) EL2 Micro-Hypervisor for macOS 27.2.1 (26B131) vma2 */
 #ifdef TARGET_ROCK3A
 #include "rock3a_cpu.h"
+#define EL2_STACK_TOP ROCK3A_EL2_STACK_TOP
+#else
+#define EL2_STACK_TOP 0x4007f000
 #endif
 .section .text.boot, "ax"
 .global _start
@@ -14,9 +17,9 @@ _start:
     and x10, x10, #0xff
 #endif
 
-    /* Per-CPU 16 KiB EL2 stack below 0x40080000:
-     * cpu0: 0x4007f000, cpu1: 0x4007b000, cpu2: 0x40077000, cpu3: 0x40073000 */
-    ldr x0, =0x4007f000
+    /* Per-CPU 16 KiB EL2 stack below the stub, cpu n: EL2_STACK_TOP - n * 16 KiB
+     * (Pi 5: 0x4007f000, 0x4007b000, 0x40077000, 0x40073000; ROCK 3A: rock3a_layout.h) */
+    ldr x0, =EL2_STACK_TOP
     lsl x1, x10, #14
     sub sp, x0, x1
 
@@ -169,7 +172,7 @@ el2_secondary_trampoline:
 #else
     mov x10, x0
 #endif
-    ldr x1, =0x4007f000
+    ldr x1, =EL2_STACK_TOP
     lsl x2, x10, #14
     sub sp, x1, x2
     adr x1, el2_vectors

@@ -143,7 +143,7 @@ for target in pi5 qemu rock3a; do
     if [ "$target" = "pi5" ]; then
         extra_defs=(-DTARGET_PI5)
     elif [ "$target" = "rock3a" ]; then
-        extra_defs=(-DTARGET_ROCK3A)
+        extra_defs=(-DTARGET_ROCK3A -Wl,--defsym=MALUM_EL2_BASE=0x02080000)  # board_rock3a.py EL2_PA
         cpu=cortex-a55
     fi
     aarch64-linux-gnu-gcc -ffreestanding -nostdlib -Os -Wall -Wextra -Werror \

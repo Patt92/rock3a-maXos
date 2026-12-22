@@ -12,7 +12,8 @@ PHDRS
 
 SECTIONS
 {
-  . = 0x40080000;
+  /* malum_pack.py passes --defsym=MALUM_EL2_BASE (board_rock3a.py EL2_PA on ROCK 3A) and checks e_entry. */
+  . = DEFINED(MALUM_EL2_BASE) ? MALUM_EL2_BASE : 0x40080000;
 
   .text : {
     *(.text.boot)

@@ -3,8 +3,8 @@
 Boot contract (see docs/ROCK3A.md):
   - U-Boot (with Rockchip/TF-A BL31 at EL3) loads the packed image at ROCK3A_LOAD_PA and
     enters stage 1 at EL2 with x0 = FDT, which must stay below SCRATCH_PA (fdt_high=~0).
-  - The memory layout above 0x40000000 is the Pi 5 layout (EL2 stub, TrustCache,
-    kernelcache, DeviceTree, boot_args), so no translated kernel address changes.
+  - TrustCache, kernelcache, DeviceTree and boot_args use the Pi 5 layout (malum_pack.py) moved
+    down by LAYOUT_SHIFT with the same VIRT_BASE, so no translated kernel address changes.
   - XNU manages PHYS_BASE..FB_PA only: RK3568 maps MMIO at 0xf0000000..0xffffffff
     and boot_args describes one contiguous range. RAM above 4 GiB stays unused.
 
@@ -17,9 +17,39 @@ import struct
 from appledt import DeviceTree
 
 # U-Boot load address. booti keeps an image with header flag bit 3 in place when
-# (addr - text_offset) is 2 MiB aligned; text_offset is 0x80000.
+# (addr - text_offset) is 2 MiB aligned; text_offset is 0x80000. The image lies in what later is
+# XNU RAM, above everything stage 1 copies (it copies downwards) and below ROCK3A_LOAD_LIMIT,
+# far from U-Boot's relocated copy at the top of bank 0.
 ROCK3A_LOAD_PA = 0x10080000
+ROCK3A_LOAD_LIMIT = 0x30000000
 DRAM_BANK0_END = 0xF0000000      # RK3568 DRAM below the 4 GiB MMIO window (4 GB and 8 GB boards)
+
+# Physical layout, mirrored by rock3a_layout.h. XNU addresses kernel memory as VIRT_BASE + (PA -
+# PHYS_BASE), so moving PHYS_BASE and every kernel-side PA down by the same amount keeps all kernel
+# VAs. The shift is a multiple of 32 MiB (the 16 KiB-granule L2 block), so VA and PA stay congruent
+# for block mappings. XNU gets PHYS_BASE..FB_PA, about 3.70 GiB instead of 2.70 GiB.
+# Below PHYS_BASE: TF-A BL31 (0x40000..) and the SCMI page (0x10f000) under 2 MiB, where mainline
+# U-Boot starts DRAM, then FDT_PA, MLOG_PA, SCRATCH_PA and the EL2 stub.
+LAYOUT_SHIFT = 0x40000000
+PHYS_BASE = 0x02F04000
+TC_PA = PHYS_BASE
+KC_PA = 0x03004000
+DT_PA = 0x08200000
+BA_PA = 0x08280000
+RD_PA = 0x08400000               # no ramdisk on ROCK 3A; bounds the panic region
+EL2_PA = 0x02080000
+EL2_STACK_TOP = 0x0207F000       # CPU n stack: EL2_STACK_TOP - n * 16 KiB, downwards (malum_el2.S)
+EL2_STACK_SIZE = 0x4000
+FDT_PA = 0x01000000              # config/rock3a-boot.cmd malum_fdt; stage 1 accepts up to 1 MiB
+FDT_MAX = 0x100000
+
+# RAM that SPL and U-Boot 2026.04 (build/spi-rock3a-202604 config) and the save phase of
+# config/rock3a-boot.cmd write before the RAM areas of a logged run are saved: BL31 and SCMI,
+# SPL FIT staging (0x200000), U-Boot (0x800000), scriptaddr/pxefile_addr_r, SPL/U-Boot stacks,
+# malloc and BSS (0x3e00000, 0x3f00000, 0x3f80000), and r3buf/r3chk. MLOG, the panic region and
+# XNU's message buffer must lie outside.
+UBOOT_RESET_RAM = ((0x00000000, 0x00400000), (0x00800000, 0x00900000), (0x00C00000, 0x00F00000),
+                   (0x03800000, 0x03F88000), (0x09000000, 0x09200000))
 UART2_PA = 0xFE660000            # snps,dw-apb-uart, reg-shift 2 (U-Boot console, 1500000 8N1)
 GICD_PA, GICD_SIZE = 0xFD400000, 0x10000
 GICR_PA, GICR_SIZE = 0xFD460000, 0x80000  # 4 x 128 KiB GIC-600 redistributor frames
@@ -28,12 +58,12 @@ GICR_PA, GICR_SIZE = 0xFD460000, 0x80000  # 4 x 128 KiB GIC-600 redistributor fr
 #   +0x00000: pl031-rtc stand-in. RK3568 has no PL031; RTCDR reads 0 until the HYM8563 takes over.
 #   +0x10000: third vma2 GIC region (VMApple MSI frame). MSI_TYPER reads 0 = no MSI SPIs;
 #             the NVMe driver polls and the stock PCIe node is removed.
-SCRATCH_PA = 0x40000000
+SCRATCH_PA = 0x02000000
 SCRATCH_SIZE = 0x20000
 RTC_STANDIN_PA = SCRATCH_PA
 MSI_STANDIN_PA = SCRATCH_PA + 0x10000
 
-ARM_IO_BASE = 0x40000000          # /arm-io ranges parent base (must be non-zero)
+ARM_IO_BASE = SCRATCH_PA          # /arm-io ranges parent base (must be non-zero)
 ARM_IO_SIZE = 0x100000000 - ARM_IO_BASE
 
 # Reserve scanout above managed RAM. The VOP2 driver accepts only this boot console layout.
@@ -43,8 +73,8 @@ FB_RESERVE = 8 * 1024 * 1024
 FB_PA = DRAM_BANK0_END - FB_RESERVE
 
 # RAM boot log (malum-xlate/rock3a_mlog.h): text rings that survive a warm reset, saved by the
-# next boot.scr as MLOG.BIN. Below the image's 0x40000000 limit, above everything boot.scr loads.
-MLOG_PA = 0x30000000
+# next boot.scr as MLOG.BIN. Between the firmware FDT and the scratch page, outside UBOOT_RESET_RAM.
+MLOG_PA = 0x01800000
 MLOG_SIZE = 0x41000
 MLOG_MAGIC = 0x31524448474F4C4D   # b"MLOGHDR1"
 MLOG_CPU_OFF, MLOG_CPU_STRIDE = 0x40, 0x40
@@ -58,7 +88,7 @@ MLOG_UBOOT_STAMP = (0x4D4C4F47, 0xB2B3B0B8)
 # boot_args page and topOfKernelData (malum_pack checks this): XNU never allocates below
 # topOfKernelData and the save-phase boot.scr loads nothing there. Writes reach DRAM uncached;
 # boot.scr saves the region as PANIC.BIN.
-PANIC_PA = 0x48300000
+PANIC_PA = 0x08300000
 PANIC_SIZE = 0x20000
 
 CPU_COUNT = 4
@@ -70,6 +100,25 @@ DROPPED_ARM_IO = ("uart0", "pcie", "aes", "avp-ctrr", "avp-rtc", "avp-sealed-reg
 
 def mem_size(phys_base: int) -> int:
     return DRAM_BANK0_END - phys_base
+
+
+def outside_uboot_reset_ram(start: int, end: int) -> bool:
+    return all(end <= lo or hi <= start for lo, hi in UBOOT_RESET_RAM)
+
+
+def check_static_layout() -> None:
+    """The areas below PHYS_BASE are disjoint, and the saved RAM areas survive a warm reset."""
+    low = ((0x200000, 0x200000), (FDT_PA, FDT_PA + FDT_MAX), (MLOG_PA, MLOG_PA + MLOG_SIZE),
+           (SCRATCH_PA, SCRATCH_PA + SCRATCH_SIZE),
+           (EL2_STACK_TOP - CPU_COUNT * EL2_STACK_SIZE, EL2_STACK_TOP), (EL2_PA, EL2_PA + 0x10000),
+           (PHYS_BASE, PHYS_BASE))
+    if any(a_end > b_start for (_, a_end), (b_start, _) in zip(low, low[1:])):
+        raise ValueError("ROCK 3A areas below PHYS_BASE overlap or are out of order")
+    if not (outside_uboot_reset_ram(MLOG_PA, MLOG_PA + MLOG_SIZE) and
+            outside_uboot_reset_ram(PANIC_PA, PANIC_PA + PANIC_SIZE)):
+        raise ValueError("ROCK 3A RAM log or panic region overlaps RAM that U-Boot writes on restart")
+    if not (TC_PA == PHYS_BASE < KC_PA < DT_PA < BA_PA < RD_PA and PHYS_BASE % 0x4000 == 0):
+        raise ValueError("ROCK 3A kernel-side layout is out of order or misaligned")
 
 
 def _arm_io_offset(pa: int, size: int) -> int:

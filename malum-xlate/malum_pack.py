@@ -52,6 +52,15 @@ KC_PA     = 0x43004000
 DT_PA     = 0x48200000
 BA_PA     = 0x48280000
 RD_PA     = 0x48400000
+PI5_LAYOUT = (EL2_PA, PHYS_BASE, TC_PA, KC_PA, DT_PA, BA_PA, RD_PA)
+
+
+def phys_layout(rock3a: bool) -> tuple[int, ...]:
+    """(EL2_PA, PHYS_BASE, TC_PA, KC_PA, DT_PA, BA_PA, RD_PA); VIRT_BASE is the same on both boards."""
+    if not rock3a:
+        return PI5_LAYOUT
+    b = board_rock3a
+    return b.EL2_PA, b.PHYS_BASE, b.TC_PA, b.KC_PA, b.DT_PA, b.BA_PA, b.RD_PA
 
 
 # Pi 5 only: VideoCore property-mailbox framebuffer query and the PL011 `puts` used by stage 1.
@@ -319,6 +328,8 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     rock3a = args.board == "rock3a"
+    # These locals shadow the Pi 5 module constants for the rest of main().
+    EL2_PA, PHYS_BASE, TC_PA, KC_PA, DT_PA, BA_PA, RD_PA = phys_layout(rock3a)
     if args.out is None:
         args.out = WORK / ("rock-boot.img" if rock3a else "kernel_2712_macos27.img")
     if args.extra_args is None:
@@ -358,7 +369,8 @@ def main():
     # The kernel this image packs decides the entry and the SMP hand-off addresses EL2 uses.
     kc_head = KC_IMG.read_bytes()
     build = kb.detect(kc_head)
-    if KC_PA != 0x43004000 or kb.macho_entry(kc_head) != build.entry:  # KC_PHYS_BASE in malum_el2.c
+    # KC_PHYS_BASE in malum_el2.c (Pi 5) or ROCK3A_KC_PA in rock3a_layout.h (tests/test_rock3a.py).
+    if (not rock3a and KC_PA != 0x43004000) or kb.macho_entry(kc_head) != build.entry:
         raise SystemExit(f"{KC_IMG}: LC_UNIXTHREAD entry {kb.macho_entry(kc_head):#x} != kernel_builds {build.entry:#x}")
     del kc_head
     print(f"[PI5-M27] EL2 for macOS {build.version} ({build.build}), kernel entry {build.entry:#x}")
@@ -367,6 +379,7 @@ def main():
     subprocess.run([
         "aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror",
         *target_defs, *build.el2_defines(), "-static", "-fno-pie", "-Wl,--build-id=none", "-Wl,-T," + str(ld_script),
+        f"-Wl,--defsym=MALUM_EL2_BASE={EL2_PA:#x}",
         *(["-DMALUM_EL2_RAMDISK_CHECK"] if args.el2_ramdisk_check else []),
         str(SRC / "malum_el2.S"), str(SRC / "malum_el2.c"),
         "-o", str(WORK / "vma2_el2_pi5.elf")
@@ -375,6 +388,9 @@ def main():
         "aarch64-linux-gnu-objcopy", "-O", "binary",
         str(WORK / "vma2_el2_pi5.elf"), str(WORK / "vma2_el2_pi5.bin")
     ], check=True)
+    el2_entry = struct.unpack_from("<Q", (WORK / "vma2_el2_pi5.elf").read_bytes(), 24)[0]
+    if el2_entry != EL2_PA:
+        raise SystemExit(f"EL2 stub linked at {el2_entry:#x}, stage 1 copies it to {EL2_PA:#x}")
     el2_blob = (WORK / "vma2_el2_pi5.bin").read_bytes()
     print(f"[PI5-M27] Built vma2_el2_pi5.bin: {len(el2_blob)} bytes")
 
@@ -703,11 +719,11 @@ fl_wifi:
         if wifi_payload else ""
     )
     if rock3a:
+        board_rock3a.check_static_layout()
         load_end = board_rock3a.ROCK3A_LOAD_PA + total_sz
-        if load_end > board_rock3a.SCRATCH_PA:
-            raise ValueError(f"Image at ROCK3A_LOAD_PA overlaps scratch: {load_end:#x}")
-        if load_end > board_rock3a.MLOG_PA:
-            raise ValueError(f"Image at ROCK3A_LOAD_PA overlaps the RAM boot log: {load_end:#x}")
+        if board_rock3a.ROCK3A_LOAD_PA < top_kd or load_end > board_rock3a.ROCK3A_LOAD_LIMIT:
+            raise ValueError(f"Image at ROCK3A_LOAD_PA must lie in {top_kd:#x}..{board_rock3a.ROCK3A_LOAD_LIMIT:#x}, "
+                             f"ends at {load_end:#x}")
         panic_end = board_rock3a.PANIC_PA + board_rock3a.PANIC_SIZE
         if board_rock3a.PANIC_PA % 0x4000 or not (
                 BA_PA + 0x10000 <= board_rock3a.PANIC_PA and panic_end <= min(top_kd, RD_PA)
@@ -911,11 +927,11 @@ copy_done:
 
 {puts_asm}
 {mbox_req_asm}msg_banner:  .asciz "\\r\\n[{board_tag}] Stage-1 Relocator Online on {board_soc}!\\r\\n"
-msg_copy_kc: .asciz "[{board_tag}] Relocating Apple macOS vma2 kernelcache -> 0x43004000...\\r\\n"
-msg_copy_rd: .asciz "[{board_tag}] Relocating APFS Restore RAMDisk (358 MiB) -> 0x48400000...\\r\\n"
+msg_copy_kc: .asciz "[{board_tag}] Relocating Apple macOS vma2 kernelcache -> {KC_PA:#x}...\\r\\n"
+msg_copy_rd: .asciz "[{board_tag}] Relocating APFS Restore RAMDisk (358 MiB) -> {RD_PA:#x}...\\r\\n"
 msg_fdt_ok:  .asciz "[{board_tag}] Firmware FDT recorded in /chosen/firmware-fdt\\r\\n"
 msg_fdt_none: .asciz "[{board_tag}] No firmware FDT in x0 (leaving /chosen/firmware-fdt empty)\\r\\n"
-{fb_ok_msg}msg_jump:    .asciz "[{board_tag}] Flushing caches & jumping to Pure-EL1 EL2 Stub @ 0x40080000...\\r\\n"
+{fb_ok_msg}msg_jump:    .asciz "[{board_tag}] Flushing caches & jumping to Pure-EL1 EL2 Stub @ {EL2_PA:#x}...\\r\\n"
 """
 
     with tempfile.TemporaryDirectory() as td:

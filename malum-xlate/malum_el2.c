@@ -51,11 +51,17 @@
     !defined(MALUM_BOOT_PT_VA) || !defined(MALUM_CPU_TTEP_VA)
 #error "build the EL2 stub with malum_pack.py: the kernel addresses come from kernel_builds.py"
 #endif
+#ifdef TARGET_ROCK3A
+#define KC_PHYS_BASE ((uint64_t)ROCK3A_KC_PA) /* board_rock3a.py KC_PA, via rock3a_layout.h */
+#define BOOT_ARGS_PA ((uint64_t)ROCK3A_BOOT_ARGS_PA)
+#define RAMDISK_PA ((uint64_t)ROCK3A_RAMDISK_PA)
+#else
 #define KC_PHYS_BASE 0x43004000ULL /* malum_pack.py KC_PA, loaded at VIRT_BASE 0xfffffe0007004000 */
-#define KVA_TO_PA(va) (KC_PHYS_BASE + ((va) - 0xfffffe0007004000ULL))
-#define KERNEL_ENTRY_PA KVA_TO_PA(MALUM_KERNEL_ENTRY_VA)
 #define BOOT_ARGS_PA    0x48280000ULL
 #define RAMDISK_PA 0x48400000ULL       /* malum_pack.py RD_PA */
+#endif
+#define KVA_TO_PA(va) (KC_PHYS_BASE + ((va) - 0xfffffe0007004000ULL))
+#define KERNEL_ENTRY_PA KVA_TO_PA(MALUM_KERNEL_ENTRY_VA)
 #define RAMDISK_STAGE_PA 0x08000000ULL /* malum_pack.py INITRD_STAGE_PA */
 #define MAX_CPUS        4
 #ifdef TARGET_ROCK3A

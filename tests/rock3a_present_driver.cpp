@@ -241,6 +241,7 @@ struct Vop {
 };
 void flips() {
     CHECK(dma_range(0x50000000, bytes));
+    CHECK(dma_range(kXnuDramBase, bytes) && !dma_range(kXnuDramBase - 0x4000, bytes));
     CHECK(!dma_range(0x50000001, bytes) && !dma_range(0x150000000ULL, bytes));
     CHECK(!dma_range(kFramebuffer - 0x4000, bytes) && !dma_range(0x50000000, bytes - 1));
     constexpr Output fresh{{0x50000000, 0x51000000}};

@@ -125,8 +125,9 @@ class TestRock3aDeviceTree(unittest.TestCase):
     def test_rtc_standin_and_scratch_below_el2_stack(self) -> None:
         base = self.q("/device-tree/arm-io", "ranges")[1]
         self.assertEqual(base + self.q("/device-tree/arm-io/pl031-rtc", "reg")[0], board_rock3a.RTC_STANDIN_PA)
-        # malum_el2.S: lowest CPU3 stack byte is 0x4007f000 - 4 * 16 KiB
-        self.assertLessEqual(board_rock3a.SCRATCH_PA + board_rock3a.SCRATCH_SIZE, 0x4007F000 - 4 * 0x4000)
+        # malum_el2.S: lowest CPU3 stack byte is EL2_STACK_TOP - 4 * 16 KiB
+        b = board_rock3a
+        self.assertLessEqual(b.SCRATCH_PA + b.SCRATCH_SIZE, b.EL2_STACK_TOP - 4 * b.EL2_STACK_SIZE)
 
     def test_serial_console_and_virtual_nodes_removed(self) -> None:
         self.assertNotIn("serial-device", self.dt.nodes["/device-tree/defaults"])
@@ -155,18 +156,16 @@ class TestRock3aDeviceTree(unittest.TestCase):
     def test_panic_region_is_xnu_dram_outside_allocatable_memory(self) -> None:
         # pmap_map_bd_with_options maps a write-combined range outside /chosen dram-base..dram-size
         # as Device-GRE, where bzero's `dc zva` faults (run 5); below topOfKernelData XNU allocates nothing.
-        pack = _load("malum_pack_rock3a_panic", XLATE / "malum_pack.py")
         b = board_rock3a
-        top_kd = (pack.BA_PA + 0x10000 + 0x3fffff) & ~0x3fffff
+        top_kd = (b.BA_PA + 0x10000 + 0x3fffff) & ~0x3fffff
         self.assertEqual(b.PANIC_PA % 0x4000, 0)
-        self.assertGreaterEqual(b.PANIC_PA, pack.BA_PA + 0x10000)
-        self.assertLessEqual(b.PANIC_PA + b.PANIC_SIZE, min(top_kd, pack.RD_PA))
-        self.assertGreaterEqual(b.PANIC_PA, pack.PHYS_BASE)
-        self.assertLessEqual(b.PANIC_PA + b.PANIC_SIZE, pack.PHYS_BASE + b.mem_size(pack.PHYS_BASE))
+        self.assertGreaterEqual(b.PANIC_PA, b.BA_PA + 0x10000)
+        self.assertLessEqual(b.PANIC_PA + b.PANIC_SIZE, min(top_kd, b.RD_PA))
+        self.assertGreaterEqual(b.PANIC_PA, b.PHYS_BASE)
+        self.assertLessEqual(b.PANIC_PA + b.PANIC_SIZE, b.PHYS_BASE + b.mem_size(b.PHYS_BASE))
 
     def test_memory_stops_below_mmio_hole(self) -> None:
-        pack = _load("malum_pack_rock3a_mem", XLATE / "malum_pack.py")
-        self.assertEqual(pack.PHYS_BASE + board_rock3a.mem_size(pack.PHYS_BASE), 0xF0000000)
+        self.assertEqual(board_rock3a.PHYS_BASE + board_rock3a.mem_size(board_rock3a.PHYS_BASE), 0xF0000000)
 
     def test_stage1_uart_uses_16550_lsr(self) -> None:
         asm = board_rock3a.stage1_puts_asm()
@@ -325,7 +324,7 @@ class TestNvmeBuilderToolPaths(unittest.TestCase):
 class TestRock3aMalumProfile(unittest.TestCase):
     def test_flat_boot_layout_and_uboot_contract(self) -> None:
         text = (REPO_ROOT / "config" / "rock3a-boot.cmd").read_text()
-        for needle in ("setenv malum_addr 0x10080000", "setenv malum_fdt 0x0a000000",
+        for needle in ("setenv malum_addr 0x10080000", f"setenv malum_fdt {board_rock3a.FDT_PA:#x}",
                        "/@KERNEL_NAME@", "/rk3568-rock-3a.dtb", "/R3ID.TXT",
                        "fatwrite", "root=PARTUUID=", "booti ${malum_addr} - ${malum_fdt}"):
             self.assertIn(needle, text)
@@ -352,6 +351,75 @@ class TestRock3aMalumProfile(unittest.TestCase):
 
 
 
+def _c_defines(path: Path) -> dict[str, int]:
+    defs = {}
+    for line in path.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "#define":
+            try:
+                defs[parts[1]] = int(parts[2].rstrip("ULu"), 0)
+            except ValueError:
+                pass
+    return defs
+
+
+class TestRock3aPhysicalLayout(unittest.TestCase):
+    """The ROCK 3A layout is the Pi 5 layout moved down by LAYOUT_SHIFT with the same VIRT_BASE."""
+
+    def setUp(self) -> None:
+        self.pack = _load("malum_pack_rock3a_layout", XLATE / "malum_pack.py")
+        self.b = board_rock3a
+
+    def test_kernel_vas_unchanged(self) -> None:
+        b, pack = self.b, self.pack
+        self.assertEqual(b.LAYOUT_SHIFT % 0x2000000, 0)  # 16 KiB-granule L2 block: VA and PA stay congruent
+        pi5, rock3a = pack.phys_layout(False), pack.phys_layout(True)
+        self.assertEqual(pi5, (pack.EL2_PA, pack.PHYS_BASE, pack.TC_PA, pack.KC_PA, pack.DT_PA, pack.BA_PA, pack.RD_PA))
+        self.assertEqual(rock3a, (b.EL2_PA, b.PHYS_BASE, b.TC_PA, b.KC_PA, b.DT_PA, b.BA_PA, b.RD_PA))
+        for pi5_pa, pa in zip(pi5[1:], rock3a[1:]):  # every kernel-side address; EL2 is not XNU memory
+            self.assertEqual(pi5_pa - pa, b.LAYOUT_SHIFT)
+            self.assertEqual(pack.VIRT_BASE + (pa - b.PHYS_BASE), pack.VIRT_BASE + (pi5_pa - pack.PHYS_BASE))
+        self.assertEqual(pack.VIRT_BASE + (b.KC_PA - b.PHYS_BASE), 0xFFFFFE0007004000)  # kernel_builds.VIRT_BASE
+
+    def test_xnu_gets_one_more_gib(self) -> None:
+        b = self.b
+        managed = b.mem_size(b.PHYS_BASE) - b.FB_RESERVE
+        self.assertEqual(managed, 0xEF800000 - 0x02F04000)
+        self.assertEqual(managed - (b.mem_size(self.pack.PHYS_BASE) - b.FB_RESERVE), b.LAYOUT_SHIFT)
+
+    def test_low_areas_are_disjoint_and_below_xnu(self) -> None:
+        b = self.b
+        b.check_static_layout()
+        self.assertGreaterEqual(b.FDT_PA, 0x200000)  # mainline U-Boot DRAM start: BL31 and SCMI below
+        self.assertLessEqual(b.FDT_PA + b.FDT_MAX, b.SCRATCH_PA)  # stage 1 records an FDT only below scratch
+        self.assertLessEqual(b.EL2_STACK_TOP, b.EL2_PA)
+        for name, value in (("MLOG_PA", 0x03C00000), ("PANIC_PA", 0x00800000), ("MLOG_PA", b.SCRATCH_PA - 0x1000)):
+            with self.subTest(name=name, value=value), unittest.mock.patch.object(b, name, value):
+                with self.assertRaises(ValueError):
+                    b.check_static_layout()
+
+    def test_load_window_is_above_every_destination(self) -> None:
+        b = self.b
+        top_kd = (b.BA_PA + 0x10000 + 0x3fffff) & ~0x3fffff
+        self.assertGreaterEqual(b.ROCK3A_LOAD_PA, top_kd)
+        self.assertGreaterEqual(b.ROCK3A_LOAD_LIMIT - b.ROCK3A_LOAD_PA, 96 * 1024 * 1024)
+        self.assertTrue(b.PHYS_BASE <= b.ROCK3A_LOAD_PA and b.ROCK3A_LOAD_LIMIT <= b.FB_PA)
+
+    def test_c_and_kext_constants_match(self) -> None:
+        b = self.b
+        layout = _c_defines(XLATE / "rock3a_layout.h")
+        self.assertEqual(layout, {"ROCK3A_EL2_STACK_TOP": b.EL2_STACK_TOP, "ROCK3A_PHYS_BASE": b.PHYS_BASE,
+                                  "ROCK3A_KC_PA": b.KC_PA, "ROCK3A_BOOT_ARGS_PA": b.BA_PA,
+                                  "ROCK3A_RAMDISK_PA": b.RD_PA, "ROCK3A_FB_PA": b.FB_PA})
+        self.assertEqual(_c_defines(XLATE / "rock3a_mlog.h")["MLOG_XNU_CLEAN_PA"], b.KC_PA)
+        vo = (REPO_ROOT / "malum-kext/rock3a/rk3568_vo_soc.hpp").read_text()
+        self.assertIn(f"kFramebuffer = {b.FB_PA:#x}u", vo)
+        self.assertIn(f"kXnuDramBase = {b.PHYS_BASE:#010x}u", vo)
+        boot = (REPO_ROOT / "config/rock3a-boot.cmd").read_text()
+        self.assertIn(f"setenv malum_fdt {b.FDT_PA:#x}", boot)
+        self.assertIn(f"{b.PANIC_PA:#x} /R3LOG/PANIC.BIN {b.PANIC_SIZE:x}", boot)
+
+
 class TestRock3aFramebuffer(unittest.TestCase):
     def test_graphics_console_and_early_clear(self):
         # v_display 1: XNU's graphics console, under the kext's boot logo; 0 only for --rock3a-verbose.
@@ -360,15 +428,15 @@ class TestRock3aFramebuffer(unittest.TestCase):
         with self.assertRaises(ValueError):
             board_rock3a.boot_video(0xef400000)
         asm = board_rock3a.stage1_clear_scratch_asm()
-        for boundary in (0x40000000, 0x40020000, 0xef800000, 0xf0000000):
+        for boundary in (0x02000000, 0x02020000, 0xef800000, 0xf0000000):
             self.assertIn(f"={boundary:#x}", asm)
         self.assertEqual(asm.count("dc      cvac"), 2)
         self.assertNotIn("x17", asm)  # firmware DTB pointer survives the clear
 
     def test_framebuffer_reserve_holds_1080p_at_top_of_xnu_memory(self) -> None:
-        pack = _load("malum_pack_rock3a_fb", XLATE / "malum_pack.py")
         self.assertGreaterEqual(board_rock3a.FB_RESERVE, board_rock3a.FB_STRIDE * board_rock3a.FB_HEIGHT)
-        self.assertEqual(pack.PHYS_BASE + board_rock3a.mem_size(pack.PHYS_BASE) - board_rock3a.FB_RESERVE,
+        b = board_rock3a
+        self.assertEqual(b.PHYS_BASE + b.mem_size(b.PHYS_BASE) - b.FB_RESERVE,
                          board_rock3a.FB_PA)
         self.assertEqual(board_rock3a.FB_PA % 0x200000, 0)
 
@@ -408,11 +476,13 @@ class TestRock3aCrossBuilds(unittest.TestCase):
             linker = ["-fuse-ld=lld"] if CROSS_CC[0] == "clang" else []
             subprocess.run([*CROSS_CC, *linker, "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror",
                             "-mcpu=cortex-a55", "-DTARGET_ROCK3A", *el2_defines(), "-Wl,--build-id=none",
-                            "-Wl,-T," + str(XLATE / "malum_el2.ld"), str(XLATE / "malum_el2.S"),
+                            "-Wl,-T," + str(XLATE / "malum_el2.ld"),
+                            f"-Wl,--defsym=MALUM_EL2_BASE={board_rock3a.EL2_PA:#x}", str(XLATE / "malum_el2.S"),
                             str(XLATE / "malum_el2.c"), "-o", str(elf)], check=True)
 
             data = elf.read_bytes()
             self.assertEqual(data[:6], b"\x7fELF\x02\x01")
+            self.assertEqual(struct.unpack_from("<Q", data, 24)[0], board_rock3a.EL2_PA)  # e_entry: linked there
             phoff, = struct.unpack_from("<Q", data, 32)
             entsize, count = struct.unpack_from("<HH", data, 54)
             loads = [struct.unpack_from("<II", data, phoff + i * entsize) for i in range(count)]

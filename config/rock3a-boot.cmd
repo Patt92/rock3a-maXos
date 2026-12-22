@@ -14,8 +14,9 @@ setenv r3src ${r3dev}:${r3part}
 setenv r3buf 0x09000000
 # booti is told this address explicitly, so U-Boot's own fdt_addr_r cannot move it.
 setenv malum_addr 0x10080000
-# Stage 1 records the firmware FDT only when it ends below 0x40000000 (its scratch area).
-setenv malum_fdt 0x0a000000
+# Below XNU's RAM, which starts at 0x02f04000: the kext reads this FDT after XNU is up. Stage 1
+# records it only when it ends below 0x02000000 (its scratch area). board_rock3a.py FDT_PA.
+setenv malum_fdt 0x1000000
 echo R3: Project Malum boot.scr started
 # Optional FAT checkpoints in /R3LOG, a directory the Mac tool creates empty before each run. U-Boot
 # does not extend the root directory, so a nearly full root made later writes fail; a fresh
@@ -41,14 +42,14 @@ if test "${r3log}" = "yes"; then
     if load nvme ${r3src} ${r3chk} /R3LOG/U4BOOTI.TXT; then
         echo R3: restart after Malum, saving the RAM boot log
         fatwrite nvme ${r3src} ${r3buf} /R3LOG/U6REBOOT.TXT 20
-        if itest.l *0x30000010 -eq 0x4d4c4f47; then
-            if itest.l *0x30000014 -eq 0xb2b3b0b8; then fatwrite nvme ${r3src} ${r3buf} /R3LOG/U7RAMOK.TXT 20; fi
+        if itest.l *0x1800010 -eq 0x4d4c4f47; then
+            if itest.l *0x1800014 -eq 0xb2b3b0b8; then fatwrite nvme ${r3src} ${r3buf} /R3LOG/U7RAMOK.TXT 20; fi
         fi
-        fatwrite nvme ${r3src} 0x48300000 /R3LOG/PANIC.BIN 20000 || fatwrite nvme ${r3src} ${r3buf} /R3LOG/E0PANIC.TXT 20
+        fatwrite nvme ${r3src} 0x8300000 /R3LOG/PANIC.BIN 20000 || fatwrite nvme ${r3src} ${r3buf} /R3LOG/E0PANIC.TXT 20
         fatwrite nvme ${r3src} @MSGBUF_PA@ /R3LOG/MSGBUF.BIN @MSGBUF_HEX@ || fatwrite nvme ${r3src} ${r3buf} /R3LOG/E1MSGBUF.TXT 20
         fatwrite nvme ${r3src} @MSGHDR_PA@ /R3LOG/MSGHDR.BIN 2000 || fatwrite nvme ${r3src} ${r3buf} /R3LOG/E2MSGHDR.TXT 20
-        fatwrite nvme ${r3src} 0x30000000 /R3LOG/MLOG.BIN 41000 || fatwrite nvme ${r3src} ${r3buf} /R3LOG/E3MLOG.TXT 20
-        mw.l 0x30000010 0 2
+        fatwrite nvme ${r3src} 0x1800000 /R3LOG/MLOG.BIN 41000 || fatwrite nvme ${r3src} ${r3buf} /R3LOG/E3MLOG.TXT 20
+        mw.l 0x1800010 0 2
         echo R3: log saved, the board switches off in 20 seconds
         sleep 20
         poweroff
@@ -93,9 +94,9 @@ fdt resize 65536 || exit 1
 if test "${r3log}" = "yes"; then fatwrite nvme ${r3src} ${r3buf} /R3LOG/U4BOOTI.TXT 20 || setenv r3log no; fi
 if test "${r3log}" = "yes"; then
     # Fresh RAM log plus stamp; booti cleans the data cache before stage 1 starts.
-    mw.l 0x30000000 0 10400
-    mw.l 0x30000010 0x4d4c4f47
-    mw.l 0x30000014 0xb2b3b0b8
+    mw.l 0x1800000 0 10400
+    mw.l 0x1800010 0x4d4c4f47
+    mw.l 0x1800014 0xb2b3b0b8
     # snps,dw-wdt at 0xfe600000: longest timeout, interrupt on the first and reset on the second
     # expiry. Nothing in Malum feeds it, so the board resets about 3 minutes from here (24 MHz).
     mw.l 0xfe600004 0xff

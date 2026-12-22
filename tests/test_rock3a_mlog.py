@@ -16,9 +16,10 @@ import rock3a_boot_files as bf  # noqa: E402
 LOGFIX = runpy.run_path(str(ROOT / "scripts/rock3a-logfix.py"))
 READER = runpy.run_path(str(ROOT / "scripts/rock3a-mlog-read.py"))
 
-MSGBUF = {"struct_pa": 0x46B86FF8, "struct_va": 0xFFFFFE000AB86FF8, "buf_pa": 0x46C0942C,
-          "buf_va": 0xFFFFFE000AC0942C, "size": 0x20000, "hdr_dump_pa": 0x46B86000, "hdr_dump_len": 0x2000,
-          "buf_dump_pa": 0x46C09000, "buf_dump_len": 0x21000}
+# The 27.2.1 message buffer after the 1 GiB layout shift: PAs moved down, VAs unchanged.
+MSGBUF = {"struct_pa": 0x06B86FF8, "struct_va": 0xFFFFFE000AB86FF8, "buf_pa": 0x06C0942C,
+          "buf_va": 0xFFFFFE000AC0942C, "size": 0x20000, "hdr_dump_pa": 0x06B86000, "hdr_dump_len": 0x2000,
+          "buf_dump_pa": 0x06C09000, "buf_dump_len": 0x21000}
 
 # Bash stand-ins for the U-Boot commands the script uses. Memory is a sparse word map.
 STUBS = r'''
@@ -64,7 +65,7 @@ def run(token: bytes, preset: str = "", ccvr: int = 0x7E91C9FF, nooff: str = "",
     return r.stdout.splitlines()
 
 
-STAMP = "0x30000010=0x4d4c4f47 0x30000014=0xb2b3b0b8"
+STAMP = "0x1800010=0x4d4c4f47 0x1800014=0xb2b3b0b8"
 
 
 AFTER = "U4BOOTI.TXT"  # Malum ran in this run: the next start saves the log
@@ -78,7 +79,7 @@ class TestBootScriptPaths(unittest.TestCase):
         tail = out[out.index("write U4BOOTI.TXT 0x09000000 20"):]
         self.assertEqual(tail, [
             "write U4BOOTI.TXT 0x09000000 20",
-            "mw 0x30000000 0 10400", "mw 0x30000010 0x4d4c4f47 1", "mw 0x30000014 0xb2b3b0b8 1",
+            "mw 0x1800000 0 10400", "mw 0x1800010 0x4d4c4f47 1", "mw 0x1800014 0xb2b3b0b8 1",
             "mw 0xfe600004 0xff 1", "mw 0xfe600000 0x3 1", "mw 0xfe60000c 0x76 1", "sleep 1",
             "write U0WDT24.TXT 0x09000000 20", "R3: entering Project Malum", "handoff",
             "write U5RETURN.TXT 0x09000000 20", "R3: booti returned to the script"])
@@ -87,10 +88,10 @@ class TestBootScriptPaths(unittest.TestCase):
         out = run(LOGFIX["NEW"], STAMP, files=AFTER)
         writes = [x for x in out if x.startswith("write ")]
         self.assertEqual(writes, ["write U1START.TXT 0x09000000 20", "write U6REBOOT.TXT 0x09000000 20",
-                                  "write U7RAMOK.TXT 0x09000000 20", "write PANIC.BIN 0x48300000 20000",
-                                  "write MSGBUF.BIN 0x46c09000 21000", "write MSGHDR.BIN 0x46b86000 2000",
-                                  "write MLOG.BIN 0x30000000 41000"])
-        self.assertIn("mw 0x30000010 0 2", out)
+                                  "write U7RAMOK.TXT 0x09000000 20", "write PANIC.BIN 0x8300000 20000",
+                                  "write MSGBUF.BIN 0x6c09000 21000", "write MSGHDR.BIN 0x6b86000 2000",
+                                  "write MLOG.BIN 0x1800000 41000"])
+        self.assertIn("mw 0x1800010 0 2", out)
         # The NVMe driver sends no Flush: the wait must sit between the last write and poweroff.
         self.assertEqual(out[-2:], ["sleep 20", "poweroff"])
         self.assertNotIn("handoff", out)
@@ -98,16 +99,16 @@ class TestBootScriptPaths(unittest.TestCase):
     def test_failed_save_leaves_a_marker_and_continues(self):
         out = run(LOGFIX["NEW"], STAMP, files=AFTER, readonly="PANIC.BIN MSGBUF.BIN MLOG.BIN")
         writes = [x for x in out if x.startswith("write ")]
-        self.assertEqual(writes[3:], ["write PANIC.BIN 0x48300000 20000", "write E0PANIC.TXT 0x09000000 20",
-                                      "write MSGBUF.BIN 0x46c09000 21000", "write E1MSGBUF.TXT 0x09000000 20",
-                                      "write MSGHDR.BIN 0x46b86000 2000", "write MLOG.BIN 0x30000000 41000",
+        self.assertEqual(writes[3:], ["write PANIC.BIN 0x8300000 20000", "write E0PANIC.TXT 0x09000000 20",
+                                      "write MSGBUF.BIN 0x6c09000 21000", "write E1MSGBUF.TXT 0x09000000 20",
+                                      "write MSGHDR.BIN 0x6b86000 2000", "write MLOG.BIN 0x1800000 41000",
                                       "write E3MLOG.TXT 0x09000000 20"])
         self.assertEqual(out[-1], "poweroff")
 
     def test_restart_after_malum_without_stamp_still_saves(self):
         out = run(LOGFIX["NEW"], files=AFTER)
         self.assertNotIn("write U7RAMOK.TXT 0x09000000 20", out)
-        self.assertIn("write MLOG.BIN 0x30000000 41000", out)
+        self.assertIn("write MLOG.BIN 0x1800000 41000", out)
         self.assertEqual(out[-1], "poweroff")
 
     def test_restart_without_poweroff_idles(self):
@@ -154,8 +155,12 @@ class TestLayout(unittest.TestCase):
     def test_log_is_outside_everything_else(self):
         b = board_rock3a
         self.assertLessEqual(b.MLOG_PA + b.MLOG_SIZE, b.SCRATCH_PA)
-        # boot.scr: r3buf 0x09000000, FDT 0x0a000000 (+64 KiB), image from 0x10080000 below 0x30000000.
-        self.assertGreaterEqual(b.MLOG_PA, 0x10080000 + 96 * 1024 * 1024)
+        # Above the firmware FDT (boot.scr malum_fdt, at most FDT_MAX), outside XNU RAM and outside
+        # everything SPL, U-Boot and the save phase write before MLOG.BIN is saved.
+        self.assertGreaterEqual(b.MLOG_PA, b.FDT_PA + b.FDT_MAX)
+        self.assertLessEqual(b.MLOG_PA + b.MLOG_SIZE, b.PHYS_BASE)
+        self.assertTrue(b.outside_uboot_reset_ram(b.MLOG_PA, b.MLOG_PA + b.MLOG_SIZE))
+        self.assertTrue(b.outside_uboot_reset_ram(b.PANIC_PA, b.PANIC_PA + b.PANIC_SIZE))
         text = (ROOT / "config/rock3a-boot.cmd").read_text()
         self.assertIn(f"mw.l {b.MLOG_PA:#x} 0 {b.MLOG_SIZE // 4:x}", text)
         self.assertIn(f"{b.MLOG_PA:#x} /R3LOG/MLOG.BIN {b.MLOG_SIZE:x}", text)
@@ -203,9 +208,9 @@ class TestMsgbufLocate(unittest.TestCase):
             bf.render(bf.TEMPLATE.read_text() + "@X@", "k.img", 1, 1, MSGBUF)
         with self.assertRaises(ValueError):
             bf.render(bf.TEMPLATE.read_text(), "dir/k.img", 1, 1, MSGBUF)
-        low = dict(MSGBUF, buf_dump_pa=0x30000000)
-        with self.assertRaises(ValueError):
-            bf.render(bf.TEMPLATE.read_text(), "k.img", 1, 1, low)
+        for bad in (0x01800000, 0x03C00000):  # below XNU RAM; SPL/U-Boot stack on restart
+            with self.subTest(buf_dump_pa=bad), self.assertRaises(ValueError):
+                bf.render(bf.TEMPLATE.read_text(), "k.img", 1, 1, dict(MSGBUF, buf_dump_pa=bad))
 
 
 def make_mlog(cpu_text: dict[int, bytes], traps: dict[int, tuple] | None = None, wrap: int = 0) -> bytes:

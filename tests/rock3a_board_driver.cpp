@@ -46,9 +46,10 @@ bool cpu_state() {
         if (!rock3a_secondary_target(i << 8)) return false;
     for (unsigned mode = 0; mode < 4; ++mode)
         if (rock3a_icc_ctlr(0x1480u | mode) != 0x1480u) return false;
-    return rock3a_handoff_range(0x42f04000, 512) && rock3a_handoff_range(0xef7ff000, 4096) &&
-           !rock3a_handoff_range(0xef7ff008, 4096) && !rock3a_handoff_range(0x42f04001, 512) &&
-           !rock3a_handoff_range(0xfe660000, 512) && !rock3a_handoff_range(0x40080000, 512) &&
+    return rock3a_handoff_range(0x02f04000, 512) && rock3a_handoff_range(0xef7ff000, 4096) &&
+           !rock3a_handoff_range(0xef7ff008, 4096) && !rock3a_handoff_range(0x02f04001, 512) &&
+           !rock3a_handoff_range(0x02f03ff8, 8) && rock3a_handoff_range(0x42f04000, 512) &&
+           !rock3a_handoff_range(0xfe660000, 512) && !rock3a_handoff_range(0x02080000, 512) &&
            !rock3a_handoff_range(~7ULL, 512);
 }
 

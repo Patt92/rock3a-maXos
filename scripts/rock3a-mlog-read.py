@@ -17,7 +17,7 @@ from pathlib import Path
 
 # Must match malum-xlate/rock3a_mlog.h and board_rock3a.py (tests/test_rock3a_mlog.py checks it).
 DEFAULT_LAYOUT = {
-    "mlog": {"pa": 0x30000000, "size": 0x41000, "magic": 0x31524448474F4C4D, "cpu_off": 0x40, "cpu_stride": 0x40,
+    "mlog": {"pa": 0x01800000, "size": 0x41000, "magic": 0x31524448474F4C4D, "cpu_off": 0x40, "cpu_stride": 0x40,
              "ring_off": 0x1000, "ring_size": 0x10000, "uboot_stamp": [0x4D4C4F47, 0xB2B3B0B8], "cpus": 4},
 }
 TICKS = 24_000_000
@@ -26,7 +26,9 @@ MSG_MAGIC = 0x063061
 
 def load_layout(path: Path) -> dict:
     lay = json.loads(path.read_text())
-    if lay.get("mlog") != DEFAULT_LAYOUT["mlog"]:
+    # The RAM address moved (0x30000000 before the 1 GiB layout shift); the file format did not.
+    fmt = {k: v for k, v in DEFAULT_LAYOUT["mlog"].items() if k != "pa"}
+    if not isinstance(lay.get("mlog"), dict) or {k: v for k, v in lay["mlog"].items() if k != "pa"} != fmt:
         raise ValueError("MLOGLAYOUT.JSON belongs to a different log format")
     return lay
 

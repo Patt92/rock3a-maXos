@@ -67,9 +67,9 @@ with synthetic KPIs and `-Werror` in temporary directories. It never writes a de
 
 ## Hardware
 
-- ROCK 3A with **4 GB or 8 GB** RAM. XNU gets one contiguous range, `[0x42F04000, 0xEF800000)`
-  (about 2.7 GiB), because RK3568 maps MMIO at `0xF0000000..0xFFFFFFFF`. RAM above 4 GiB is unused.
-  The top 8 MiB below the hole are reserved for scanout. **Do not try on a 2 GB board**: this fixed
+- ROCK 3A with **4 GB or 8 GB** RAM. XNU gets one contiguous range, `[0x02F04000, 0xEF800000)`
+  (about 3.70 GiB), because RK3568 maps MMIO at `0xF0000000..0xFFFFFFFF`. RAM above 4 GiB is unused.
+  The top 8 MiB below the hole are reserved for scanout. See [Physical memory layout](#physical-memory-layout). **Do not try on a 2 GB board**: this fixed
   layout would address absent memory. Verify actual RAM and reserved regions in U-Boot before testing.
 - An NVMe SSD in the M.2 M-key slot (PCIe 3.0 x2).
 - U-Boot (mainline, `rock-3a-rk3568_defconfig`, with TF-A BL31) on microSD, eMMC or SPI flash, with
@@ -143,8 +143,8 @@ The result used here is `build/rock3a-boot-v2/` and holds flat files only, becau
 | `rk3568-rock-3a.dtb` | Armbian 26.11.3 ROCK 3A DTB, 125,536 bytes, the tree the running Debian 6.18.65 kernel used |
 | `R3ID.TXT`, `INFO.TXT`, `SHA256SUMS` | 32-byte token (hex `20`) for optional U-Boot checkpoints, notes, digests |
 
-`boot.scr` loads the image at `0x10080000` and the firmware DTB at `0x0A000000` (stage 1 only
-records an FDT that ends below `0x40000000`), sets `root=PARTUUID=` from partition 2 and calls
+`boot.scr` loads the image at `0x10080000` and the firmware DTB at `0x01000000` (stage 1 only
+records an FDT that ends below `0x02000000`), sets `root=PARTUUID=` from partition 2 and calls
 `booti` with an explicit FDT. The image header keeps U-Boot's `booti` from relocating it.
 
 `build/rock3a-boot-v2/` predates the boot logo and still requests the text console. Current packs
@@ -292,15 +292,51 @@ MALUM_WORK_DIR=build/work-rock3a-logo/pack python3 malum-xlate/malum_pack.py --b
 Not verified on hardware: whether HDMI shows the logo, XNU's graphics console behaviour on this
 board, and how long the Device-memory writes take.
 
+## Physical memory layout
+
+`board_rock3a.py` is authoritative; `rock3a_layout.h`, `rock3a_mlog.h`, `config/rock3a-boot.cmd` and the
+kext's `kXnuDramBase` follow it (`tests/test_rock3a.py` checks them). XNU addresses kernel memory as
+`VIRT_BASE + (PA - PHYS_BASE)`. The ROCK 3A moves `PHYS_BASE` and every kernel-side address of the Pi 5
+layout down by 1 GiB and keeps `VIRT_BASE = 0xfffffe0006F04000`, so no translated kernel address changes.
+1 GiB is a multiple of the 32 MiB L2 block, so VA and PA stay congruent for block mappings.
+
+| Range | Use |
+|---|---|
+| `0x00000000..0x00200000` | TF-A BL31 (`0x40000..`, rkbin v1.44) and SCMI shmem (`0x10f000`); mainline U-Boot starts DRAM at 2 MiB. No OP-TEE. |
+| `0x01000000` (≤ 1 MiB) | Firmware FDT (`malum_fdt`), read by the kext after XNU is up |
+| `0x01800000..0x01841000` | RAM boot log (MLOG) |
+| `0x02000000..0x02020000` | Scratch: `pl031-rtc` and MSI-frame stand-ins (`/arm-io` `ranges` start here) |
+| `0x0206f000..0x0207f000` | EL2 stacks, 16 KiB per CPU |
+| `0x02080000` | EL2 stub (linked there through `--defsym=MALUM_EL2_BASE`) |
+| `0x02F04000` | `PHYS_BASE`, TrustCache; XNU RAM starts here |
+| `0x03004000` | Kernelcache (VA `0xfffffe0007004000`) |
+| `0x08200000`, `0x08280000` | DeviceTree, boot_args |
+| `0x08300000..0x08320000` | Panic region (`/pram`), below topOfKernelData |
+| `0x10080000` | Packed image from U-Boot; stage 1 copies downwards, XNU reuses it |
+| `0xEF800000..0xF0000000` | Scanout (8 MiB), outside XNU RAM |
+
+Before the shift (up to 2026-12-22) XNU had `[0x42F04000, 0xEF800000)`, 2.70 GiB, and the old
+addresses (EL2 `0x40080000`, MLOG `0x30000000`, FDT `0x0a000000`) appear in the run notes below.
+A logged run saves MLOG, the panic region and XNU's message buffer after a warm reset, so they must
+avoid what SPL and U-Boot write on restart (`board_rock3a.UBOOT_RESET_RAM`: their FIT staging,
+text, script address, stacks, malloc and BSS).
+
+On hardware (27.3, 2026-12-22): `hw.memsize` 3 968 843 776 (3.70 GB) instead of 2 895 101 952, firmware
+FDT found at `0x01000000`, Ethernet, NVMe root and WindowServer up. The first run (RAM1) lost the SSD after
+about 20 minutes (`apfs_vnop_read` error 22, NVMe offline; the driver messages had rolled out of the
+buffer). The one-shot A/B rerun (RAM1AB, below) ran 15 minutes, 11 of them under a `tar` read load, with no
+NVMe error before the watchdog brought the old kernel back. The cause of the first failure is open, so
+treat the layout as experimental until a longer run passes.
+
 ## Boot contract
 
 1. U-Boot must discover the SSD before it can read `boot.scr` from it. The base script loads
-   `malum_rock3a.img` at `0x10080000` and copies its control DT to `0x0a000000`. The alternative
+   `malum_rock3a.img` at `0x10080000` and copies its control DT to `0x01000000`. The alternative
    Armbian profile loads the external DTB there instead (Fix 1 uses `R3FIX1.IMG` at the same image
    address). Both use `fdt_high=0xffffffffffffffff` and `booti` with x0 = FDT, entering at EL2.
 2. Stage 1 logs on UART2, zeroes the RTC/MSI scratch and reserved scanout regions, copies the
-   EL2 stub, TrustCache, DeviceTree, boot_args and kernelcache to the Pi 5 layout, records the FDT in
-   `/chosen/firmware-fdt` (only if it ends below `0x40000000`) and jumps to EL2 at `0x40080000`.
+   EL2 stub, TrustCache, DeviceTree, boot_args and kernelcache to the ROCK 3A layout, records the FDT in
+   `/chosen/firmware-fdt` (only if it ends below `0x02000000`) and jumps to EL2 at `0x02080000`.
 3. EL2 checks `CNTFRQ_EL0 == 24 MHz`, sets `VMPIDR_EL2 = 0x80000000 | core << 8` (the Apple DeviceTree
    `cpuN/reg` is patched to `core << 8`, so AppleARMGICv3 targets SGIs and finds redistributors by the real
    A55 affinity) and enters XNU at EL1. Secondary cores start through PSCI `CPU_ON` to BL31.
@@ -312,12 +348,52 @@ board, and how long the Device-memory writes take.
    LTSSM link-up bits, programs the root port's bus numbers and MEM window and two outbound iATU regions
    (CFG0 at `0xF0000000`, MEM at `0xF0200000`), assigns the SSD's BAR0 and publishes it as the startup disk.
 
+## Risky boot changes: one-shot A/B boot
+
+Use this for any BOOT change that may hang the board or lose the SSD later in the run (memory layout,
+NVMe/PCIe, EL2, early kext code). A kernel that fails after userspace is up can leave no working tool
+on the board (2026-12-22: RAM1 lost the NVMe after about 20 minutes; `dd`, `reboot` and `diskutil`
+could no longer load), and then only a rescue from the Mac helps. The A/B boot avoids that:
+
+- **BOOT keeps the known-good set.** `rock-boot.img` and its DTB stay the default. The candidate
+  goes next to it as `RAMTEST.IMG` with an armed marker `RAMTEST.TXT` (32 bytes).
+- **The marker is consumed before the test boots.** `boot.scr` boots the candidate only if the
+  marker is 32 bytes, it could `fatwrite` the marker to 16 bytes and reading it back gives 16. Any
+  later reset (hang, watchdog, power cut) therefore starts the known-good kernel. At most one test
+  boot per armed marker.
+- **Every other case is the normal boot:** marker missing or consumed, write failed or did not
+  stick, candidate missing or of the wrong size. Per-kernel settings that differ (here `malum_fdt`,
+  `0x01000000` vs `0x0a000000`) are chosen in the same branch as the kernel.
+- **Watchdog only on the test path.** `boot.scr` arms the `snps,dw-wdt` (`0xFE600000`, TOP 15,
+  interrupt then reset, about 3 minutes); the candidate is built with `rock3a_wdt_keep_min=N`, so the
+  kext feeds it for N minutes without touching the disk. A hang or a dead SSD resets the board within
+  N + 3 minutes, and it comes back on the known-good kernel by itself.
+- **Simulate the script before writing it.** Bash stand-ins for `load`, `fatwrite`, `setenv`,
+  `booti` and `mw.l` run the rendered `boot.cmd` for each case above (7 cases for RAM1AB). The real
+  boot then only has to confirm what the simulation showed.
+- **Write and observe from the host.** Write BOOT only if its SHA-256 is the expected known-good
+  image, read it back, reboot. Identify the running kernel by a value that differs between the two
+  (`hw.memsize` for the RAM test), copy `dmesg` every 5 seconds to the host (the board's ring buffer
+  rolls over and may be unreadable after a failure), and start a load phase (a `tar` read over
+  `/System/Library/Frameworks` and `/usr/share`) after a quiet phase, so spontaneous and load-triggered
+  failures can be told apart.
+- **Keep a rescue package anyway** for a broken known-good path; it must accept the A/B BOOT as a
+  known state. After the test the A/B BOOT can stay: with the marker consumed it boots exactly like
+  the known-good set.
+
+RAM1AB used it: 15 minutes on the candidate, automatic return, no Mac rescue.
+
+Costs: one extra reboot, about N + 5 minutes of board time, and the SSD's BOOT partition must have
+room for a second kernel (about 80 MiB). The reference set for RAM1AB (rendered `boot.cmd`,
+simulation, host monitor) was built in `build/rock3a-ram1ab/` (`boot.cmd.rendered`, `sim.sh`,
+`run.sh`; local, not in Git).
+
 ## RAM boot log (no UART)
 
 With the 32-byte `R3ID.TXT` token, `config/rock3a-malum.cmd` keeps a boot log in RAM and gets it
 back after a reset, without a serial cable (`malum-xlate/rock3a_mlog.h`):
 
-- Before `booti` U-Boot clears `0x30000000..0x30041000`, writes a stamp at `+0x10` and arms the
+- Before `booti` U-Boot clears `0x01800000..0x01841000`, writes a stamp at `+0x10` and arms the
   `snps,dw-wdt` at `0xFE600000` (TOP 15, interrupt first, reset on the second expiry: about
   3 minutes at 24 MHz). `U0WDT24.TXT`, `U0WDTFST.TXT` or `U0WDTOFF.TXT` record whether the counter
   moved one second later. The diagnostic kext feeds it every 30 s for five minutes by default;
@@ -347,13 +423,13 @@ back after a reset, without a serial cable (`malum-xlate/rock3a_mlog.h`):
   panicked; the panic text itself was still in the cache when the watchdog reset the board.
 - With `debug=0x14e`, DB_NMI makes arm64 XNU spin for a debugger after a panic. ROCK 3A builds
   use `debug=0x14a`, so a panic restarts through the patched `halt_all_cpus` (PSCI via EL2).
-  Before a logged reset EL2 cleans `0x43004000` up to the boot_args page to PoC.
+  Before a logged reset EL2 cleans the kernelcache (`0x03004000`) up to the boot_args page to PoC.
 - Run 4 (2026-12-20): the msgbuf is complete. `cpu_start()` runs for CPUs 0, 1 and 2, then
   `DebuggerXCallEnter: cpu_signal failed` (ret 5), `ApplePSCI` reports the unhandled
   `PE_halt_restart` type 7 (`kPEPanicBegin`) and then `system reset`: a panic, which now restarts.
   Its text was not recorded, because arm64 XNU has no static panic buffer.
 - Panic region: `board_rock3a.patch_devicetree` sets the stock empty `/pram` `reg` to
-  `0x48300000`/`0x20000` and `/chosen` `embedded-panic-log-size`. U-Boot saves it as `PANIC.BIN`
+  `0x08300000`/`0x20000` (`0x48300000` before the layout shift) and `/chosen` `embedded-panic-log-size`. U-Boot saves it as `PANIC.BIN`
   and the reader decodes `struct embedded_panic_header` ("FUNK") into `PANIC.TXT`.
 - Run 5 (2026-12-20) had the region at `0x30100000` and stopped at XNU 7.94 s, before the
   `pe_fiq_init` crumb. `pe_arm_init_debug` maps `/pram` with `io_map(VM_WIMG_WCOMB)`;
@@ -1156,7 +1232,7 @@ Linux host tests cover simulated setup, interruption and rollback, not a physica
 ```text
 [ROCK3A-M27] Stage-1 Relocator Online on RK3568!
 [ROCK3A-M27] Firmware FDT recorded in /chosen/firmware-fdt
-[ROCK3A-M27] Flushing caches & jumping to Pure-EL1 EL2 Stub @ 0x40080000...
+[ROCK3A-M27] Flushing caches & jumping to Pure-EL1 EL2 Stub @ 0x2080000...
 [ROCK3A-M27-EL2] MIDR=... MMFR0=... CNTFRQ=0x00000000016e3600
 [BREADCRUMB] id=0x0000000000006510 ...      # GICv3 Group 1 setup on a core (one per core)
 [EL2 SMP] PSCI_CPU_ON cpu=0x0000000000000001 ...
@@ -1954,7 +2030,7 @@ Assumptions made before the first boot, and what the boots since 2026-12-20 (26B
 | BL31 leaves the redistributors awake and Group 1 Non-secure enabled, and its PSCI accepts `core << 8` targets. | Holds: all 4 CPUs come up (after the reset-vector fix of run 6, `and x0, x15, #0xff00`). |
 | AppleARMGICv3 works with a 4-frame redistributor region on the GIC-600. | Holds for timers and SGIs. Device interrupts are not used: every driver polls. |
 | The `pl031-rtc` and MSI-frame stand-ins are enough for `bsd_init` and AppleARMGICv3. | Holds: userspace starts; the HYM8563 registers later (`rtc+`). |
-| RK3568 PCIe DMA reaches all of `[0x42F04000, 0xEF800000)` with identity addresses. | No failure seen, but not tested across the whole range. |
+| RK3568 PCIe DMA reaches all of `[0x02F04000, 0xEF800000)` with identity addresses. | No failure seen, but not tested across the whole range. |
 | The userspace shim covers the Cortex-A55 instructions (the Pi 5 work was done on A76). | WindowServer, loginwindow, SecurityAgent and the login run; no fault has been traced to it. Not a complete coverage proof. |
 
 Still not tried on hardware: 8 GB boards, other U-Boot builds, long-term stability
