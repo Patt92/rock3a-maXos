@@ -7,9 +7,11 @@ process (`malum-metal/rock3a/cpu/`) and an optional Mali-G52 render path for Win
 
 | macOS | Build | Role |
 |---|---|---|
-| 27.3.1 | 26C91 | Base, default for new images |
-| 27.3 | 26C62 | Validated on the board; same kernel as 27.3.1 |
+| 27.3.1 | 26C91 | Base, default for new images; validated on the board (2026-12-22) |
+| 27.3 | 26C62 | Supported; same kernel as 27.3.1 |
 | 27.2.1 | 26B131 | Supported |
+
+Supported releases have been validated on the board; the base is the release the current work is checked on.
 
 [Setup, image build and logs](ROCK3A-INSTALL.md) · `./rock3a-image configure` → `./rock3a-image check`.
 Build on an Apple-silicon Mac; Linux builds the kernel/BOOT half only (needs liblzfse for a fresh IPSW).
