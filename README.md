@@ -7,8 +7,8 @@ process (`malum-metal/rock3a/cpu/`) and an optional Mali-G52 render path for Win
 
 | macOS | Build | Role |
 |---|---|---|
-| 27.3.1 | 26C91 | Base, default for new images; validated on the board (2026-12-22) |
-| 27.3 | 26C62 | Supported; same kernel as 27.3.1 |
+| 27.3.1 | 26C91 | Base, default for new images; validated on the board (2026-12-22); still runs 27.3's XNU (same build, only LC_UUID and kext hashes differ) |
+| 27.3 | 26C62 | Supported |
 | 27.2.1 | 26B131 | Supported |
 
 Supported releases have been validated on the board; the base is the release the current work is checked on.
@@ -38,7 +38,7 @@ Host checks: `bash scripts/check-rock3a.sh` (no Apple files, no board, no sudo).
 On the board (first verified on macOS 27.2.1, see the [status table](docs/ROCK3A.md#status-2026-12-21)): boot from NVMe,
 Ethernet with SSH, HDMI 1080p at 60 Hz or 50 Hz (`rock3a_hdmi_hz=50`, for a PiKVM V3), USB keyboard and
 mouse on both USB 3 ports (the OTG port with `rock3a_usb_otg=1`), the boot logo, the login window with its
-wallpaper, and login. Not working or not checked: temperature sensor, HDMI hotplug/EDID, USB SuperSpeed,
+wallpaper, and login. Not working or not checked: temperature sensor (set-up code ready, not booted yet), HDMI hotplug/EDID, USB SuperSpeed,
 the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, a fresh installation from a built image.
 
 ### Mali-G52 GPU (experimental, optional)
