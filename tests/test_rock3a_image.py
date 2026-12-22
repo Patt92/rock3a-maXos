@@ -20,7 +20,7 @@ image = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(image)
 
 
-def fake_ipsw(path: Path, version: str = "27.3", build: str = "26C62") -> Path:
+def fake_ipsw(path: Path, version: str = "27.3.1", build: str = "26C91") -> Path:
     manifest = plistlib.dumps({"ProductVersion": version, "ProductBuildVersion": build})
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("BuildManifest.plist", manifest)
@@ -62,10 +62,10 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(defaults["log"])
         self.assertFalse(defaults["fetch_logs"])
         self.assertFalse(defaults["account"]["auto_login"])
-        # the fresh-setup template: 27.3, account user/User with the documented first-boot password, root SSH
+        # the fresh-setup template: 27.3.1, account user/User with the documented first-boot password, root SSH
         # with the committed keys, Metal with the Mali driver, 1080p50 and the OTG port as host
         self.assertEqual((defaults["os"], defaults["account"]["name"], defaults["account"]["full_name"],
-                          defaults["account"]["password"]), ("27.3", "user", "User", "Test"))
+                          defaults["account"]["password"]), ("27.3.1", "user", "User", "Test"))
         self.assertTrue(defaults["ssh"]["enabled"] and defaults["ssh"]["root"])
         self.assertEqual(defaults["ssh"]["authorized_keys"], "downloads/authorized_keys")
         self.assertTrue(defaults["graphics"]["metal"] and defaults["graphics"]["mali"])
@@ -125,11 +125,13 @@ class TestConfig(unittest.TestCase):
                     create.assert_called_once()
                     self.assertEqual(cmd[cmd.index('--account') + 1], record)
                     self.assertEqual(cmd[cmd.index('--kcpassword') + 1], kc)
+                    self.assertIn('--login-wallpaper', cmd)
                 else:
                     create.assert_not_called()
                     self.assertNotIn('--account', cmd)
                     self.assertNotIn('--kcpassword', cmd)
                     self.assertNotIn('--user-ssh-key', cmd)
+                    self.assertNotIn('--login-wallpaper', cmd)  # the account's UUID is not known yet
                 self.assertNotIn('--mali-autostart', cmd)
 
     def test_autostart_reaches_the_image_builder(self) -> None:
@@ -152,6 +154,22 @@ class TestConfig(unittest.TestCase):
                 cmd = run.call_args.args[0]
                 self.assertEqual(cmd[cmd.index('--language'):cmd.index('--language') + 2] if expected else
                                  [a for a in cmd if a == '--language'], expected)
+
+    def test_sleep_and_disabled_services_reach_the_image_builder(self) -> None:
+        cases = (({}, True, 45),
+                 ({"power": {"sleep": True}, "services": {"disabled": []}}, False, 0),
+                 ({"services": {"disabled": ["com.apple.homed", "com.apple.remindd"]}}, True, 2))
+        for override, no_sleep, count in cases:
+            cfg = image.load_config(self.write(out=str(self.dir / 'test.img'), **override))
+            with self.subTest(override=override), patch.object(sys, 'platform', 'darwin'), \
+                    patch.object(image, 'run') as run, patch.object(image, 'metal_bundle', return_value=None), \
+                    patch.object(image, 'account_record', return_value=(self.dir / 'a', None)), patch('builtins.print'):
+                image.build_image(cfg)
+                cmd = run.call_args.args[0]
+                self.assertEqual('--no-sleep' in cmd, no_sleep)
+                labels = cmd[cmd.index('--disable-services') + 1].split(',') if '--disable-services' in cmd else []
+                self.assertEqual(labels, cfg["services"]["disabled"])
+                self.assertEqual(len(labels), count)
 
     def test_default_language_is_german(self) -> None:
         self.assertEqual(image.defaults()["language"], "de-DE")
@@ -208,7 +226,7 @@ class TestBootArgs(unittest.TestCase):
         # The boot script stops without R3ID.TXT; only 32 bytes arm the RAM log (config/rock3a-boot.cmd).
         script = (ROOT / "config/rock3a-boot.cmd").read_text()
         self.assertIn('echo R3: BOOT partition not readable', script)
-        for os_name in ("27.3", "27.2.1"):
+        for os_name in ("27.3.1", "27.3", "27.2.1"):
             cfg = image.defaults()
             cfg["os"] = os_name
             self.assertNotEqual(len(image.boot_token(cfg)), 32)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Extract the vma2 (VirtualMac2,1) boot inputs from a local macOS 27.2.1 (26B131) or
-27.3 (26C62) IPSW; the build is detected from the kernelcache layout.
+27.3 (26C62) or 27.3.1 (26C91) IPSW; the build is detected from the kernelcache layout and LC_UUID.
 
 Writes the kernelcache Mach-O and DeviceTree to the downloads directory, the kernelcache again as
 WORK/vma2_raw.img (the malum_xlate.py input), and the vma2 TrustCaches to the rootfs directory.

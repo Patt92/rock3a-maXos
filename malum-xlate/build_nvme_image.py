@@ -35,6 +35,7 @@ OS_DMG, SYSTEMOS_DMG, APPOS_DMG = "141-12228-174.dmg", "141-12293-176.dmg", "141
 RELEASE_IMAGES = {
     "26B131": (OS_DMG, SYSTEMOS_DMG, APPOS_DMG),
     "26C62": ("141-78788-086.dmg", "141-78703-088.dmg", "141-78526-089.dmg"),
+    "26C91": ("141-78788-090.dmg", "141-78703-092.dmg", "141-78526-093.dmg"),
 }
 APFS_GROW_SRC = Path(__file__).with_name("apfs_grow.c")
 ISC_TYPE = "69646961-6700-11AA-AA11-00306543ECAC"
@@ -282,6 +283,76 @@ def install_mali_autostart(data: Path) -> None:
     print(f"[NVME-IMG] {MALI_AUTOSTART}: WindowServer renders on the Mali-G52 from boot", flush=True)
 
 
+def launchd_labels(directory: Path) -> set[str]:
+    """Labels of the launchd jobs in one LaunchAgents or LaunchDaemons directory."""
+    labels = set()
+    for path in sorted(directory.glob("*.plist")):
+        try:
+            label = plistlib.loads(path.read_bytes()).get("Label")
+        except (plistlib.InvalidFileException, ValueError, OSError):
+            continue
+        if isinstance(label, str):
+            labels.add(label)
+    return labels
+
+
+def disable_services(data: Path, system: Path, labels: list[str]) -> list[str]:
+    """Add the profile's services.disabled to launchd's override files: daemons in disabled.plist, per-user
+    agents in disabled.501.plist (the first account). A label this release does not ship is skipped and
+    returned; nothing on the System volume changes."""
+    known = {"disabled.plist": launchd_labels(system / "System/Library/LaunchDaemons"),
+             "disabled.501.plist": launchd_labels(system / "System/Library/LaunchAgents")}
+    for name, shipped in known.items():
+        path = data / "private/var/db/com.apple.xpc.launchd" / name
+        disabled = plistlib.loads(path.read_bytes()) if path.exists() else {}
+        disabled.update(dict.fromkeys((label for label in labels if label in shipped), True))
+        root_file(path, plistlib.dumps(disabled))
+    missing = [label for label in labels if not any(label in shipped for shipped in known.values())]
+    count = len(labels) - len(missing)
+    print(f"[NVME-IMG] {count} background services disabled" +
+          (f"; not in this release: {', '.join(missing)}" if missing else ""), flush=True)
+    return missing
+
+
+# What `pmset -a sleep 0 disksleep 0 powernap 0 displaysleep 0` writes (read back from a ROCK 3A on 27.3). The
+# board has no suspend/resume path: with the default one-minute idle sleep it froze (picture standing, network
+# and USB dead). Display sleep does not switch HDMI off here: the last frame stays on screen and looks frozen
+# until a key press wakes WindowServer (that key is swallowed).
+NO_SLEEP = {"System Sleep Timer": 0, "Disk Sleep Timer": 0, "DarkWakeBackgroundTasks": 0, "Display Sleep Timer": 0}
+
+
+def disable_sleep(data: Path) -> None:
+    path = data / "Library/Preferences/com.apple.PowerManagement.plist"
+    prefs = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    prefs.setdefault("AC Power", {}).update(NO_SLEEP)
+    root_file(path, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
+    print("[NVME-IMG] idle system, disk and display sleep and Power Nap are off", flush=True)
+
+
+def install_login_wallpaper(data: Path, system: Path, account: Path) -> None:
+    """The login window's wallpaper for the account, as the PNG SecurityAgent looks for first:
+    /var/db/Wallpapers/<GeneratedUID>/Wallpaper.png. Without it SecurityAgent decodes the 4K default HEIC in
+    software, which finishes after CoreAnimation's only full-screen pass on the ROCK 3A: the picture then shows
+    only where the login window redraws later (docs/ROCK3A.md, M10). Needs macOS's sips."""
+    source = system / "System/Library/CoreServices/DefaultDesktop.heic"
+    if source.is_symlink():  # an absolute link into the System volume
+        target = os.readlink(source)
+        source = system / target.lstrip("/") if target.startswith("/") else source.parent / target
+    if not source.is_file():
+        sys.exit(f"--login-wallpaper: no default wallpaper at {source}")
+    guid = macos_account.load_record(account)["generateduid"][0]
+    folder = data / "private/var/db/Wallpapers" / guid
+    folder.mkdir(parents=True)
+    for directory in (folder.parent, folder):
+        os.chown(directory, 0, 0)
+        directory.chmod(0o755)
+    picture = folder / "Wallpaper.png"
+    run("sips", "-s", "format", "png", str(source), "--out", str(picture))
+    os.chown(picture, 0, 0)
+    picture.chmod(0o644)
+    print(f"[NVME-IMG] login wallpaper for {guid}: {picture.stat().st_size:,} bytes", flush=True)
+
+
 def group_system_data(grow: Path, system: str) -> bool:
     """Volume-group System (index 0) and Data (index 1); False if macOS refuses."""
     roles = []
@@ -423,6 +494,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--metal-bundle", type=Path, help="signed Metal bundle for Data/Library/GPUBundles")
     ap.add_argument("--mali-autostart", action="store_true",
                     help="ROCK 3A: WindowServer renders on the Mali-G52 from boot (needs --metal-bundle)")
+    ap.add_argument("--disable-services", default="",
+                    help="comma-separated launchd labels to disable (daemons, and agents of the first account)")
+    ap.add_argument("--login-wallpaper", action="store_true",
+                    help="convert the default wallpaper to the PNG the login window loads for --account")
+    ap.add_argument("--no-sleep", action="store_true", help="no idle system, disk or display sleep, no Power Nap")
     ap.add_argument("--receipt", type=Path, help="JSON object to complete with the layout and copy to BOOT")
     return ap
 
@@ -442,6 +518,8 @@ def main() -> None:
         sys.exit(f"{args.metal_bundle} is not a bundle")
     if args.mali_autostart and not args.metal_bundle:
         sys.exit("--mali-autostart needs --metal-bundle")
+    if args.login_wallpaper and not args.account:
+        sys.exit("--login-wallpaper needs --account (the picture is stored under the account's UUID)")
     if args.hostname and not re.fullmatch(r"[A-Za-z0-9-]{1,63}", args.hostname):
         sys.exit("--hostname must be letters, digits and hyphens")
     if args.timezone and not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
@@ -513,9 +591,15 @@ def main() -> None:
                        enable_sshd=bool(user_key), graphics=bool(args.metal_bundle))
         if args.language:
             set_language(data_mnt, args.language)
+        if args.disable_services:
+            disable_services(data_mnt, sys_mnt, [x for x in args.disable_services.split(",") if x])
+        if args.no_sleep:
+            disable_sleep(data_mnt)
         if args.account:
             name = macos_account.install(data_mnt, sys_mnt, args.account, args.kcpassword, user_key)
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)
+        if args.login_wallpaper:
+            install_login_wallpaper(data_mnt, sys_mnt, args.account)
         if args.metal_bundle:
             install_bundle(args.metal_bundle, data_mnt)
         if args.mali_autostart:

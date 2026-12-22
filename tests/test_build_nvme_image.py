@@ -187,6 +187,96 @@ class TestFipsStub(unittest.TestCase):
         self.assertIn("replaces `/usr/libexec/cc_fips_test` with `/usr/bin/true`", readme)
 
 
+class TestServicesAndSleep(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data, self.system = Path(self.tmp.name, "data"), Path(self.tmp.name, "system")
+        for kind, name, label in (("LaunchAgents", "com.apple.homed", "com.apple.homed"),
+                                  ("LaunchAgents", "com.apple.icloud.findmy", "com.apple.findmy.findmylocateagent"),
+                                  ("LaunchDaemons", "com.apple.modelmanagerd", "com.apple.modelmanagerd"),
+                                  ("LaunchAgents", "com.apple.rapportd", "com.apple.rapportd"),
+                                  ("LaunchDaemons", "com.apple.rapportd", "com.apple.rapportd")):
+            path = self.system / "System/Library" / kind / f"{name}.plist"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(plistlib.dumps({"Label": label}, fmt=plistlib.FMT_BINARY))
+        (self.system / "System/Library/LaunchAgents/broken.plist").write_bytes(b"not a plist")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def overrides(self, name: str) -> dict:
+        return plistlib.loads((self.data / "private/var/db/com.apple.xpc.launchd" / name).read_bytes())
+
+    def test_labels_go_to_the_domain_that_ships_them(self) -> None:
+        with mock.patch("os.chown"), mock.patch("builtins.print"):
+            bni.provision_data(self.data, None, None, ntp_server=None, graphics=True)
+            before = self.overrides("disabled.plist"), self.overrides("disabled.501.plist")
+            missing = bni.disable_services(self.data, self.system, [
+                "com.apple.homed", "com.apple.findmy.findmylocateagent", "com.apple.modelmanagerd",
+                "com.apple.rapportd", "com.apple.not.in.this.release"])
+        self.assertEqual(missing, ["com.apple.not.in.this.release"])
+        # the label counts, not the file name; what provision_data disabled stays
+        self.assertEqual(self.overrides("disabled.501.plist"), {
+            **before[1], "com.apple.homed": True, "com.apple.findmy.findmylocateagent": True,
+            "com.apple.rapportd": True})
+        self.assertEqual(self.overrides("disabled.plist"),
+                         {**before[0], "com.apple.modelmanagerd": True, "com.apple.rapportd": True})
+
+    def test_no_sleep_keeps_other_power_settings(self) -> None:
+        path = self.data / "Library/Preferences/com.apple.PowerManagement.plist"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(plistlib.dumps({"AC Power": {"Display Sleep Timer": 10, "System Sleep Timer": 1,
+                                                      "TCPKeepAlivePref": 1}}))
+        with mock.patch("os.chown"), mock.patch("builtins.print"):
+            bni.disable_sleep(self.data)
+        self.assertEqual(plistlib.loads(path.read_bytes()), {"AC Power": {
+            "TCPKeepAlivePref": 1, "Display Sleep Timer": 0, "System Sleep Timer": 0, "Disk Sleep Timer": 0,
+            "DarkWakeBackgroundTasks": 0}})
+
+    def test_no_sleep_without_an_existing_file(self) -> None:
+        with mock.patch("os.chown"), mock.patch("builtins.print"):
+            bni.disable_sleep(self.data)
+        prefs = plistlib.loads((self.data / "Library/Preferences/com.apple.PowerManagement.plist").read_bytes())
+        self.assertEqual(prefs, {"AC Power": bni.NO_SLEEP})
+
+    def test_login_wallpaper_goes_under_the_account_uuid(self) -> None:
+        guid = "2B493C47-23D2-46EC-9165-B0D78851BFA5"
+        account = Path(self.tmp.name, "account.plist")
+        account.write_bytes(plistlib.dumps({"name": ["user"], "uid": ["501"], "generateduid": [guid]}))
+        heic = self.system / "System/Library/Wallpapers/.default/DefaultAerial.heic"
+        heic.parent.mkdir(parents=True)
+        heic.write_bytes(b"heic")
+        link = self.system / "System/Library/CoreServices/DefaultDesktop.heic"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("/System/Library/Wallpapers/.default/DefaultAerial.heic")  # absolute, as macOS ships it
+
+        def sips(*cmd: str) -> str:
+            self.assertEqual(cmd[:5], ("sips", "-s", "format", "png", str(heic)))
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"png")
+            return ""
+
+        with mock.patch("os.chown"), mock.patch("builtins.print"), mock.patch.object(bni, "run", side_effect=sips):
+            bni.install_login_wallpaper(self.data, self.system, account)
+        picture = self.data / "private/var/db/Wallpapers" / guid / "Wallpaper.png"
+        self.assertEqual(picture.read_bytes(), b"png")
+        self.assertEqual(picture.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(picture.parent.stat().st_mode & 0o777, 0o755)
+
+    def test_login_wallpaper_without_a_default_picture_stops(self) -> None:
+        account = Path(self.tmp.name, "account.plist")
+        account.write_bytes(plistlib.dumps({"name": ["user"], "uid": ["501"],
+                                            "generateduid": ["2B493C47-23D2-46EC-9165-B0D78851BFA5"]}))
+        with self.assertRaises(SystemExit):
+            bni.install_login_wallpaper(self.data, self.system, account)
+
+    def test_arguments(self) -> None:
+        self.assertTrue(bni.build_parser().parse_args(["--login-wallpaper"]).login_wallpaper)
+        args = bni.build_parser().parse_args([])
+        self.assertEqual((args.disable_services, args.no_sleep), ("", False))
+        args = bni.build_parser().parse_args(["--disable-services", "a.b,c.d", "--no-sleep"])
+        self.assertEqual((args.disable_services, args.no_sleep), ("a.b,c.d", True))
+
+
 class TestMaliAutostart(unittest.TestCase):
     def test_daemon_creates_the_opt_in_file_and_spares_logged_in_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bni.os, "chown"), mock.patch("builtins.print"):

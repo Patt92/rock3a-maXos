@@ -1,9 +1,11 @@
 # ROCK 3A · Set up a profile and fetch logs
 
-**Supported: macOS 27.3 (26C62, the default for new images) and 27.2.1 (26B131).** Each kernel is
-recognised by its `__TEXT_EXEC` layout; every patch site is stored with the instruction it expects, so a
-wrong kernel is refused instead of modified. **27.2.1 is the version that runs on the ROCK** (see
-[docs/ROCK3A.md](docs/ROCK3A.md#status-2026-12-21)). 27.3 boots on the ROCK to the login window (2026-12-21). Profiles and log fetching work independently of the
+**macOS 27.3.1 (26C91) is the base and the default for new images; 27.3 (26C62) is also validated on the
+board; 27.2.1 (26B131) is still supported.** Each
+kernel is recognised by its `__TEXT_EXEC` layout (27.3 and 27.3.1 share it and differ by `LC_UUID`); every patch site is stored with the instruction it expects, so a
+wrong kernel is refused instead of modified. 27.3.1 and 27.3 are validated on the ROCK (user report,
+2026-12-22); the hardware evidence collected so far comes from 27.2.1 (see
+[docs/ROCK3A.md](docs/ROCK3A.md#status-2026-12-21)). Profiles and log fetching work independently of the
 image build. The complete Mac flow from `git clone` to `dd` is in
 [Mac: from git clone to a flashed SSD](#mac-from-git-clone-to-a-flashed-ssd); it has not been run end to end
 on a Mac yet. `check` is **not a go-ahead to flash**.
@@ -11,7 +13,7 @@ on a Mac yet. `check` is **not a go-ahead to flash**.
 ## 1. Create a profile
 
 From the project folder, with Python 3.10 or newer. For the preflight check, put your own
-`UniversalMac_27.3_26C62_Restore.ipsw` (or `UniversalMac_27.2.1_26B131_Restore.ipsw`) into `downloads/`.
+`UniversalMac_27.3.1_26C91_Restore.ipsw` (or the 27.3 or 27.2.1 IPSW) into `downloads/`.
 If exactly one IPSW is there, the assistant suggests it on first use. A profile can also be created in
 advance.
 
@@ -31,7 +33,7 @@ every value a profile leaves out. It reproduces the configuration that runs on t
 
 | Setting | Default | Behaviour |
 |---|---|---|
-| `os`, `ipsw` | `27.3`, `downloads/UniversalMac_27.3_26C62_Restore.ipsw` | `27.3` (26C62) or `27.2.1` (26B131); must match the IPSW. |
+| `os`, `ipsw` | `27.3.1`, `downloads/UniversalMac_27.3.1_26C91_Restore.ipsw` | `27.3.1` (26C91), `27.3` (26C62) or `27.2.1` (26B131); must match the IPSW. |
 | `language` | `de-DE` | System language and region as a language tag (`de-DE`, `en-US`, `fr-FR` …). The image sets `AppleLanguages` and `AppleLocale` in `/Library/Preferences/.GlobalPreferences.plist`, which the login window and every account use. Empty: macOS's default, English. The keyboard layout is not set. |
 | `skip_setup` | `true` | Create the admin account in advance and skip Setup Assistant. With `false` there is no account, no password and no auto-login; the account is made in the macOS assistant on first boot (needs a working WindowServer). |
 | `account.name`, `account.full_name` | `user`, `User` | Short name (lowercase letter, then lowercase letters, digits or `_`; macOS does not allow `User` as a short name) and the name the login window shows in its list of users. |
@@ -44,6 +46,8 @@ every value a profile leaves out. It reproduces the configuration that runs on t
 | `graphics.autostart` | `false` | **Experimental.** Renders on the Mali-G52 from every boot: the image gets the LaunchDaemon `local.rock3a.mali-autostart`, which creates `/private/tmp/malum_mali_on` at boot. If WindowServer had already started on the CPU, the daemon restarts it once, but only at the login window. With a logged-in session (auto-login) it stays on the CPU until the next boot. `/private/var/db/malum_mali_off` still wins. Needs `graphics.mali`. |
 | `graphics.hdmi_hz` | `50` | 1920x1080 at `60` Hz, or `50` Hz for capture devices that stop there (PiKVM V1–V3 on a Raspberry Pi 4). Both run the same 148.5 MHz pixel clock. |
 | `usb.otg_host` | `true` | Puts the OTG USB 3 port in host mode (`rock3a_usb_otg=1`); a PiKVM's keyboard/mouse gadget works there. **This drives 5 V onto the port: never connect it to another computer while this is on.** |
+| `power.sleep` | `false` | Idle system, disk and display sleep and Power Nap are off (what `pmset -a sleep 0 disksleep 0 powernap 0 displaysleep 0` writes to `/Library/Preferences/com.apple.PowerManagement.plist`). The port has no suspend/resume path: with macOS's default the board sleeps after one idle minute and does not wake (picture standing, network and USB dead). Display sleep does not switch HDMI off: after ten idle minutes the last frame stays on screen and looks frozen until a key press, which is swallowed. |
+| `services.disabled` | 45 labels | launchd labels of background services to switch off: Siri and Apple Intelligence, Photos analysis, Home, Reminders, Calendar, Find My, Screen Time, iCloud sync. Daemons go to launchd's `disabled.plist`, agents to `disabled.501.plist` (the first account); the System volume is untouched. A label a release does not ship is skipped with a note. `[]` keeps them all. On a running system: `launchctl enable user/501/<label>` or `system/<label>`, then reboot. |
 | `hardware.product_name` | `Radxa ROCK 3A` | Model name in About This Mac and System Information. |
 | `hardware.serial_number`, `mlb_serial_number` | empty | System serial number (`IOPlatformSerialNumber`) and logic board serial, `A-Z`/`0-9`, at most 31 characters. Empty: no serial number, as before. Use only the numbers of a Mac you own. |
 | `hardware.model_number`, `region_info`, `regulatory_model_number` | empty | Model number and region (System Information shows them together, e.g. `MGN63` + `D/A`) and the regulatory model (`A1502`). |
@@ -110,8 +114,8 @@ extract the IPSW.
 ## Mac: from git clone to a flashed SSD
 
 The whole flow on an Apple silicon Mac. It produces `images/rock3a.img` with the defaults above
-(macOS 27.3, user `user` / password `Test`, root SSH with the project keys, Metal and the Mali-G52
-path, 1080p50, OTG host). Each step uses only the project folder and the target SSD. **27.3 was first built this way on 2026-12-21 and boots to the login window.**
+(macOS 27.3.1, user `user` / password `Test`, root SSH with the project keys, Metal and the Mali-G52
+path, 1080p50, OTG host). Each step uses only the project folder and the target SSD. **27.3 was first built this way on 2026-12-21; 27.3.1 and 27.3 are validated on the ROCK (user report, 2026-12-22).**
 
 **Before you start:**
 - An Apple silicon Mac with about 120 GB free: the IPSW (26 GB), 40 GB of intermediate data and the
@@ -143,16 +147,16 @@ cd rock3a-maXos
 The clone already contains the boot script, the board DTB, the public SSH keys and the Metal plug-in
 with the Mali path ([prebuilt/README.md](prebuilt/README.md)).
 
-**3. IPSW:** put Apple's restore image for macOS 27.3 into the project's `downloads/` folder, so that this
+**3. IPSW:** put Apple's restore image for macOS 27.3.1 into the project's `downloads/` folder, so that this
 file exists:
 
 ```text
-downloads/UniversalMac_27.3_26C62_Restore.ipsw
+downloads/UniversalMac_27.3.1_26C91_Restore.ipsw
 ```
 
-For 27.2.1 (26B131), the version that runs on the board today, put
-`UniversalMac_27.2.1_26B131_Restore.ipsw` there instead, and set `"os": "27.2.1"` and that file name as
-`"ipsw"` in the profile in step 4.
+For 27.3 (26C62) or 27.2.1 (26B131), put
+`UniversalMac_27.3_26C62_Restore.ipsw` or `UniversalMac_27.2.1_26B131_Restore.ipsw` there instead, and set
+`"os"` and that file name as `"ipsw"` in the profile in step 4.
 
 **4. Profile:** take the template unchanged (or run `./rock3a-image configure`):
 
@@ -277,10 +281,25 @@ Profile, translator, EL1 shim, driver injection, packer and BOOT files support 2
 - **FIPS self-test (deliberate):** as for 26B131, the image builder replaces `/usr/libexec/cc_fips_test`
   with `/usr/bin/true` and keeps the original as `cc_fips_test.orig`. This is part of the port, not a
   limitation: the self-test checks the code bytes Malum changed, and launchd would restart after it fails.
-- **On the ROCK:** boots to the login window on HDMI with the Metal bundle (2026-12-21). Login and the
-  Mali path are not verified yet. Adding a further release: [docs/NEW-MACOS-RELEASE.md](docs/NEW-MACOS-RELEASE.md).
+- **On the ROCK:** boots to the login window on HDMI with the Metal bundle (2026-12-21); validated on
+  the board (user report, 2026-12-22). Adding a further release: [docs/NEW-MACOS-RELEASE.md](docs/NEW-MACOS-RELEASE.md).
 - **Mac image:** `build_nvme_image.py --build 26C62` uses the 27.3 image files. Plaintext pins for the
   decrypted images are still missing; the AEA files are verified through the manifest and `/usr/bin/aea`,
   and the result is logged and stamped.
 
 Details: [docs/ROCK3A.md](docs/ROCK3A.md#macos-273-26c62).
+
+## macOS 27.3.1 (26C91)
+
+27.3.1 ships the 27.3 kernel: same XNU (`xnu-13432.61.2`, same build stamp) and the same code and data at
+every patch site. The kernelcache differs only in `LC_UUID` and in kext signature hashes inside
+`__PRELINK_INFO`, so the 26C91 entry in [kernel_builds.py](malum-xlate/kernel_builds.py) reuses every 26C62
+site and the tools tell the two apart by `LC_UUID`. The boot logo is byte-identical. The userland (OS,
+SystemOS and AppOS images `141-78788-090`, `141-78703-092`, `141-78526-093`) is new.
+
+- **Host result:** BOOT for 26C91 built on Linux (2026-12-22): 539,372 instructions translated, FIPS=3,
+  FairPlay=1, shim, driver suite and EL2 for 26C91; token `ROCK3A-MALUM-26C91-BOOT-V2-LOG\n\n`.
+- **On the ROCK:** validated on the board and the new base (user report, 2026-12-22). No board log of
+  that run is in the project yet; release checklist: [docs/NEW-MACOS-RELEASE.md](docs/NEW-MACOS-RELEASE.md).
+- **Still missing:** plaintext pins for the decrypted images. Use `os: "27.3.1"` (the template default) and
+  `build_nvme_image.py --build 26C91`.

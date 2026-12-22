@@ -36,6 +36,8 @@ def segment(name: bytes, vmaddr: int, fileoff: int, filesize: int) -> bytes:
 
 
 def macho(segs: list[bytes]) -> bytes:
+    # 26C62 and 26C91 share the default layout; LC_UUID says which one this is.
+    segs = [struct.pack("<2I16s", 0x1B, 24, bytes.fromhex(ex.kb.DEFAULT.uuid))] + segs
     cmds = b"".join(segs)
     return struct.pack("<8I", ex.MH_MAGIC_64, ex.CPU_TYPE_ARM64, 0, 12, len(segs), len(cmds), 0, 0) + cmds
 

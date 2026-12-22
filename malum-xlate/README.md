@@ -8,7 +8,7 @@ bare-metal at EL1 on the Pi 5's Cortex-A76 cores (ARMv8.2-A, `BCM2712`). Stage-2
 
 | File | What it does |
 |---|---|
-| `kernel_builds.py` | vma2 builds 26B131 and 26C62: `__TEXT_EXEC` layout, FIPS/FairPlay patches, EL1 shim hooks, CSR/HW-AES sites, kext hook and dead FairPlay slots. Every site carries the expected instruction; `--build` overrides auto-detection from `__TEXT_EXEC`. |
+| `kernel_builds.py` | vma2 builds 26B131, 26C62 and 26C91 (26C62's kernel, told apart by `LC_UUID`): `__TEXT_EXEC` layout, FIPS/FairPlay patches, EL1 shim hooks, CSR/HW-AES sites, kext hook and dead FairPlay slots. Every site carries the expected instruction; `--build` overrides auto-detection from `__TEXT_EXEC`. |
 | `malum_xlate.py` | The translator. Neutralizes Apple's PAC, APRR, SPRR, GXF and AIC instructions and maps the `vma2` kernel's assumptions onto plain ARMv8.2-A EL1. |
 | `malum_el1_shim.c` | EL1/EL2 boot trampoline. Builds Apple's `boot_args`, hands over the BCM2712 GIC-400, PL011 UART and generic timer, and stages TrustCache v2. |
 | `inject_el1_shim.py` | Injects the EL1 shim and platform patches into the translated kernelcache. |
@@ -218,7 +218,7 @@ Data, Preboot and VM volumes added, and the SystemOS and AppOS cryptexes in `Pre
   firmlinks `/private/var`, `/Users` etc. into Data.
 - replaces `/usr/libexec/cc_fips_test` with `/usr/bin/true` (original kept as `cc_fips_test.orig`):
   its integrity self-test fails because Malum rewrites PAC instructions in user code pages, and
-  launchd panics on that. This replacement is deliberate for both 26B131 and 26C62.
+  launchd panics on that. This replacement is deliberate for 26B131, 26C62 and 26C91.
 - disables WindowServer and DumpPanic, which crash-loop until the GPU bundle is installed.
 - disables background daemons and per-user agents (for uid 501, the first account) that keep the load
   average high and starve `malum_gpud`: `rapportd`, `searchpartyd`, `backupd`, `coreduetd`, `dasd`, `duetexpertd`,

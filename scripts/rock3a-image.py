@@ -31,13 +31,15 @@ KEXT = ROOT / "malum-kext"
 BOOT = ROOT / "images/boot"
 WORK = ROOT / "build/rock3a-image"
 ROOTFS = ROOT / "build/macos27-rootfs"
-# 32 bytes; config/rock3a-boot.cmd only checks the size. The second line pads 26C62 to 32 bytes.
+# 32 bytes; config/rock3a-boot.cmd only checks the size. The second line pads the five-character builds.
 LOG_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131-BOOT-V2-LOG\n",
-              "26C62": b"ROCK3A-MALUM-26C62-BOOT-V2-LOG\n\n"}
+              "26C62": b"ROCK3A-MALUM-26C62-BOOT-V2-LOG\n\n",
+              "26C91": b"ROCK3A-MALUM-26C91-BOOT-V2-LOG\n\n"}
 # R3ID.TXT must exist on every BOOT: the script reads it first and stops without it ("BOOT partition
 # not readable"), after which U-Boot falls through to network boot. Any size but 32 bytes boots without
 # the RAM log; 26B131's is the one scripts/rock3a-logfix.py switches.
-OFF_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131\n", "26C62": b"ROCK3A-MALUM-26C62\n"}
+OFF_TOKENS = {"26B131": b"ROCK3A-MALUM-26B131\n", "26C62": b"ROCK3A-MALUM-26C62\n",
+              "26C91": b"ROCK3A-MALUM-26C91\n"}
 
 
 def boot_token(cfg: dict) -> bytes:
@@ -199,7 +201,8 @@ def build_image(cfg: dict) -> None:
     # Only the existing --account path creates a user and marks Setup Assistant complete.
     if cfg["skip_setup"]:
         record, kcpassword = account_record(cfg, WORK / "image")
-        cmd += ["--account", record]
+        # the login wallpaper as a ready PNG: decoding the HEIC on the board comes too late (docs/ROCK3A.md)
+        cmd += ["--account", record, "--login-wallpaper"]
         if kcpassword:
             cmd += ["--kcpassword", kcpassword]
     if cfg["hostname"]:
@@ -208,6 +211,10 @@ def build_image(cfg: dict) -> None:
         cmd += ["--timezone", cfg["timezone"]]
     if cfg["language"]:
         cmd += ["--language", cfg["language"]]
+    if not cfg["power"]["sleep"]:
+        cmd.append("--no-sleep")
+    if cfg["services"]["disabled"]:
+        cmd += ["--disable-services", ",".join(cfg["services"]["disabled"])]
     if cfg["ssh"]["enabled"]:
         key = path_of(cfg["ssh"]["authorized_keys"])
         cmd += ["--root-ssh-key" if cfg["ssh"]["root"] else "--user-ssh-key", key]

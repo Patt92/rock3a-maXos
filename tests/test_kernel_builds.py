@@ -1,4 +1,4 @@
-"""The per-build kernelcache tables against the local 26B131 and 26C62 kernels."""
+"""The per-build kernelcache tables against the local 26B131, 26C62 and 26C91 kernels."""
 from __future__ import annotations
 
 import re
@@ -18,12 +18,13 @@ import malum_pack  # noqa: E402
 KERNELS = {
     "26B131": ROOT / "build/downloads/macos27-27.2.1-26B131/kernelcache.release.vma2.macho",
     "26C62": ROOT / "build/downloads/macos27-27.3-26C62/kernelcache.release.vma2.macho",
+    "26C91": ROOT / "build/downloads/macos27-27.3.1-26C91/kernelcache.release.vma2.macho",
 }
 SHIM = 0xFFFFFE0008D80000, 0x8000
 LIVE = re.compile(r"^_(__start|__stop|___chkstk|OSKext|IOService|PE_|kern_|cpu_|vm_)")
 
 
-@unittest.skipUnless(all(p.is_file() for p in KERNELS.values()), "extracted 26B131/26C62 kernelcaches missing")
+@unittest.skipUnless(all(p.is_file() for p in KERNELS.values()), "extracted 26B131/26C62/26C91 kernelcaches missing")
 class TestKernelBuilds(unittest.TestCase):
     def test_detect_and_verify_every_site(self):
         for build_id, path in KERNELS.items():
@@ -101,6 +102,17 @@ class TestKernelBuilds(unittest.TestCase):
         for field in ("entry", "reset_data", "boot_args_kva", "boot_pt", "cpu_ttep"):
             self.assertNotEqual(getattr(old, field), getattr(new, field), field)
 
+    def test_same_layout_builds_are_told_apart_by_uuid(self):
+        """26C62 and 26C91 share every site; only LC_UUID tells which release a kernelcache is."""
+        c62, c91 = (KERNELS[b].read_bytes() for b in ("26C62", "26C91"))
+        self.assertEqual(kb.segments(c62), kb.segments(c91))
+        self.assertEqual(kb.verify(c91, kb.B26C62), [f"LC_UUID {kb.B26C91.uuid} != 26C62's {kb.B26C62.uuid}"])
+        foreign = bytearray(c91)
+        foreign[40:56] = bytes(16)  # LC_UUID payload of the first load command
+        self.assertEqual(kb.macho_uuid(bytes(foreign)), "00" * 16)
+        with self.assertRaisesRegex(ValueError, "LC_UUID"):
+            kb.detect(bytes(foreign))
+
     def test_wrong_build_addresses_are_refused(self):
         import inject_el1_shim
         data = KERNELS["26C62"].read_bytes()
@@ -126,14 +138,15 @@ class TestBuildDefines(unittest.TestCase):
 
 
 class TestDefaultBuild(unittest.TestCase):
-    def test_27_3_is_the_default(self):
+    def test_default_builds(self):
+        """New profiles start from 27.3.1; tools called without a build keep 27.3, whose kernel 27.3.1 shares."""
         import json
         import os
         from unittest import mock
         import build_nvme_image
         import install_media
         cfg = json.loads((ROOT / "config/rock3a-image.example.json").read_text())
-        self.assertEqual(cfg["os"], "27.3")
+        self.assertEqual((cfg["os"], cfg["ipsw"]), ("27.3.1", "downloads/UniversalMac_27.3.1_26C91_Restore.ipsw"))
         self.assertEqual((kb.DEFAULT.build, kb.DEFAULT.version), ("26C62", "27.3"))
         # the download helper keeps the release it has a pinned URL for; the ROCK image passes --build itself
         self.assertEqual((install_media.BUILD, install_media.VERSION), ("26B131", "27.2.1"))

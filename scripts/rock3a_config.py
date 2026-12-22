@@ -146,6 +146,10 @@ def validate_settings(cfg: dict) -> None:
         raise ConfigError('graphics.autostart benötigt graphics.mali')
     if gfx['hdmi_hz'] not in (50, 60):
         raise ConfigError('graphics.hdmi_hz: 60 oder 50')
+    labels = cfg['services']['disabled']
+    if len(labels) > 256 or len(set(labels)) != len(labels) or not all(
+            isinstance(label, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', label) for label in labels):
+        raise ConfigError('services.disabled: höchstens 256 verschiedene launchd-Labels wie com.apple.homed')
     hw = cfg['hardware']
     try:
         for _, field, _ in hw_identity.TEXT_FIELDS:
@@ -252,6 +256,8 @@ def summary(cfg):
     print(f"Verbose: {mode(cfg['verbose'])} · Diagnose mit Watchdog: {mode(cfg['log'])} · SSH-Logabruf: {mode(cfg['fetch_logs'])}")
     print('Grafik: ' + ', '.join(f'{key}={value if key == "hdmi_hz" else mode(value)}' for key, value in gfx.items()))
     print(f"USB-OTG-Port als Host (5 V am Port): {mode(cfg['usb']['otg_host'])}")
+    print(f"Ruhezustand: {mode(cfg['power']['sleep'])} · abgeschaltete Dienste: {len(cfg['services']['disabled'])}"
+          ' (services.disabled im Profil)')
     hw = cfg['hardware']
     print(f"Modellname: {hw['product_name']} · Seriennummer: {hw['serial_number'] or 'leer'}" +
           ''.join(f" · {label}: {hw[key]}" for key, label in (
@@ -322,6 +328,8 @@ def configure(path: Path) -> None:
     gfx['hdmi_hz'] = 50 if yn('HDMI mit 50 statt 60 Hz (z. B. PiKVM V1–V3)?', gfx['hdmi_hz'] == 50) else 60
     cfg['usb']['otg_host'] = yn('OTG-Port als USB-Host (legt 5 V an; nie mit einem zweiten Rechner verbinden)?',
                                 cfg['usb']['otg_host'])
+    cfg['power']['sleep'] = yn('Ruhezustand und Bildschirm-Ruhezustand erlauben (der ROCK wacht nicht wieder auf)?',
+                               cfg['power']['sleep'])
     gfx['present_test'] = gfx['present'] and yn('RGB-Test mit Pfeil beim Start?', gfx['present_test'])
     cfg = merge(defaults(), cfg)
     validate_settings(cfg)

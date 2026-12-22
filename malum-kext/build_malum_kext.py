@@ -375,7 +375,7 @@ def main() -> None:
                     help="Hand the RP1 xHCI controllers to Apple's USB stack (docs/APPLE-USB-STACK.md); "
                          "the boot image also needs apple_usb_dt.py")
     ap.add_argument("--ipsw", type=Path, default=os.environ.get("MALUM_IPSW") or None,
-                    help="rock3a: the UniversalMac 26B131/26C62 IPSW, source of the boot logo "
+                    help="rock3a: the UniversalMac 26B131/26C62/26C91 IPSW, source of the boot logo "
                          "(gen_bootlogo.py; env MALUM_IPSW)")
     ap.add_argument("--brk-test-ro", action="store_true",
                     help="Keep .rodata in RX and fill the FairPlayIOKit RO slot with BRK #0x4d4c "

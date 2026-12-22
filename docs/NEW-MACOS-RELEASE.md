@@ -25,7 +25,10 @@ without them. Never write an address or an Apple structure offset into a source 
 
 ## 2. Kernel (`KernelBuild`)
 
-Detection is by the `__TEXT_EXEC` offset and size. Derive every other value from the new kernelcache and
+Detection is by the `__TEXT_EXEC` offset and size; builds that share it are told apart by `LC_UUID`
+(`uuid`). First diff the new kernelcache against the previous one: 27.3.1 (26C91) shipped 27.3's kernel
+unchanged except for `LC_UUID` and `__PRELINK_INFO` signature hashes, and its entry is a `replace()` of
+26C62. Otherwise derive every other value from the new kernelcache and
 record how in a comment next to it.
 
 | Field | What it is | How to derive |

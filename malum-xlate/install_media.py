@@ -48,6 +48,12 @@ RELEASES = {
               "images": {"OS": ("141-78788-086.dmg", None),
                          "Cryptex1,SystemOS": ("141-78703-088.dmg", None),
                          "Cryptex1,AppOS": ("141-78526-089.dmg", None)}},
+    "26C91": {"version": "27.3.1", "url": None, "bytes": 25_731_481_818,
+              "digest": "sha256:92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",
+              "manifest": "c041140b13e70c8619aa6cddd5ec73adc9bcae198af2b1c9c48527b915fe2182",
+              "images": {"OS": ("141-78788-090.dmg", None),
+                         "Cryptex1,SystemOS": ("141-78703-092.dmg", None),
+                         "Cryptex1,AppOS": ("141-78526-093.dmg", None)}},
 }
 
 IPSW_URL = wkms.IPSW_URL

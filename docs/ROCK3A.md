@@ -8,7 +8,9 @@
 ## Status (2026-12-21)
 
 Verified on the board (ROCK 3A, 4 GB, NVMe, U-Boot 2026.04 in SPI flash, macOS 27.2.1 `26B131`). Each item
-names its evidence; the dated sections further down are the chronological log behind it.
+names its evidence; the dated sections further down are the chronological log behind it. Since 2026-12-22
+macOS 27.3.1 `26C91` is the base and 27.3 `26C62` is also validated on the board (user report; the table's
+evidence predates it); 27.2.1 stays supported.
 
 | Area | State on hardware | Evidence |
 |---|---|---|
@@ -23,7 +25,7 @@ names its evidence; the dated sections further down are the chronological log be
 | Login wallpaper | Full screen after the cached `Wallpaper.png` was created on the board. | PiKVM and framebuffer dump, 2026-12-21 |
 
 Not working or not checked: TSADC (`temp-`, `Rock3aCpuTempValid = No`), HDMI hotplug/EDID, USB SuperSpeed,
-the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, LEDs, 8 GB boards, macOS 27.3 on the board.
+the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, LEDs, 8 GB boards.
 
 Running configuration (2026-12-21): BOOT `build/rock3a-boot-mali51/BOOT-disk0s1.new.img` (`3b68b653…`, kernel
 `build/work-rock3a-gpufault`), Metal bundle `build/rock3a-metal-mali33` (`d7555e21…`), boot arguments
@@ -325,8 +327,10 @@ On hardware (27.3, 2026-12-22): `hw.memsize` 3 968 843 776 (3.70 GB) instead of 
 FDT found at `0x01000000`, Ethernet, NVMe root and WindowServer up. The first run (RAM1) lost the SSD after
 about 20 minutes (`apfs_vnop_read` error 22, NVMe offline; the driver messages had rolled out of the
 buffer). The one-shot A/B rerun (RAM1AB, below) ran 15 minutes, 11 of them under a `tar` read load, with no
-NVMe error before the watchdog brought the old kernel back. The cause of the first failure is open, so
-treat the layout as experimental until a longer run passes.
+NVMe error before the watchdog brought the old kernel back. RAM1 has been the board's BOOT since 08:55:
+30 minutes checked every 30 s, 2.42 GB read by `tar`, same boot throughout, no NVMe, APFS or watchdog
+messages. The cause of the first failure is still open, and runs longer than 30 minutes and idle sleep
+are not covered yet.
 
 ## Boot contract
 
@@ -377,6 +381,11 @@ could no longer load), and then only a rescue from the Mac helps. The A/B boot a
   rolls over and may be unreadable after a failure), and start a load phase (a `tar` read over
   `/System/Library/Frameworks` and `/usr/share`) after a quiet phase, so spontaneous and load-triggered
   failures can be told apart.
+- **Cut the power after a test that ended in a watchdog reset.** The `snps,dw-wdt` stays enabled across its
+  own reset and software cannot switch it off; only a power cut clears it. After RAM1AB the normal kernel's
+  kext found it enabled, fed it for its keep-alive time and then let it expire, so the board reset again
+  every few minutes until the power was cut (2026-12-22 02:08; 20 minutes without a reset afterwards).
+  Diagnostic boots never showed this because U-Boot powers the board off after saving the logs.
 - **Keep a rescue package anyway** for a broken known-good path; it must accept the A/B BOOT as a
   known state. After the test the A/B BOOT can stay: with the marker consumed it boots exactly like
   the known-good set.
@@ -1956,6 +1965,12 @@ Still open:
     /var/db/Wallpapers/572443D6-5DF8-4368-AD5D-7E484C5959CD/Wallpaper.png` (root:wheel 0644, directories
     0755). After a WindowServer restart the full wallpaper is on screen within 2.5 min, and its full-screen pass
     ran on the Mali-G52. Undo: delete `/var/db/Wallpapers`.
+  - 27.3 (2026-12-22): the same on a fresh image (grey with the picture only behind the clock and the
+    password field; the first full-screen pass drew `tex3 3840x2160/10 tex5 3840x2160/30`, the undecoded
+    planes). With the PNG under the new account's UUID the pass draws `tex3 3840x2160/80` and the whole
+    wallpaper is on screen (seen through the PiKVM). The image builder now creates the file for the
+    profile's account (`build_nvme_image.py --login-wallpaper`, `sips` on the Mac; passed by
+    `rock3a-image` whenever it creates the account). Not run on a Mac yet.
   - Still open: a late in-place update of a layer's IOSurface is never redrawn in full here; on a Mac the
     hardware decoder finishes before the fence times out.
 - 0x5b, further evidence (BOOT mali50/51, bundles mali32/33):
@@ -1973,10 +1988,69 @@ Still open:
     `CLPER_OLD`: with `model = NULL` Mesa applies `BIFROST_LIMITED_CLPER` (`bi_quirks.h`, arch < 7.2). With the
     G52 r1 model the compiler emits `CLPER.i32.xor.subgroup4` (host survey, `MFMALI_DISASM=FILE`), and on the
     board 2800 passes ran with 0 failures.
+- Shader cache for QuartzCore's uber shader (27.3, bundle mali39, 2026-12-22):
+  - Load before: with the Mali path off (27.3 images default to `graphics.autostart: false`), WindowServer
+    used 107 % CPU and iconservicesagent 167 % (2-minute delta, logged in); load average 300-500. The CPU
+    pipeline `fixed_vert_lph_gen/fixed_frag_lph_cpf` has 50 301 interpreter instructions per fragment;
+    a 1080p pass with 21 408 of its fragments took 13.9 s.
+  - That specialisation has 62 210 NIR instructions and stays above `kMaxNirInstructions`. It is now taken
+    from precompiled programs (`malum-metal/rock3a/mali/mfmali_cache.{h,c}`): BLAKE3 over the compile inputs
+    and the serialized NIR right before the Bifrost back end, files in
+    `Contents/Resources/mali-cache/<key>.bin`. Resources are not sealed, so the cache files do not change
+    the CDHashes and can be replaced on the board without a BOOT.
+  - Producing them: the plug-in dumps the constants of refused pipelines (`/private/tmp/mfmali-pipe-N.bin`,
+    up to 32) and, for a cache miss, the key material (`/private/tmp/mfmali-key-XXXXXXXX.bin`). On the host:
+    `MFMALI_NIR_LIMIT=1000000 MFMALI_CACHE_OUT=DIR build/mali-m3/mali_pipe_survey AIRDIR PIPE.bin REPORT`
+    (20 s per program) with AIR from the board's own `QuartzCore.framework/.../default.metallib` (27.3
+    differs from 27.2.1). `mali_pipe_survey --print-key KEY.bin OUT.txt` prints the NIR of a key dump.
+  - Keys only match if the host's NIR library is built with clang: GCC evaluates nested `nir_builder`
+    arguments in another order, so the same shader got its instructions in another order (seen with
+    `--print-key` and diff). `build-rock3a-mesa.py --target host` and `build-rock3a-mali-m3.py` now force
+    clang. After that the board's and the host's key material were byte-identical.
+  - On the board: the program is loaded in 4.7 s instead of being refused; at the login window 733 passes ran
+    on the Mali-G52, 35 on the CPU (all before the programs were ready), 0 GPU failures; load average 5-9;
+    all processes together 216 % CPU instead of 360 %.
+  - Idle load at the login window after that (2-minute delta, 2026-12-22): WindowServer 83 %, audiomxd
+    72 %, configd 40 %, SecurityAgent 22 %; everything else under 6 %. audiomxd loops about 70 times a
+    second on `BTAudioRoutingRequest ... UpdateAudioState failed to start XPC: kUnexpectedErr (No user logged
+    in)` followed by `audioaccessoryd died` and a new attempt (`log stream`, 12 s: 822 rounds). With a user
+    logged in it was not among the busy processes. Not changed.
+  - Background services and sleep (profile `services.disabled`, `power.sleep`): the 45 labels of the
+    template are disabled on the board through `launchctl disable` (backup of the override files in
+    `/var/root/malum-services-20261222-092647`), Spotlight indexing and automatic software update checks are
+    off there too (board only, not in the image builder). Processes at the login window: 190 (193 before);
+    no effect on the idle load there, as the agents only start with a login. The effect in a session is not
+    measured yet. `pmset` had `sleep 1`; the builder's `com.apple.PowerManagement.plist` (three keys) was put
+    on the board and read back after a reboot as `sleep 0`, `disksleep 0`, `powernap 0`.
+  - Display sleep (2026-12-22): `pmset -g log` has `Display is turned off` at 09:52:52, ten minutes after
+    the boot, and `turned on` at 10:23:12 with the user's first key press. In between the login window
+    stood still (c‍ursor not blinking), the waking key was swallowed and a wait c‍ursor showed before input
+    worked. HDMI stays on with the last frame, so it looks like a freeze. The board stayed reachable for
+    those 31 idle minutes with system sleep off, where it froze hard the night before with `sleep 1`.
+    `displaysleep 0` is now set on the board and part of `power.sleep: false`.
+  - In a session (2026-12-22, 12 minutes after the login, desktop idle): load average 1.7, 356 processes,
+    all processes 114 % CPU, of that WindowServer 96 %, everything else under 2 % (audiomxd and configd
+    included). The first minutes after the login peak at a load of 300 (iconservicesagent 109 %,
+    softwareupdated 55 %). No like-for-like measurement without the disabled services exists.
+  - Where WindowServer's 96 % goes (`sample WindowServer 4`): 430 of 466 samples of its drawing thread are in
+    `rv_raster_tri`, `malum_write`, `malum_read_alpha`, `rv_sample_h4`, `rv_sample` and `rv_blend`, reached
+    from `CA::OGL::MetalContext::draw` through `-[MalumV3DRenderCommandEncoder _rvDraw:...]`, mostly under
+    `capture_backdrop` and `create_variable_blur`. That is the Pi plug-in's hand-written rasteriser
+    (`MalumV3DMetal.m`, the path a draw takes when it is not drawn from its AIR), not mfcpu and not a wait
+    for the GPU: the system spends 23 % in user and 10 % in kernel time. The Mali counters do not see these
+    draws (512 Mali passes in 20 s in the same state). Which pipelines take it is not determined yet.
+  - A second `fixed_vert_lph_gen/fixed_frag_lph_cpf` variant missed the cache in the session (key
+    `a56493a3…`): same constants, but another render target format (the tile conversion constant in
+    `load_tile_pan` is `0x010ed000` instead of `0x010df000`). The pipeline dump does not record the target
+    formats yet, and the survey assumes format 115.
+  - Still open: the kernel waits for every job with `kpi_IODelay` steps (`rk3568_vo::poll`), so a CPU core
+    busy-waits while the GPU renders (WindowServer 81 % at the login window). The first
+    `fixed_vert_lph_spc/fixed_frag_lph_cpf` 1080p pass after boot failed once with exception 0x04 on two of
+    three boots.
 
 ## macOS 27.3 (26C62)
 
-**Boots on the ROCK to the login window (2026-12-21).** What a further release needs:
+**Boots on the ROCK to the login window (2026-12-21); validated on the board (user report, 2026-12-22).** What a further release needs:
 [NEW-MACOS-RELEASE.md](NEW-MACOS-RELEASE.md).
 
 The kernel-side toolchain supports 26C62 alongside 26B131. Everything version-specific lives in
@@ -2019,6 +2093,15 @@ Limitations:
 - `mobileactivationd` is force-enabled on 27.3 and aborts without a SEP (`Failed to retrieve OIC: 2`);
   images since this change replace it with `/usr/bin/true`. `DumpPanic` aborts once per boot because no
   NVMe panic-log namespace service exists. `lsd` runs at high load after boot.
+
+## macOS 27.3.1 (26C91)
+
+The 26C91 kernelcache is 26C62's XNU (`xnu-13432.61.2`, built Nov 14): segments, entry and every pinned
+site are identical; 316 words differ, all in `LC_UUID` and in the base64 code-signature hashes of the kext
+plists in `__PRELINK_INFO`. `kernel_builds.B26C91` therefore copies 26C62 and `detect()` decides between
+builds with the same layout by `LC_UUID`. Host BOOT build on Linux (2026-12-22) completed for 26C91.
+**27.3.1 is the base for new images and validated on the board (user report, 2026-12-22)**; no board log of
+that run is in the project yet.
 
 ## Hardware assumptions: what the boots showed
 

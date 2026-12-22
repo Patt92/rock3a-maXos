@@ -5,8 +5,11 @@ Cortex-A55 cores; our drivers handle the RK3568. Metal has two back ends: a CPU 
 process (`malum-metal/rock3a/cpu/`) and an optional Mali-G52 render path for WindowServer
 (`malum-metal/rock3a/mali/`, kernel driver in `malum-kext/rock3a/gpu_mali_*`).
 
-macOS 27.2.1 (26B131) runs on the board. 27.3 (26C62) is supported by the host tools and is the default for
-new images, but has not booted on the ROCK yet.
+| macOS | Build | Role |
+|---|---|---|
+| 27.3.1 | 26C91 | Base, default for new images |
+| 27.3 | 26C62 | Validated on the board; same kernel as 27.3.1 |
+| 27.2.1 | 26B131 | Supported |
 
 [Setup, image build and logs](ROCK3A-INSTALL.md) · `./rock3a-image configure` → `./rock3a-image check`.
 Build on an Apple-silicon Mac; Linux builds the kernel/BOOT half only (needs liblzfse for a fresh IPSW).
@@ -30,7 +33,7 @@ Host checks: `bash scripts/check-rock3a.sh` (no Apple files, no board, no sudo).
 
 ## Status
 
-On the board (macOS 27.2.1, see the [status table](docs/ROCK3A.md#status-2026-12-21)): boot from NVMe,
+On the board (first verified on macOS 27.2.1, see the [status table](docs/ROCK3A.md#status-2026-12-21)): boot from NVMe,
 Ethernet with SSH, HDMI 1080p at 60 Hz or 50 Hz (`rock3a_hdmi_hz=50`, for a PiKVM V3), USB keyboard and
 mouse on both USB 3 ports (the OTG port with `rock3a_usb_otg=1`), the boot logo, the login window with its
 wallpaper, and login. Not working or not checked: temperature sensor, HDMI hotplug/EDID, USB SuperSpeed,
@@ -55,3 +58,8 @@ the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, a fresh installation from a bu
 
 Experimental: the storage driver can write, and root SSH is enabled by default. See
 [SECURITY.md](SECURITY.md) and the warning in [docs/ROCK3A.md](docs/ROCK3A.md).
+
+## Thanks
+
+Thanks to cam396 for the original Project Malum, the Raspberry Pi 5 port this ROCK 3A port is based on
+([MIT license](LICENSE)). Other third-party code and its licences: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate <out_dir>/bootlogo_mask.h (ROCK 3A boot logo coverage mask) from the user's own IPSW.
 
-Input: Firmware/all_flash/applelogo@2x~mac-USBc.im4p of the 26B131 or 26C62 IPSW,
+Input: Firmware/all_flash/applelogo@2x~mac-USBc.im4p of the 26B131, 26C62 or 26C91 IPSW,
 pinned per build by SHA-256. Nothing from Apple is stored in the repository; the header lives in the build
 directory only. --synthetic writes a placeholder disc for compile-only checks without an IPSW.
 
@@ -131,7 +131,7 @@ def main() -> None:
     ap.add_argument("--build", choices=sorted(kb.BUILDS), default=os.environ.get("MALUM_BUILD"),
                     help="IPSW build whose logo is used (default: 26B131)")
     src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--ipsw", type=Path, help="the UniversalMac 26B131/26C62 IPSW")
+    src.add_argument("--ipsw", type=Path, help="the UniversalMac 26B131/26C62/26C91 IPSW")
     src.add_argument("--synthetic", action="store_true", help="placeholder disc, compile checks only")
     args = ap.parse_args()
     build = kb.BUILDS[args.build] if args.build else kb.DEFAULT

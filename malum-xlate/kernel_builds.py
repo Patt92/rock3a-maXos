@@ -6,13 +6,14 @@ exception vector and CSR bootstrap. Each site carries the instruction expected t
 mismatch stops the build instead of patching the wrong address.
 
 A new release needs its own entry with re-derived values. Auto-detection uses __TEXT_EXEC,
-which differs between 26B131 and 26C62.
+which differs between 26B131 and 26C62; builds that share a layout (26C62 and 26C91 ship the same
+XNU) are told apart by the kernelcache's LC_UUID.
 """
 from __future__ import annotations
 
 import os
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 VIRT_BASE = 0xFFFFFE0007004000
@@ -99,6 +100,7 @@ class KernelBuild:
     boot_args_kva: int = 0
     boot_pt: int = 0
     cpu_ttep: int = 0
+    uuid: str = ""  # LC_UUID (hex); detect() needs it when another build has the same layout
 
     def el2_defines(self) -> list[str]:
         values = {"MALUM_KERNEL_ENTRY_VA": self.entry, "MALUM_RESET_DATA_VA": self.reset_data,
@@ -172,6 +174,7 @@ B26B131 = KernelBuild(
     mfb_cached_size=0x1BF0, mfb_site=(0xFFFFFE00086AC5F8, 0xB95BF000),
     entry=0xFFFFFE0009ED0480, reset_data=0xFFFFFE0007890000, boot_args_kva=0xFFFFFE00078A4C40,
     boot_pt=0xFFFFFE00078A8000, cpu_ttep=0xFFFFFE0007930000,
+    uuid="270f6ac51add918968b9c5f940464907",
 )
 
 B26C62 = KernelBuild(
@@ -244,9 +247,15 @@ B26C62 = KernelBuild(
     mfb_cached_size=0x21B0, mfb_site=(0xFFFFFE00086D18EC, 0xB961B000),
     entry=0xFFFFFE0009F08480, reset_data=0xFFFFFE000789C000, boot_args_kva=0xFFFFFE00078B0C48,
     boot_pt=0xFFFFFE00078B4000, cpu_ttep=0xFFFFFE000793C000,
+    uuid="7ac4bf2a6a3bda69d700f5070fc5f9a2",
 )
 
-BUILDS = {b.build: b for b in (B26B131, B26C62)}
+# 27.3.1 ships 26C62's XNU (xnu-13432.61.2, same build stamp): the Mach-O differs only in LC_UUID and
+# in the kext code-signature hashes inside __PRELINK_INFO, so every code and data site is 26C62's.
+# The boot logo member is byte-identical too.
+B26C91 = replace(B26C62, version="27.3.1", build="26C91", uuid="71b325ec7e98afa38720757ff29e5514")
+
+BUILDS = {b.build: b for b in (B26B131, B26C62, B26C91)}
 BY_VERSION = {b.version: b for b in BUILDS.values()}
 DEFAULT = B26C62  # new images are built as macOS 27.3; 27.2.1 is the one verified on the board
 
@@ -259,6 +268,20 @@ def macho_entry(data: bytes) -> int | None:
         cmd, size = struct.unpack_from("<II", data, offset)
         if cmd == 0x5:
             return struct.unpack_from("<Q", data, offset + 16 + 32 * 8)[0]
+        offset += size
+    return None
+
+
+def macho_uuid(data: bytes) -> str | None:
+    """LC_UUID as lowercase hex, or None."""
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    offset = 32
+    for _ in range(min(ncmds, 4096)):
+        cmd, size = struct.unpack_from("<II", data, offset)
+        if cmd == 0x1B and size >= 24:
+            return data[offset + 8:offset + 24].hex()
+        if size < 8:
+            return None
         offset += size
     return None
 
@@ -295,10 +318,17 @@ def detect(data: bytes) -> KernelBuild:
     if "__TEXT_EXEC" not in segs:
         raise ValueError("kernelcache has no __TEXT_EXEC segment")
     text = segs["__TEXT_EXEC"]
-    for build in BUILDS.values():
-        if text[1:] == (build.text_exec_off, build.text_exec_size) and \
-                segs.get("__TEXT", (None,))[0] == VIRT_BASE:
-            return build
+    layout = [b for b in BUILDS.values() if text[1:] == (b.text_exec_off, b.text_exec_size)
+              and segs.get("__TEXT", (None,))[0] == VIRT_BASE]
+    if len(layout) == 1:
+        return layout[0]
+    if layout:
+        uuid = macho_uuid(data)
+        for build in layout:
+            if build.uuid == uuid:
+                return build
+        raise ValueError(f"kernelcache LC_UUID {uuid} matches none of the builds with this layout: "
+                         + ", ".join(f"{b.build} {b.uuid}" for b in layout))
     found = ", ".join(f"{b.build}: {text[1]:#x}/{text[2]:#x}" for b in BUILDS.values())
     raise ValueError(f"unsupported kernelcache layout (__TEXT_EXEC {text[1]:#x}/{text[2]:#x}); "
                      f"known builds: {found}")
@@ -321,6 +351,8 @@ def verify(data: bytes, build: KernelBuild) -> list[str]:
     text = segs.get("__TEXT_EXEC")
     if not text or text[1:] != (build.text_exec_off, build.text_exec_size):
         problems.append(f"__TEXT_EXEC {text and (hex(text[1]), hex(text[2]))} != build's layout")
+    if build.uuid and macho_uuid(data) != build.uuid:
+        problems.append(f"LC_UUID {macho_uuid(data)} != {build.build}'s {build.uuid}")
     checks = [("fips", va, exp) for va, exp in build.fips]
     checks.append(("fairplay", *build.fairplay))
     s = build.shim

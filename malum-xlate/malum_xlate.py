@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Static 1-to-1 same-PC ARMv8.3-A arm64e -> ARMv8.2-A Cortex-A76 translator
-for the Apple macOS 27.2.1 (26B131) and 27.3 (26C62) kernelcache.release.vma2 (little-endian ARM64, 16 KiB pages).
+for the Apple macOS 27.2.1 (26B131), 27.3 (26C62) and 27.3.1 (26C91) kernelcache.release.vma2 (little-endian ARM64, 16 KiB pages).
 
 Security note (AGENTS.md §4):
   Cortex-A76 lacks ARMv8.3-A FEAT_PAuth. Rewriting PAC*/AUT*/XPAC* to NOP/RET/BR/BLR
