@@ -81,8 +81,10 @@ bool tsadc_setup() {
         {'d', 0, 15}, {'c', 0x460, 0x00060000}, {'c', 0x474, 0x00800000}, {'a', 0x00, 0xfc0}, {'a', 0x68, 1622},
         {'a', 0x60, 4}, {'a', 0x6c, 1622}, {'a', 0x64, 4}, {'a', 0x04, 0}, {'g', 0x600, 0x01000100}, {'d', 0, 15},
         {'g', 0x600, 0x00010001}, {'g', 0x600, 0x00020002}, {'g', 0x600, 0x00040004}, {'d', 0, 200},
-        {'a', 0x08, 0}, {'a', 0x40, 2500}, {'a', 0x44, 2500}, {'a', 0x04, 0x30}, {'a', 0x04, 0x33}};
-    if (writes.size() != want.size() || waited != 230) return false;
+        {'a', 0x08, 0}, {'a', 0x40, 2500}, {'a', 0x44, 2500}, {'a', 0x04, 0x30},
+        {'d', 0, 5000}, // without it auto mode ran on the board with DATA at 0 (tsadc_rk3568.hpp kSourceSettleUs)
+        {'a', 0x04, 0x33}};
+    if (writes.size() != want.size() || waited != 5230) return false;
     for (size_t i = 0; i < want.size(); ++i)
         if (writes[i].block != want[i].block || writes[i].off != want[i].off || writes[i].val != want[i].val)
             return false;

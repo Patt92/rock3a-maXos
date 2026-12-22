@@ -12,10 +12,10 @@ measurements and the bring-up log are in [ROCK3A.md](ROCK3A.md#mali-g52-experime
 |---|---|
 | Kernel driver | Powers and identifies the GPU at boot, MMU address spaces, job submission on slots 0 and 1, fault recovery by soft reset. Polled, no interrupts. |
 | WindowServer | Renders on the Mali-G52 from its AIR shaders, login window and session drawn correctly (seen through a PiKVM). |
-| Other processes | Since 2026-12-22 every process may use the GPU, each in its own GPU address space. Passes that need MSAA, depth or several colour targets still run on the CPU. |
+| Other processes | Since 2026-12-22 every process may use the GPU, each in its own GPU address space. RenderBox passes (two colour targets and a stencil attachment, as SecurityAgent's login window draws them) run on the GPU and match the CPU renderer pixel for pixel at the login window. Passes that need MSAA or depth still run on the CPU. |
 | Load | Logged-in idle session: all processes 12 % of one core (114 % with the CPU renderer), load average 0.87. |
 | Default | Off after every boot. Turned on per boot (see below); a GPU problem cannot outlive a reboot. |
-| Not checked | Long runs, many clients at once, the driver's resource limits, a render target on read-only memory. |
+| Not checked | Long runs, many clients at once, the driver's resource limits, a render target on read-only memory, RenderBox passes of a logged-in session compared against the CPU. |
 
 ## Turning it on
 
@@ -85,7 +85,12 @@ WindowServer / app
 - **Passes** (`mfmali_draw.c`, `mfmali_pass.c`, `mfmali_frag.c`): at pass end the recorded draws become one
   vertex+tiler chain and a fragment job. Load actions are a preload draw from the attachment, clears use
   the tile buffer clear. A pass that loads its target is bounded to the tiles its draws can touch (scissor
-  cut to the triangles' extent), so a blinking caret no longer rewrites the whole 1080p target.
+  cut to the triangles' extent), so a blinking caret no longer rewrites the whole 1080p target. A pass
+  may have up to four colour targets (each with its own blend descriptor and write mask) and a stencil
+  attachment that is cleared or undefined at the start and not stored: the stencil buffer exists only in
+  the tile buffer. Stencil test and operations come from the draw's state; two-sided stencil is refused.
+- **Fragment position**: a fragment function's `[[position]]` input is read as the frag coord (pixel
+  centre, `LD_VAR_SPECIAL` for z and 1/w), not as a varying; on v7 the position is no vertex output.
 - **Descriptors** (`mfmali_desc.c`, `mfmali_blend.c`): linear 2D and 3D textures, samplers, BGRA/RGBA8,
   RGBA16Float, 10-bit and integer formats. Fixed-function blending where the hardware allows it, Mesa's
   blend shaders otherwise (RGBA16Float). Framebuffer fetch reads the tile buffer (`load_tile_pan`).
@@ -101,9 +106,11 @@ WindowServer / app
 ### What still runs on the CPU
 
 A pass goes to the GPU only if every draw in it is supported; otherwise the whole pass is drawn by mfcpu
-and the reason is logged. Not on the GPU yet: MSAA, depth/stencil, several colour targets (RenderBox),
-shaders above 10 000 NIR instructions without a cache entry, pipelines created after the shader-code
-region is full (code is never freed).
+and the reason is logged. Not on the GPU yet: MSAA, depth attachments, a stencil attachment that is
+loaded or stored, two-sided stencil, more than four colour targets, fragment functions that write depth
+or stencil, shaders above 10 000 NIR instructions without a cache entry, pipelines created after the
+shader-code region is full (code is never freed). A pipeline whose GPU program is still being compiled
+in the background is drawn by the CPU until the program is ready.
 
 ## Findings that cost the most time
 
@@ -117,6 +124,8 @@ region is full (code is never freed).
 | IMPRECISE_FAULT `0x5b` / `0x51` in 36 % of glass passes | Mesa compiled with no GPU model, assumed v7.0 and emitted `CLPER_OLD`, which the v7.4 core rejects. With the G52 r1 model: 2800 passes, 0 failures. |
 | `0x5b` with sampler 16 | Constexpr samplers sat above the sampler table Mesa sizes from the used textures; moved below 16. |
 | Grey login wallpaper | Not a GPU bug: SecurityAgent decoded the 4K HEIC in software after the only full-screen pass. The image now ships a PNG in `/var/db/Wallpapers/<uid>/`. |
+| RenderBox strokes (the login clock's digits) missing on the GPU | The stroke vertex function declares `[[vertex_id]]` as `ushort`; air2nir put the 32-bit id into its 16-bit arithmetic (invalid NIR). Bifrost then doubled the 16-bit constants (`corner < 2` became `< 0x20002`), every stroke quad collapsed to no area. Built-in integer inputs are now cast to the declared type (`tests/graphics/air-unit/vertex_id_ushort.ll`). |
+| RenderBox plane draws wrote nothing on the GPU | The fragment `[[position]]` input was a varying filled with a constant, so the function saw position 0 and failed its bounds test. WindowServer's shaders use the position only for dither noise, which hid it. Now read as the frag coord. |
 | WindowServer at 85–115 % while idle | First the Pi's hand-written rasteriser, then a 33 MB copy of the wallpaper per pass; fixed by the AIR path for every pipeline and in-place no-copy buffers. |
 
 ## Tools and tests
@@ -131,7 +140,12 @@ region is full (code is never freed).
   the NIR behind a cache key. `mali_decode.c` decodes pass dumps.
 - On the board: pass dumps `/private/tmp/mfmali-fail-N.bin`, framebuffer shots with
   `touch /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`), diagnostic letters in
-  `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`).
+  `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`). Letter `C` draws every pass of at most 512x512 with a
+  second colour target or a stencil attachment on the GPU and again on the CPU, logs the differing pixels
+  (`CMP:` lines), keeps the CPU's result and names the first draw that differs in the first three such
+  passes of a process. Letter `X` writes every pipeline's AIR to `/private/tmp/mfair` for the host survey.
+- Host: `BIFROST_MESA_DEBUG=shaders,internal` with `mali_pipe_survey` prints the lowered NIR and the
+  Bifrost assembly of a dumped pipeline; that is how the doubled constants were found.
 - `tests/metal/rock3a_mfcpu_probe.m` renders the same passes with the GPU path off and on and compares
   every pixel.
 
@@ -154,3 +168,8 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
 - The first `fixed_vert_lph_spc/fixed_frag_lph_cpf` 1080p pass after boot failed with exception `0x04` on
   two of three boots; cause unknown.
 - No clock or voltage scaling; the GPU runs at the rate BL31 set.
+- A change in air2nir or in the NIR passes changes the cache key of the uber shader; its entries must
+  then be rebuilt on the host (`MFMALI_NIR_LIMIT=200000 MFMALI_CACHE_OUT=DIR mali_pipe_survey …` from the
+  board's `/private/tmp/mfmali-pipe-N.bin`), or WindowServer draws those passes on the CPU. The committed
+  `prebuilt/` bundle (mali45) matches its own cache; a bundle built from the current source needs the
+  entries rebuilt after the fragment-position change.

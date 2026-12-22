@@ -38,7 +38,8 @@ Host checks: `bash scripts/check-rock3a.sh` (no Apple files, no board, no sudo).
 On the board (first verified on macOS 27.2.1, see the [status table](docs/ROCK3A.md#status-2026-12-21)): boot from NVMe,
 Ethernet with SSH, HDMI 1080p at 60 Hz or 50 Hz (`rock3a_hdmi_hz=50`, for a PiKVM V3), USB keyboard and
 mouse on both USB 3 ports (the OTG port with `rock3a_usb_otg=1`), the boot logo, the login window with its
-wallpaper, and login. Not working or not checked: temperature sensor (set-up code ready, not booted yet), HDMI hotplug/EDID, USB SuperSpeed,
+wallpaper, login, and the CPU/GPU temperature sensors (read-only, no over-temperature shutdown). Not working or
+not checked: HDMI hotplug/EDID, USB SuperSpeed,
 the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, a fresh installation from a built image.
 
 ### Mali-G52 GPU (experimental, optional)

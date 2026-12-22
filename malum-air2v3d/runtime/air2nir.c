@@ -686,6 +686,7 @@ static void io_store(struct ctx *c, nir_variable *var, nir_def *d) {
     nir_store_var(&c->b, var, d, nir_component_mask(d->num_components));
 }
 
+/* A system value as the argument type it is read through (uint or ushort, scalar or vector). */
 static nir_def *cast_compute_sysval(nir_builder *b, nir_def *v, LLVMTypeRef ty) {
     unsigned n, bits;
     bool f;
@@ -894,10 +895,10 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
                 new_val(c, arg, AV_VALUE)->def = io_load(c, var, ty);
             }
         } else if (!strcmp(kind, "air.sample_id") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_sample_id(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_sample_id(b), ty);
         } else if (!strcmp(kind, "air.sample_mask_in") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
             /* the samples of the pixel the primitive covers (V3D: MSF) */
-            new_val(c, arg, AV_VALUE)->def = nir_load_sample_mask_in(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_sample_mask_in(b), ty);
         } else if (!strcmp(kind, "air.position") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
             /* V3D reads the fragment position as an FS input at VARYING_SLOT_POS
           * (what nir_lower_sysvals_to_varyings makes of gl_FragCoord). */
@@ -966,14 +967,18 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
                 nir_vec2(b, nir_channel(b, pc, 0), nir_fsub_imm(b, 1.0, nir_channel(b, pc, 1)));
             c->info->reads_point_coord = true;
         } else if (!strcmp(kind, "air.vertex_id")) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_vertex_id(b);
+            /* The argument may be ushort (RenderBox's stroke function); its arithmetic is 16-bit then, and a
+             * 32-bit value in it is invalid NIR: Bifrost doubled the 16-bit constants it met there (x < 2
+             * became x < 0x20002). */
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_vertex_id(b), ty);
         } else if (!strcmp(kind, "air.instance_id")) {
             /* Metal's instance_id counts from baseInstance; V3D's starts at 0 */
-            new_val(c, arg, AV_VALUE)->def = nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b));
+            new_val(c, arg, AV_VALUE)->def =
+                cast_compute_sysval(b, nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b)), ty);
         } else if (!strcmp(kind, "air.base_instance")) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_base_instance(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_base_instance(b), ty);
         } else if (!strcmp(kind, "air.base_vertex")) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_base_vertex(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_base_vertex(b), ty);
         } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_grid")) {
             /* (a tile function's thread positions and indices: tile_thread, below - these generic
           * branches used to come first and shadowed it, so tile functions ran row-major threads

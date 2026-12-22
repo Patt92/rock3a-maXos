@@ -48,6 +48,29 @@ class TestRock3aMfcpu(unittest.TestCase):
         self.assertEqual((compiled, ran), (translated, translated), last)
 
 
+@unittest.skipUnless((BIN/'air_dump').exists() and shutil.which('llvm-as'),
+                     'mfcpu host build or llvm-as missing (scripts/build-rock3a-mfcpu.py)')
+class TestRock3aAirSystemValues(unittest.TestCase):
+    def test_ushort_vertex_id_is_narrowed(self):
+        """A [[vertex_id]] declared ushort is read as 16 bits: with the 32-bit system value in its 16-bit
+        arithmetic the Mali compiler doubled the constants (vid & 3 < 2 became < 0x20002) and RenderBox's
+        stroke quads had no area."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bc = Path(tmp)/'vertex_id_ushort.bc'
+            subprocess.run(['llvm-as', ROOT/'tests/graphics/air-unit/vertex_id_ushort.ll', '-o', bc], check=True,
+                           capture_output=True, text=True)
+            r = subprocess.run([BIN/'air_dump', bc, 'vid_corner'], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        vid = next(l.split()[1] for l in lines if '@load_vertex_id' in l)
+        narrowed = next((l.split()[1] for l in lines if f'= u2u16 {vid}' in l and l.split()[:1] == ['16']), None)
+        self.assertIsNotNone(narrowed, r.stdout)
+        for l in lines:
+            if ' = ' in l and vid in l.split(' = ', 1)[1].replace(',', ' ').split():
+                self.assertIn('u2u16', l, 'the 32-bit vertex id is used directly: ' + l)
+        self.assertTrue(any(l.split()[:1] == ['16'] and f'= iand {narrowed}' in l for l in lines), r.stdout)
+
+
 @unittest.skipUnless(shutil.which('cc'), 'no host C compiler')
 class TestRock3aCpuBufferRequests(unittest.TestCase):
     def test_cpu_bo(self):

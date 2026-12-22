@@ -24,7 +24,7 @@ evidence predates it); 27.2.1 stays supported.
 | Mali-G52 | Power-up, MMU, compute and render jobs from WindowServer's own shaders (M1–M10). Since bundle mali36 (compiler given the G52 r1 model) 0 of 2800 WindowServer passes failed on the login screen. | [Mali-G52](#mali-g52-experimental-boot-arg-rock3a_mali1-default-off) |
 | Login wallpaper | Full screen after the cached `Wallpaper.png` was created on the board. | PiKVM and framebuffer dump, 2026-12-21 |
 
-Not working or not checked: TSADC (set-up code new on 2026-12-22, not yet booted; before it `temp-`), HDMI hotplug/EDID, USB SuperSpeed,
+Not working or not checked: HDMI hotplug/EDID, USB SuperSpeed,
 the black USB 2.0 ports, Wi-Fi, Bluetooth, audio, LEDs, 8 GB boards.
 
 Running configuration (2026-12-21): BOOT `build/rock3a-boot-mali51/BOOT-disk0s1.new.img` (`3b68b653…`, kernel
@@ -237,14 +237,21 @@ Linux 6.18 `rockchip_thermal.c` (`rk3568_tsadc_data`, `rk_tsadcv7_initialize`):
 2. Ungates `pclk_tsadc`, `clk_tsadc_tsen` and `clk_tsadc`, then holds the three TSADC resets for 15 µs.
 3. Sets controller timing (2.5 ms auto period, debounce 4) and the GRF analog enable, with the TRM's waits
    of at least 10 µs and 90 µs.
-4. Enables channel 0 (CPU) and channel 1 (GPU) in auto mode with Q_SEL. The code table is Linux's
-   `rk3568_code_table`, -40 to 125 °C.
+4. Enables the sources of channel 0 (CPU) and channel 1 (GPU), waits 5 ms, then starts auto mode with
+   Q_SEL. The code table is Linux's `rk3568_code_table`, -40 to 125 °C. The 5 ms are not in the TRM or in
+   Linux's code; see the board results below.
 
 The kext then waits up to 50 ms for a conversion. A first reading outside -20…105 °C stops the sensor
 instead of publishing it, because that points to a wrong clock or analog setup. Results go to the kernel
 log as `[ROCK3A-TSADC] Malum setup: CPU … mC, GPU … mC`, and to the platform service as
 `Rock3aCpuMilliC`/`Rock3aGpuMilliC` with `Rock3aCpuTempValid`/`Rock3aGpuTempValid`, refreshed every 2 s.
-To read them: `ioreg -rd1 -c IOPlatformExpertDevice | grep Rock3a`.
+To read them: `ioreg -l -w0 | grep "Rock3aTsadc\|MilliC\|TempValid"`.
+
+The boot's kernel log lines are not readable later (they have left `dmesg` within minutes and do not reach
+the unified log), so the outcome is a property too: `Rock3aTsadcState` is 0 running, 1 off by boot
+argument, 2 gpll_100m not running, 3 no conversion within 50 ms, 4 implausible first reading, 5 reader
+thread not started. Next to it: `Rock3aTsadcClksel51`, `Gate26`, `Softrst24`, `Softrst29`, `GrfCon` as read
+at that moment and `Rock3aTsadcAutoCon`, `Data0`, `Data1` (raw, refreshed with the temperatures).
 
 **Deliberately not enabled:** TSHUT. `INT_EN` stays 0, so the 95 °C comparator is set but routed neither to
 the PMIC GPIO (`hw-tshut-mode = 1` in the ROCK 3A DTS) nor to the CRU. There is no hardware

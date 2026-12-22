@@ -84,18 +84,23 @@ static bool lower_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *data) {
 
 /* air2nir -> NIR with IO intrinsics: [[attribute(n)]] at base n, other inputs and outputs numbered in order
  * (the varying layout remaps the vertex outputs, the fragment inputs keep their own order). */
-/* [[point_coord]] arrives as an input at VARYING_SLOT_PNTC (air2nir.c). On v7 that slot is no vertex output
- * (pan_varying_collect_formats reaches UNREACHABLE on it); panfrost reads it as a system value through
- * LD_VAR_SPECIAL (pan_nir_lower_var_special_pan, run by bifrost_postprocess_nir). Metal leaves it undefined
- * outside point draws, which QuartzCore's fixed_frag_lph_cpf variants are compiled with but drawn without. */
-static bool lower_point_coord_input(nir_builder *b, nir_intrinsic_instr *intr, void *data) {
+/* [[point_coord]] and the fragment [[position]] arrive as inputs at VARYING_SLOT_PNTC and VARYING_SLOT_POS
+ * (air2nir.c, as V3D reads them). On v7 neither is a vertex output: pan_varying_collect_formats reaches
+ * UNREACHABLE on PNTC, and POS became an LD_VAR of a varying no buffer backs, so the function saw position 0
+ * (RenderBox's plane functions test it against their bounds and drew nothing). panfrost reads both as system
+ * values (frag coord: pixel + 0.5 and LD_VAR_SPECIAL for z and 1/w; bifrost_postprocess_nir). Metal leaves the
+ * point coordinate undefined outside point draws, which QuartzCore's fixed_frag_lph_cpf variants are compiled
+ * with but drawn without. */
+static bool lower_special_input(nir_builder *b, nir_intrinsic_instr *intr, void *data) {
     (void)data;
     if (intr->intrinsic != nir_intrinsic_load_deref) return false;
     nir_variable *var = nir_intrinsic_get_var(intr, 0);
-    if (!var || var->data.mode != nir_var_shader_in || var->data.location != VARYING_SLOT_PNTC) return false;
+    if (!var || var->data.mode != nir_var_shader_in ||
+        (var->data.location != VARYING_SLOT_PNTC && var->data.location != VARYING_SLOT_POS))
+        return false;
     b->cursor = nir_before_instr(&intr->instr);
-    nir_def *pc = nir_load_point_coord(b);
-    nir_def_replace(&intr->def, nir_trim_vector(b, pc, intr->def.num_components));
+    nir_def *v = var->data.location == VARYING_SLOT_PNTC ? nir_load_point_coord(b) : nir_load_frag_coord(b);
+    nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
     return true;
 }
 
@@ -114,9 +119,9 @@ static bool lower_instance(nir_builder *b, nir_intrinsic_instr *intr, void *data
     return true;
 }
 
-static bool remove_point_coord_var(nir_variable *var, void *data) {
+static bool remove_special_var(nir_variable *var, void *data) {
     (void)data;
-    return var->data.location == VARYING_SLOT_PNTC;
+    return var->data.location == VARYING_SLOT_PNTC || var->data.location == VARYING_SLOT_POS;
 }
 
 static nir_shader *from_air(const struct mfrp_pipeline_desc *d, const void *bitcode, size_t size, const char *name,
@@ -140,23 +145,14 @@ static nir_shader *from_air(const struct mfrp_pipeline_desc *d, const void *bitc
     NIR_PASS(_, s, nir_lower_io_array_vars_to_elements_no_indirects, false);
     NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
     if (s->info.stage == MESA_SHADER_FRAGMENT) {
-        NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_point_coord_input, nir_metadata_control_flow, NULL);
-        const nir_remove_dead_variables_options pc_opts = {.can_remove_var = remove_point_coord_var};
-        NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, &pc_opts);
+        NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_special_input, nir_metadata_control_flow, NULL);
+        const nir_remove_dead_variables_options special = {.can_remove_var = remove_special_var};
+        NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, &special);
     }
-    /* A fragment [[position]] input takes index 0: inputs the backend removes later leave empty slots with
-     * location 0 in the collected formats, and pan_varying_layout_find_slot stops at the first slot with the
-     * location it looks for - an empty one before POS hid POS (pan_nir_resize_varying_io then faulted). */
     unsigned next_in = 0, next_out = 0;
-    if (s->info.stage == MESA_SHADER_FRAGMENT)
-        nir_foreach_shader_in_variable(var, s)
-            if (var->data.location == VARYING_SLOT_POS) next_in = 1;
     nir_foreach_variable_with_modes(var, s, nir_var_shader_in | nir_var_shader_out) {
         const bool attr = s->info.stage == MESA_SHADER_VERTEX && var->data.mode == nir_var_shader_in;
-        const bool frag_pos = s->info.stage == MESA_SHADER_FRAGMENT && var->data.mode == nir_var_shader_in &&
-                              var->data.location == VARYING_SLOT_POS;
-        var->data.driver_location = attr       ? var->data.location - VERT_ATTRIB_GENERIC0
-                                    : frag_pos ? 0u
+        var->data.driver_location = attr ? var->data.location - VERT_ATTRIB_GENERIC0
                                     : var->data.mode == nir_var_shader_in ? next_in++ : next_out++;
     }
     NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out, type_size_vec4,
@@ -432,8 +428,7 @@ static bool interface_supported(const struct mfmali_program *p, char *err, size_
     const struct pan_varying_layout *fl = &p->fs.info.varyings.formats;
     for (unsigned i = 0; i < fl->count; ++i) {
         const struct pan_varying_slot *fs_slot = pan_varying_layout_slot_at(fl, i);
-        /* the fragment position is read through LD_VAR_SPECIAL, not from a vertex output */
-        if (!fs_slot || fs_slot->location == VARYING_SLOT_POS) continue;
+        if (!fs_slot) continue;
         const struct pan_varying_slot *vs_slot = pan_varying_layout_find_slot(&p->layout, fs_slot->location);
         if (!vs_slot || vs_slot->section != PAN_VARYING_SECTION_GENERIC) {
             snprintf(err, err_size, "GPU: fragment input location %u has no generic vertex output", fs_slot->location);

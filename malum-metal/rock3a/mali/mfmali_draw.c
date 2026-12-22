@@ -272,7 +272,7 @@ static bool varyings(struct emit *e, const struct mfmali_program *p, uint32_t co
             cfg.stride = buf_stride[i];
             cfg.size = buf_stride[i] * count;
         }
-    /* empty layout slots (a fragment function reading its position has one) hold a constant varying:
+    /* empty layout slots (an input the backend removed) hold a constant varying:
      * a zeroed descriptor faults the fragment job (IMPRECISE_FAULT, WindowServer's blur passes) */
     for (unsigned i = 0; i < vl->count; ++i)
         if (!pan_varying_layout_slot_at(vl, i))
@@ -304,13 +304,6 @@ static bool varyings(struct emit *e, const struct mfmali_program *p, uint32_t co
     for (unsigned i = 0; i < fl->count; ++i) {
         const struct pan_varying_slot *fslot = pan_varying_layout_slot_at(fl, i);
         if (!fslot) continue;
-        if (fslot->location == VARYING_SLOT_POS) { /* read through LD_VAR_SPECIAL; the slot needs a valid entry */
-            pan_cast_and_pack(fs + i * pan_size(ATTRIBUTE), ATTRIBUTE, cfg) {
-                cfg.offset_enable = false;
-                cfg.format = MALI_CONSTANT << 12;
-            }
-            continue;
-        }
         const struct pan_varying_slot *vslot = pan_varying_layout_find_slot(vl, fslot->location);
         const unsigned type = nir_alu_type_get_base_type(fslot->alu_type) | nir_alu_type_get_type_size(vslot->alu_type);
         pan_cast_and_pack(fs + i * pan_size(ATTRIBUTE), ATTRIBUTE, cfg) {
