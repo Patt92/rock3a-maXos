@@ -2075,8 +2075,28 @@ Still open:
       WindowServer on the Mali-G52 with bundle mali43 at AIR level 2, the login window with the wallpaper
       is complete, no GPU failure and no refused read-only import in the first six minutes.
     - The login window is not idle like the session: 2236 Mali passes and 68 CPU passes in 60 s (37 per
-      second), WindowServer 49.2 s CPU in 60 s, audiomxd 67 % and configd 41 % as before. What redraws
-      there is not determined.
+      second), WindowServer 49.2 s CPU in 60 s, audiomxd 67 % and configd 41 % as before.
+  - What redraws at the login window, and passes bounded to what they change (bundle mali45, 2026-12-22):
+    - The draw list of the 1920x1080 pass (`touch /private/tmp/malum_shot`) has 11 draws, nine of them with
+      the scissor `893,973 2x16`: the text caret of the password field, which macOS fades in and out. The
+      first and the last draw have a full-screen scissor but small geometry.
+    - Every such pass loaded, drew and wrote back all 8160 tiles and cleaned the CPU cache for the whole
+      16.6 MB target twice. Now `pass_bounds` (`mfmali_draw.c`) takes the union over the draws of the
+      scissor cut to where the triangles lie (`mfcpu_draw_extent` shades the vertices on the CPU; 2-pixel
+      margin; unknown for points, lines, more than 1024 vertices or 16 instances, or a vertex at or behind
+      w = 0), widened to 16-pixel tiles. A pass that loads its target hands these bounds to the framebuffer
+      parameters and the fragment job (as Mesa's `draw_extent`), scissors the load to them and cleans only
+      those rows; a clear covers the target. Knob F restores full-target passes. Host tests:
+      `mali_frag_test` (bounds in descriptor and job) and the extent of a known rectangle in
+      `mfcpu_render_test`.
+    - The scissor alone (bundle mali44) changed nothing: 2283 passes in 60 s, 47.9 s CPU. With the
+      triangle extents: 4587 passes in 60 s for 49.3 s CPU, so a pass costs 10.7 ms instead of 21 ms and
+      the animation gets twice the frames; WindowServer is still busy there as long as the caret
+      animates. No GPU failure in the first nine minutes.
+    - In a session (System Settings and App Store open, then idle): windows drawn correctly (PiKVM),
+      no pass at all in 120 s, WindowServer 0.29 s CPU.
+    - Left per pass: the 33 MB wallpaper is cleaned from the CPU cache whenever a draw binds it
+      (21 of 98 samples of pass end), and the kernel polls for the job.
     - Not checked: long runs, a target on read-only memory (it would fault in the GPU and fail the pass).
   - Pipeline dumps now carry the colour target formats ("MFPIPE02"): the session's second uber-shader
     variant renders to format 80 (BGRA8) instead of 115; both are in the cache of bundle mali40.
