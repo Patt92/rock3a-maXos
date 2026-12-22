@@ -266,6 +266,13 @@ class TestMacBuild(unittest.TestCase):
         self.assertEqual(hashes[0::2], ["arm64", "arm64e"])
         for cdhash in hashes[1::2]:
             self.assertRegex(cdhash, r"^[0-9a-f]{40}$")
+        # besides the executable only the precompiled Mali programs (malum-metal/rock3a/mali/mfmali_cache.h)
+        files = sorted(str(p.relative_to(bundle)) for p in bundle.rglob("*") if p.is_file())
+        cache = [f for f in files if f.startswith("Contents/Resources/mali-cache/")]
+        self.assertEqual(sorted(set(files) - set(cache)), ["Contents/Info.plist", "Contents/MacOS/MalumRock3aMetal"])
+        for name in cache:
+            self.assertRegex(Path(name).name, r"^[0-9a-f]{64}\.bin$")
+            self.assertEqual((bundle / name).read_bytes()[:8], b"MFMC0001")
 
     def test_split_homebrew_lld_is_found(self) -> None:
         spec = importlib.util.spec_from_file_location("tc", ROOT / "scripts/rock3a-toolchain.py")

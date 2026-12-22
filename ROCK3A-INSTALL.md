@@ -63,7 +63,7 @@ rock3a_metal=1 rock3a_mali=1 rock3a_hdmi_hz=50 rock3a_usb_otg=1`.
 ### Metal bundle
 
 The repository carries the bundle that runs on the board in
-[`prebuilt/rock3a-metal/`](prebuilt/README.md), including the Mali-G52 path (build mali37). A fresh
+[`prebuilt/rock3a-metal/`](prebuilt/README.md), including the Mali-G52 path (build mali45). A fresh
 clone uses it, and nothing needs to be built. To use your own build, build it before the BOOT and
 image steps. This needs the macOS SDK in `build/MacOSX.sdk` and the CPU back end and Mali libraries, see
 [docs/ROCK3A.md](docs/ROCK3A.md#cpu-shader-back-end-mfcpu):

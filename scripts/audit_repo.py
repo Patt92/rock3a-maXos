@@ -27,7 +27,9 @@ ACTIVE_DIRS = (
 )
 
 # Mach-O files this project builds itself from its own, Mesa (MIT) and LLVM (Apache-2.0) sources; no Apple
-# code is linked in statically (prebuilt/README.md). Everything else Mach-O stays forbidden.
+# code is linked in statically (prebuilt/README.md). Everything else Mach-O stays forbidden. The bundle's
+# Resources/mali-cache/*.bin are not Mach-O: Mali programs compiled from Apple's QuartzCore shaders, kept by
+# the maintainer's decision (prebuilt/README.md, THIRD_PARTY_NOTICES.md).
 PROJECT_MACHO = frozenset({
     "prebuilt/rock3a-metal/MalumRock3aMetal.bundle/Contents/MacOS/MalumRock3aMetal",
 })

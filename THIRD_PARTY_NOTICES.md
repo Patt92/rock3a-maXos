@@ -50,6 +50,15 @@ the included RK3568 files of the Linux kernel, which are dual-licensed `GPL-2.0+
 redistributed here under the MIT option. Corresponding source: the Linux 6.18.65 tree and Armbian's
 kernel patches for that release.
 
+## ROCK 3A precompiled Mali programs
+
+`prebuilt/rock3a-metal/MalumRock3aMetal.bundle/Contents/Resources/mali-cache/*.bin` (three files) are
+Mali-G52 (Bifrost) programs that this project's `mali_pipe_survey` compiled with Mesa's Panfrost compiler
+(MIT) from two shader functions of macOS 27.3's (26C62) QuartzCore Metal library. The shader functions are
+Apple's and remain under Apple's macOS Software License Agreement; the files are kept in Git by the
+maintainer's decision (2026-12-22) and can be deleted without any effect other than that shader running on
+the CPU. Details: [prebuilt/README.md](prebuilt/README.md).
+
 ## Companion Source Forks
 
 1. **ravynOS / XNU / IOKit / Darwin (`src/ravynos`, branch `macos-bringup`)**
