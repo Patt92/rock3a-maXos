@@ -99,7 +99,12 @@ static bool lower_special_input(nir_builder *b, nir_intrinsic_instr *intr, void 
         (var->data.location != VARYING_SLOT_PNTC && var->data.location != VARYING_SLOT_POS))
         return false;
     b->cursor = nir_before_instr(&intr->instr);
-    nir_def *v = var->data.location == VARYING_SLOT_PNTC ? nir_load_point_coord(b) : nir_load_frag_coord(b);
+    /* Bifrost turns load_frag_coord into the integer pixel coordinate (nir_lower_frag_coord_to_pixel_coord
+     * expects the centre already applied, as panvk's nir_lower_wpos_center does). Metal's [[position]] is
+     * the pixel centre; the GPU path is single-sampled, so the centre is +0.5. */
+    nir_def *v = var->data.location == VARYING_SLOT_PNTC
+                     ? nir_load_point_coord(b)
+                     : nir_fadd(b, nir_load_frag_coord(b), nir_imm_vec4(b, 0.5f, 0.5f, 0.0f, 0.0f));
     nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
     return true;
 }

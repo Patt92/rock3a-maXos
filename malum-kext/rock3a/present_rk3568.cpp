@@ -59,12 +59,13 @@ struct Source {
             return kIOReturnUnsupported;
         }
         // WindowServer's framebuffer surfaces are not CPU-cacheable, and the default kernel mapping
-        // inherits that: a 1080p RGBA16F read took 1.3 s (about 210 ns per load). Read the desktop
-        // through a read-only write-back alias instead, invalidated first so no line from before the
-        // client's writes is used. Nothing writes the alias, so it never holds dirty lines.
-        constexpr IOOptionBits kReadOnly = 0x1000, kCopyback = 0x300;
-        const bool cached = client && !pointer;
-        mapping = kpi_IOMemoryDescriptor_map(md, cached ? kReadOnly | kCopyback : 0);
+        // inherits that: a 1080p RGBA16F read took 1.3 s (about 210 ns per load). Read client surfaces
+        // through a read-only write-back alias instead, cleaned and invalidated first, so the read sees
+        // what the client wrote even while its lines are still dirty in a CPU cache (the A55 caches do
+        // not snoop uncached reads). The uncached pointer read showed an old pointer image next to the
+        // current one (docs/ROCK3A.md). Nothing writes the alias, so it never holds dirty lines.
+        const bool cached = client;
+        mapping = kpi_IOMemoryDescriptor_map(md, map_options(client));
         if (!mapping || kpi_IOMemoryMap_getLength(mapping) < layout.allocation) return kIOReturnIOError;
         const auto addr = kpi_IOMemoryMap_getVirtualAddress(mapping);
         if (!addr || (addr & 3) || addr > UINTPTR_MAX - layout.allocation) return kIOReturnIOError;

@@ -66,6 +66,8 @@ void records() {
     c62[0x18c / 4] = 5;  // layer 2 updated and visible: still outside the supported subset
     CHECK(!decode(c62, sizeof c62, r));
     CHECK(!decode(c62, record_bytes, r) || r.ticket != 2);
+    // Client desktop and pointer surfaces: the cleaned write-back alias, never the uncached default.
+    CHECK(map_options(true) == 0x1300u && map_options(false) == 0u);
     Layout l{kWidth, kHeight, kStride, bytes, bytes, bgra, 4, 0};
     CHECK(l.valid(false) && !l.valid(true));
     auto bad = l;

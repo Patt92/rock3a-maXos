@@ -15,7 +15,8 @@ measurements and the bring-up log are in [ROCK3A.md](ROCK3A.md#mali-g52-experime
 | Other processes | Since 2026-12-22 every process may use the GPU, each in its own GPU address space. RenderBox passes (two colour targets and a stencil attachment, as SecurityAgent's login window draws them) run on the GPU and match the CPU renderer pixel for pixel at the login window. Passes that need MSAA or depth still run on the CPU. |
 | Load | Logged-in idle session: all processes 12 % of one core (114 % with the CPU renderer), load average 0.87. |
 | Default | Off after every boot. Turned on per boot (see below); a GPU problem cannot outlive a reboot. |
-| Not checked | Long runs, many clients at once, the driver's resource limits, a render target on read-only memory, RenderBox passes of a logged-in session compared against the CPU. |
+| Session compare | Logged-in session with knob `C`. Bundle mali54 (2026-12-22): 41 attachment comparisons in Dock processes, 36 identical, five edge differences. Bundle mali55 with the pixel-centre fix (2026-12-23): 36 of 36 identical, see [Open](#open). NotificationCenter's sandbox refuses the GPU client (`0xe00002e2`); it draws on the CPU. |
+| Not checked | Long runs, many clients at once, the driver's resource limits, a render target on read-only memory. |
 
 ## Turning it on
 
@@ -168,6 +169,32 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
 - The first `fixed_vert_lph_spc/fixed_frag_lph_cpf` 1080p pass after boot failed with exception `0x04` on
   two of three boots; cause unknown.
 - No clock or voltage scaling; the GPU runs at the rate BL31 set.
+- RenderBox edge differences between GPU and CPU in a logged-in session (knob `C`, dumps of 2026-12-22):
+  - `plane__vertex/fpba2ja11dheja4`, 160x160 RGBA16Float, scissor 148x148: the GPU writes the last column
+    and row inside the scissor (293 pixels at x = 147 and y = 147), the CPU leaves them untouched.
+  - `plane__vertex/foba2fmda10feja4` and `plane__vertex/fmba15feja4`, 128x128 BGRA8 (the Dock's calendar
+    digits): 427 and 2270 pixels at glyph edges differ by up to 12 % of full scale.
+  - `viba10la3dheja4/fiba10la3dheja4` (instanced triangles into the RG16Float target): a few pixels at the
+    four corners of a rounded rectangle.
+  - Cause of the first case (2026-12-23): on the GPU `[[position]]` was the integer pixel coordinate,
+    0.5 px up and left of Metal's pixel centre. Bifrost's `nir_lower_frag_coord_to_pixel_coord` expects the
+    centre already added (panvk does that with `nir_lower_wpos_center`); `mfmali_pipe.c` did not. The shader
+    is RenderBox's `filter_distance`: it samples a distance texture at p ± d and writes 0 when one of the
+    four points lies outside fixed bounds. With p half a pixel too small, column and row 147 passed on the
+    GPU. The CPU's result (columns 1–146, symmetric) is the right one. Fixed in `lower_special_input`
+    (+0.5 in x and y; the GPU path is single-sampled); host check
+    `TestRock3aMaliFragmentPosition` (fails without the fix). WindowServer's uber shader reads the position
+    too, so its cache entries were rebuilt (`build/mali-cache-274`, bundle mali55).
+  - Session compare with bundle mali55 (2026-12-23 01:25–01:32, knob `C`): 18 passes of
+    `com.apple.dock.extra` (36 attachment comparisons, among them the 160x160 filter passes and the 128x128
+    calendar digits), all with 0 differing pixels (largest difference 3/1000). DockHelper did not draw a
+    compared pass this time, so the corner case is not checked.
+  - Ruled out on the board: the framebuffer descriptor's tie-break rule. With an axis-aligned quad whose
+    right and bottom edges run through pixel centres (x, y = 31.5), all four rule values and both windings
+    gave the top-left result (31×31 pixels), the same as the CPU's rasteriser.
+- NotificationCenter cannot open the GPU client from its sandbox (`0xe00002e2`) and draws on the CPU.
+- WindowServer drew one 1080p pass on the CPU for a 128x128 texture of format 110 with 5 mip levels
+  ("not supported").
 - A change in air2nir or in the NIR passes changes the cache key of the uber shader; its entries must
   then be rebuilt on the host (`MFMALI_NIR_LIMIT=200000 MFMALI_CACHE_OUT=DIR mali_pipe_survey …` from the
   board's `/private/tmp/mfmali-pipe-N.bin`), or WindowServer draws those passes on the CPU. The committed

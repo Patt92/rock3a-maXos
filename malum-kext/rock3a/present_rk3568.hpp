@@ -115,6 +115,13 @@ struct Layout {
     }
 };
 
+// IOMemoryDescriptor::map options for a surface: a client's desktop and pointer are read through a
+// read-only write-back alias (kIOMapReadOnly | kIOMapCopybackCache) that Source::map cleans and
+// invalidates first; the boot self-test writes its own surfaces through the default mapping.
+constexpr uint32_t map_options(bool client) noexcept {
+    return client ? 0x1000u | 0x300u : 0u;
+}
+
 // Private scratch, not kernel stack. Save the unmodified pixels under the cursor so
 // a cursor-only update can restore them without retaining a client's IOSurface.
 struct Composer {

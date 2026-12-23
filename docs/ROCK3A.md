@@ -255,19 +255,56 @@ at that moment and `Rock3aTsadcAutoCon`, `Data0`, `Data1` (raw, refreshed with t
 
 **Deliberately not enabled:** TSHUT. `INT_EN` stays 0, so the 95 °C comparator is set but routed neither to
 the PMIC GPIO (`hw-tshut-mode = 1` in the ROCK 3A DTS) nor to the CRU. There is no hardware
-over-temperature shutdown. There was none before either, since firmware leaves the TSADC off. Routing it
-needs the `tsadc_shutorg` pin mux and a check that a first boot does not run into a reset loop. That is
-a separate step. There is no throttling and no fan control.
+over-temperature shutdown. There was none before either, since firmware leaves the TSADC off. There is no
+throttling and no fan control.
+
+Decision (user, 2026-12-22): TSHUT is not part of the default build; the sensors only report. A wrongly
+routed or mis-set TSHUT resets the board at every boot, and with no UART only a rescue from the Mac gets
+it back. Whoever adds it must keep it off by default behind its own boot argument. It needs the
+`tsadc_shutorg` pin mux (GPIO mode to the RK809) or CRU mode, and a check that the first reading is well
+below the threshold. Watch the temperature yourself under sustained load (see the board results below).
 
 Host test: `tests/rock3a_board_driver.cpp` `tsadc_setup` checks:
-- the exact write sequence and the waits;
+- the exact write sequence and the waits, including the 5 ms before auto mode;
 - that every CRU/GRF write is hi-word masked to TSADC fields;
 - that `INT_EN` is never set;
 - that a clock source that is off leads to no write at all;
 - the readings after setup.
 
-**Not verified on hardware yet:** whether the setup produces conversions on the board, and how accurate the
-values are.
+**Board results (2026-12-22, macOS 27.3.1, one-shot A/B boots of the kernel with only this change):**
+
+- The setup as first written (the two `AUTO_CON` writes of step 4 back to back, as in Linux's code) gave
+  `temp-` on three boots in a row: auto mode ran (`AUTO_CON` = `0x10033`, bit 16), both `DATA` registers
+  stayed 0 for as long as it ran (checked for two minutes). Clocks, gates, resets and the GRF bits read back
+  as written; RK809 LDO7 (`vcca_1v8`) was on at 1.8 V. A warm reboot resets CRU, GRF and TSADC, so every
+  boot starts from the same state.
+- Counted in the kernel at boot, each try from a switched-off sensor (auto mode off, GRF analog bits
+  cleared, resets held, clocks gated for 10 to 28 ms):
+
+  | Variant | Tries without a conversion within 50 ms |
+  |---|---|
+  | As first written | 29 of 40, 9 of 30 |
+  | 1 ms after the clock select and ungate | 10 of 30 |
+  | 1 ms reset pulse | 14 of 30 |
+  | 1 ms after the reset release | 12 of 30 |
+  | 5 ms between the source enables and auto mode | 0 of 30 |
+  | All four waits | 0 of 40, 0 of 30 |
+  | `bring_up` as it is now | 0 of 200 |
+
+  A try that works has both values within 1 ms. A try that failed did not recover by switching auto mode
+  off and on (0 of 29); a controller reset with the analog part left on recovered 10 of them.
+- With the 5 ms wait the driver reports `temp+`, `Rock3aTsadcState` 0 and both values valid on every boot
+  since (three boots). The values follow the load: 83 to 87.5 °C (CPU) while WindowServer builds the login
+  window on the CPU after a boot (load 80 to 110), 77 to 80 °C at the login window with the Mali path on
+  (WindowServer at about 75 % of one core), the GPU sensor 1 to 3 °C below the CPU sensor. Debian on the
+  same board read 58 to 62 °C when idle (2026-12-19).
+
+The kernel with this driver is `rock-boot.img` on the board's BOOT since 2026-12-22 (written without a
+reboot; the same kernel was running as the one-shot test). A boot from that BOOT image has not been tried.
+
+**Not verified:** the accuracy of the values (no second thermometer), the cause inside the TSADC, behaviour
+after a cold power-on (all tests were warm reboots), and the cooling of this board: 87.5 °C is 7.5 °C below
+Linux's shutdown threshold, and this kernel has neither a shutdown nor throttling.
 
 ## Boot screen: logo and progress bar
 
@@ -1237,6 +1274,37 @@ confirmed `"com.apple.WindowServer" => disabled`. Logs: `build/rock3a-ws-trial-c
     (was 520), three IOMFB opens, two `timed out fence`. HIDSTAT: mouse 1272 reports, keyboard 20,
     no errors. The user confirmed: the pointer moves, and the busy cursor and cursor shape changes
     are correct.
+- **Second pointer next to the real one (2026-12-22/23, bundle mali54, Mali path on):**
+  - Observed in the user session over the PiKVM (old kernel `019b45ef…`): a second, narrower pointer
+    exactly 116 px to the right of the real one. It moved with the pointer, at five positions. The
+    user also saw it more often during the busy cursor, sometimes three pointers.
+  - The pointer is a 128×128 BGRA IOSurface; the kernel blends it into the frame (`Composer`).
+    Near the right edge WindowServer clamps the destination to x = 1792 and draws the arrow at
+    columns 101–127 of the surface instead of 2–16 (pointer diagnostic, see below). The ghost is
+    an arrow from such an edge frame that the kernel still read after WindowServer had redrawn
+    the surface.
+  - Observed with a diagnostic kernel that read the pointer through the old, uncached default
+    mapping and published each pointer surface as a platform property: two fresh pointer surfaces
+    right after the WindowServer start contained memory from an earlier owner in rows the arrow
+    does not cover (strings such as `com.apple.menubar-statusItem…`, RGBA16F rows).
+  - Cause (inference, consistent with both observations, not isolated directly): the pointer was
+    the only client surface the kernel read uncached. The A55 caches do not snoop uncached reads,
+    so lines still dirty in a CPU cache (the client's writes, or the kernel's zero fill of fresh
+    pages) were invisible, and the read returned older RAM contents.
+  - Fix (`present_rk3568.cpp` `Source::map`, `map_options`): pointer surfaces of a client are read
+    like the desktop, through a read-only write-back alias that is cleaned and invalidated first
+    (64 KiB per pointer update). Host check in `rock3a_present_driver.cpp`.
+  - Board check, diagnostic kernel `a9e8e21d…` (fix plus a comparison of the uncached read, the
+    alias before the clean and the result), user session 00:14–00:25: about 1100 pointer updates,
+    edge round trips and the busy cursor (System Settings stopped with `kill -STOP`). No second
+    pointer in the KVM picture. All comparisons were identical. That is expected: the first clean
+    of a surface already brings the RAM up to date, so the comparison cannot show the state before
+    the fix.
+  - The kernel without diagnostics (`d9835109…`, trust cache switched to bundle mali55: `f08b0b97…`) booted
+    as one-shot on 2026-12-23 01:04; in the user session afterwards an edge round trip again showed one
+    pointer. Since 01:35 it is `rock-boot.img` on BOOT (`7d8bbb52…`, standard boot scripts, no A/B files),
+    written without a reboot; a boot from that BOOT is not tested yet.
+  - Not verified: whether the ghost also stays away over hours.
 - **Keyboard at the login window (2026-12-20, no kernel change):**
   - Observed: the keyboard works end to end. HIDSTAT counts its reports, and WindowServer logs
     `kCGSEventKeyDown` delivered to `<keyboardFocus; SecurityAgent; token: viewbridge-key-window>`

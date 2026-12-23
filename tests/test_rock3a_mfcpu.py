@@ -71,6 +71,34 @@ class TestRock3aAirSystemValues(unittest.TestCase):
         self.assertTrue(any(l.split()[:1] == ['16'] and f'= iand {narrowed}' in l for l in lines), r.stdout)
 
 
+SURVEY = ROOT/'build/mali-m3/mali_pipe_survey'
+
+
+@unittest.skipUnless(SURVEY.exists() and shutil.which('llvm-as'),
+                     'Mali host survey or llvm-as missing (scripts/build-rock3a-mali-m3.py survey)')
+class TestRock3aMaliFragmentPosition(unittest.TestCase):
+    def test_position_is_the_pixel_centre(self):
+        """[[position]] on the GPU path is the pixel centre like on the CPU (x + 0.5): Bifrost's frag coord is
+        the integer pixel coordinate, and without the offset RenderBox's distance filter wrote one more column
+        and row than the CPU (session compare #4/#13, 2026-12-22)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for fixture, function in (('vertex_id_ushort', 'vid_corner'), ('frag_position', 'frag_position')):
+                subprocess.run(['llvm-as', ROOT/f'tests/graphics/air-unit/{fixture}.ll', '-o', Path(tmp)/f'{function}.bc'],
+                               check=True, capture_output=True, text=True)
+            report = Path(tmp)/'report.txt'
+            r = subprocess.run([SURVEY, tmp, 'vid_corner', 'frag_position', report], capture_output=True, text=True,
+                               timeout=120, env={'BIFROST_MESA_DEBUG': 'shaders,internal'})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('vid_corner/frag_position: ok', report.read_text())
+        fs = (r.stdout + r.stderr).split('name: frag_position', 1)[1].split('name: ', 1)[0].splitlines()
+        fs = [l.strip() for l in fs]
+        coord = next(l.split()[1] for l in fs if '@load_pixel_coord' in l)
+        for axis in ('x', 'y'):
+            f = next(l.split()[1] for l in fs if l.endswith(f'u2f32 {coord}.{axis}'))
+            self.assertTrue(any(f'= fadd {f}, ' in l and l.endswith('(0.500000)') for l in fs),
+                            f'{axis}: the pixel coordinate is used without the centre offset')
+
+
 @unittest.skipUnless(shutil.which('cc'), 'no host C compiler')
 class TestRock3aCpuBufferRequests(unittest.TestCase):
     def test_cpu_bo(self):
