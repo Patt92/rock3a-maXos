@@ -61,6 +61,9 @@ the CPU. Details: [prebuilt/README.md](prebuilt/README.md).
 
 ## Companion Source Forks
 
+The `patches/`, `arm64/` and `tools/` trees named in items 1 to 5 (last kept under `old/`) were removed from
+the working tree on 2026-12-23. They exist only in the Git history; these notices stay for that history.
+
 1. **ravynOS / XNU / IOKit / Darwin (`src/ravynos`, branch `macos-bringup`)**
    - Upstream repository: `https://github.com/ravynsoft/ravynos.git`
    - Pinned base commit: `60aa4ff4b16a54ef8cc1a9ea656b8a827b3419b7` (`darwin`)

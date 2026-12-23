@@ -130,13 +130,6 @@ authorized_keys*
 !/prebuilt/rock3a-metal/MalumRock3aMetal.bundle/Contents/Resources/mali-cache/*.bin
 known_hosts*
 kcpassword
-/old/tools/vendor/
-/old/arm64/tools/qemu-source/
-/old/arm64/build/
-/old/arm64/downloads/
-/old/arm64/images/
-/old/arm64/logs/
-/old/arm64/src/
 !/old/malum-bmc/*.png
 
 # Local image configuration (may hold a password) and inputs.
