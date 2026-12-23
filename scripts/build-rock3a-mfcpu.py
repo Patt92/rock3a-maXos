@@ -19,7 +19,7 @@ AIR = ROOT / 'malum-air2v3d/runtime'
 CPU = ROOT / 'malum-metal/rock3a/cpu'
 C_SOURCES = [AIR / 'air2nir.c', AIR / 'air_stitch.c',
              *(CPU / f'mfcpu_{n}.c' for n in ('options', 'prog', 'alu', 'exec', 'tex', 'texop', 'mem', 'vertex',
-                                                         'raster', 'draw', 'pass', 'api'))]
+                                                         'raster', 'draw', 'pipeline', 'pass', 'api'))]
 CXX_SOURCES = [AIR / 'air2nir_passes.cpp']
 TOOLS = {name: ROOT / f'tests/mfcpu/{name}.c' for name in ('air_survey', 'air_dump', 'mfcpu_survey',
                                                                    'mfcpu_render_test', 'alu_equiv_test', 'vs_diff')}

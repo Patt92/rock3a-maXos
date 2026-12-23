@@ -489,7 +489,7 @@ static unsigned nir_shader_instr_count(nir_shader *s) {
     return n;
 }
 
-struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
+static struct mfmali_program *build_program(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
                                             const struct mf_air_constants *fs_fc, char *err, size_t err_size) {
     if (!d->fs_bitcode || !d->rasterization_enabled || d->sample_count > 1 || d->alpha_to_coverage ||
         d->alpha_to_one || d->depth_format) {
@@ -554,6 +554,30 @@ struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, 
         mfmali_program_free(p);
         return NULL;
     }
+    return p;
+}
+
+/* The user's program cache around build_program. Not with the diagnostic knob G, which replaces functions. */
+static bool program_key(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
+                        const struct mf_air_constants *fs_fc, uint8_t key[MFMALI_CACHE_KEY_BYTES]) {
+#ifndef MFMALI_SURVEY
+    if (mfmali_knob('G')) return false;
+#endif
+    return mfmali_cache_program_key(d, vs_fc, fs_fc, key);
+}
+
+struct mfmali_program *mfmali_program_cached(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
+                                             const struct mf_air_constants *fs_fc) {
+    uint8_t key[MFMALI_CACHE_KEY_BYTES];
+    return program_key(d, vs_fc, fs_fc, key) ? mfmali_cache_load_program(key) : NULL;
+}
+
+struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
+                                            const struct mf_air_constants *fs_fc, char *err, size_t err_size) {
+    uint8_t key[MFMALI_CACHE_KEY_BYTES];
+    const bool keyed = program_key(d, vs_fc, fs_fc, key);
+    struct mfmali_program *p = build_program(d, vs_fc, fs_fc, err, err_size);
+    if (p && keyed) mfmali_cache_store_program(key, p);
     return p;
 }
 

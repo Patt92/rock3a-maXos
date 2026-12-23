@@ -14,7 +14,9 @@ enum class Fault { None, AsStuck, NoRun, Busy, ReadOnly, WrongType };
 struct Clock {
     uint64_t t = 0;
     uint64_t now_us() const { return t; }
-    void delay_us(uint32_t us) { t += us; }
+    uint64_t spun = 0;
+    void delay_us(uint32_t us) { t += us, spun += us; }
+    void sleep_ms(uint32_t ms) { t += ms * 1000u; }
 };
 
 alignas(4096) uint8_t ram[kPages * kPage];
@@ -192,6 +194,18 @@ bool timeout_stops_slot() {
     return r.outcome == Outcome::kTimeout && r.stopped && r.value == 0 && b.clock.t >= kJobTimeoutUs;
 }
 
+// A pass longer than the former 100 ms limit is not stopped, and the wait sleeps instead of spinning.
+bool long_job_completes() {
+    Clock clock;
+    const bool done = wait_job(clock, [&] { return clock.t >= 300000u; });
+    Clock quick;
+    const bool soon = wait_job(quick, [&] { return quick.t >= 200u; });
+    Clock never;
+    const bool ended = wait_job(never, [] { return false; });
+    return done && clock.t < 302000u && clock.spun <= kJobSpinUs + 10u && soon && quick.t == 200u && !ended &&
+           never.t >= kJobTimeoutUs && never.t <= kJobTimeoutUs + 2000u;
+}
+
 bool refuses() {
     Bench busy(Fault::Busy);
     const Result a = busy.run();
@@ -210,13 +224,14 @@ bool disables() {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc == 1) return std::puts("writes_value syncs pool layout faults timeout_stops_slot refuses disables") < 0;
+    if (argc == 1) return std::puts("writes_value syncs pool layout faults timeout_stops_slot long_job_completes refuses disables") < 0;
     if (!std::strcmp(argv[1], "writes_value")) return !writes_value();
     if (!std::strcmp(argv[1], "syncs")) return !syncs();
     if (!std::strcmp(argv[1], "pool")) return !pool();
     if (!std::strcmp(argv[1], "layout")) return !layout();
     if (!std::strcmp(argv[1], "faults")) return !faults();
     if (!std::strcmp(argv[1], "timeout_stops_slot")) return !timeout_stops_slot();
+    if (!std::strcmp(argv[1], "long_job_completes")) return !long_job_completes();
     if (!std::strcmp(argv[1], "refuses")) return !refuses();
     if (!std::strcmp(argv[1], "disables")) return !disables();
     return 2;

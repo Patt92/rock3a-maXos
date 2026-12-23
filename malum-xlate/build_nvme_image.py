@@ -55,14 +55,20 @@ DISABLED_SERVICES = {"com.apple.WindowServer": True, "com.apple.DumpPanic": True
 # (a crash report each time, 20+ per boot). Disabled, its clients get an immediate error instead.
 IDLE_DAEMONS = ("com.apple.rapportd", "com.apple.icloud.searchpartyd", "com.apple.backupd", "com.apple.coreduetd",
                 "com.apple.dasd", "com.apple.mobileactivationd")
-# The same for per-user agents, disabled for the first account (uid 501) before it's created. WallpaperAgent's
-# extensions time out without a user keybag, so it only ever shows the fallback still. intelligenceplatformd
-# runs into its own per-process memory limit during first-boot indexing and gets jetsammed.
+# The same for per-user agents, disabled for the first account (uid 501) before it's created.
+# intelligenceplatformd runs into its own per-process memory limit during first-boot indexing and gets
+# jetsammed.
+#
+# com.apple.wallpaper.agent was here until 2026-12-23: its extensions time out without a user keybag, so the
+# agent only ever showed the fallback still. That was on 26B131 with no SEP; on 26C91 the agent starts, reads
+# the bundles under /System/Library/Desktop Pictures and caches their thumbnails. With the label disabled the
+# service is not in the gui domain at all, and System Settings' Wallpaper pane then shows nothing ("Extension
+# process ... exited", com.apple.extensionKit.errorDomain 15): the pane asks WallpaperAgent for its picture
+# list. Enable it for an existing image with `malum-quiet.sh --enable com.apple.wallpaper.agent --uid <uid>`.
 IDLE_AGENTS = ("com.apple.rapportd", "com.apple.duetexpertd", "com.apple.parsecd",
                "com.apple.accessibility.axassetsd", "com.apple.intelligenceflowd",
                "com.apple.intelligenceplatformd", "com.apple.imagent",
-               "com.apple.ap.promotedcontentd", "com.apple.ap.adprivacyd",
-               "com.apple.wallpaper.agent")
+               "com.apple.ap.promotedcontentd", "com.apple.ap.adprivacyd")
 
 
 def run(*cmd: str) -> str:

@@ -66,7 +66,14 @@ inline constexpr uint32_t kJsConfig = (8u << 16) | (3u << 8) | (3u << 12); // AS
 inline constexpr uint32_t kSlotMask = slot_mask(kSlot);
 inline constexpr uint32_t kExceptionDone = 0x01u;
 
-inline constexpr uint32_t kAsTimeoutUs = 100000u, kJobTimeoutUs = 100000u, kStopTimeoutUs = 10000u;
+// A job over the limit is hard-stopped (exception 0x04, TERMINATED) and the CPU draws the pass again. The login
+// window's first pass (1920x1080, 7 full-screen layers of QuartzCore's largest fragment program) takes 2.9 s at
+// 500 MHz, far over the former 100 ms and panfrost's 500 ms; the CPU needs 67 s for it. The waiting thread
+// sleeps, so a generous limit costs nothing but the wait for a GPU that hangs.
+inline constexpr uint32_t kAsTimeoutUs = 100000u, kJobTimeoutUs = 10000000u, kStopTimeoutUs = 10000u;
+// Most chains finish within this time and are polled without giving up the core; after it the waiting
+// thread sleeps between polls, so a long pass does not keep an A55 busy.
+inline constexpr uint32_t kJobSpinUs = 1000u, kJobSleepMs = 1u;
 
 struct Memory {
     uint64_t phys = 0;
@@ -174,6 +181,19 @@ template <typename Gpu, typename Clock> bool disable_as(const Gpu &gpu, Clock &c
     return enable_as(gpu, clock, as, 0u, kTranscfgUnmapped);
 }
 
+/* Wait for a job: poll() for kJobSpinUs, then one look per kJobSleepMs. Bounded in time and in iterations,
+ * like poll(). The caller may hold an IOLock (a mutex) but no spinlock. */
+template <typename Clock, typename Predicate> bool wait_job(Clock &clock, Predicate ready) noexcept {
+    const uint64_t start = clock.now_us();
+    if (poll(clock, kJobSpinUs, 10, ready)) return true;
+    for (uint32_t n = 0; n < kJobTimeoutUs / (kJobSleepMs * 1000u); ++n) {
+        if (clock.now_us() - start >= kJobTimeoutUs) break;
+        clock.sleep_ms(kJobSleepMs);
+        if (ready()) return true;
+    }
+    return ready();
+}
+
 /* The job is run in three stages so the on-demand client can stop between them. */
 template <typename Gpu> bool slot_idle(const Gpu &gpu, uint32_t slot = kSlot) noexcept {
     return gpu.rd32(js_reg(slot, kJsCommandNextOff)) == 0u;
@@ -208,7 +228,7 @@ Result submit(const Gpu &gpu, Clock &clock, uint64_t head, uint32_t shader_prese
     // A page or bus fault in `as` (MMU_INT bits as and as + 16) stalls the job until the space is handled.
     const uint32_t fault_bits = (1u << as) | (1u << (as + 16u));
     auto job_done = [&] { return (gpu.rd32(kJobIntRawstat) & mask) != 0; };
-    bool finished = poll(clock, kJobTimeoutUs, 10, [&] { return job_done() || (gpu.rd32(kMmuIntRawstat) & fault_bits); });
+    bool finished = wait_job(clock, [&] { return job_done() || (gpu.rd32(kMmuIntRawstat) & fault_bits); });
     r.mmu_rawstat = gpu.rd32(kMmuIntRawstat);
     const bool faulted = (r.mmu_rawstat & fault_bits) != 0;
     if (faulted) {

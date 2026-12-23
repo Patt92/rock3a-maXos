@@ -76,6 +76,81 @@ SURVEY = ROOT/'build/mali-m3/mali_pipe_survey'
 
 @unittest.skipUnless(SURVEY.exists() and shutil.which('llvm-as'),
                      'Mali host survey or llvm-as missing (scripts/build-rock3a-mali-m3.py survey)')
+class TestRock3aMaliPrograms(unittest.TestCase):
+    fragment = ROOT/'tests/graphics/air-unit/frag_position.ll'
+
+    def survey(self, tmp, **env):
+        for source, function in ((ROOT/'tests/graphics/air-unit/vertex_id_ushort.ll', 'vid_corner'),
+                                 (self.fragment, 'frag_position')):
+            subprocess.run(['llvm-as', source, '-o', Path(tmp)/f'{function}.bc'], check=True, capture_output=True,
+                           text=True)
+        report = Path(tmp)/'report.txt'
+        r = subprocess.run([SURVEY, tmp, 'vid_corner', 'frag_position', report], capture_output=True, text=True,
+                           timeout=120, env={'MFCPU_LOG': '-', **env})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('vid_corner/frag_position: ok', report.read_text())
+        self.output = r.stdout + r.stderr
+        return report.read_text(), self.output.count('precompiled program from the shader cache')
+
+    def test_16_bit_unorm_textures(self):
+        """R16, RG16 and RGBA16Unorm textures are drawn on the GPU: the 10-bit 4K desktop picture (format 20) and
+        128x128 pictures with mip levels (110) put every 1080p pass on the CPU (2026-12-23)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            line = next(l for l in self.survey(tmp)[0].splitlines() if l.startswith('pixel formats:'))
+        formats = dict(f.split(':') for f in line.split()[2:])
+        words = [formats.get(f) for f in ('20', '60', '110')]
+        self.assertNotIn(None, words)
+        self.assertEqual(len(set(words) | {formats['25'], formats['65'], formats['115']}), 6)
+
+    def test_user_cache(self):
+        """Programs compiled once are read from the user's cache afterwards; a damaged file is compiled and
+        written again, and a directory others may write is not used."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)/'malum-mali'
+            run = lambda build: self.survey(tmp, MFMALI_USER_CACHE=tmp, MFMALI_BUILD_ID=build)[1]
+            # the copy programs share stages, so even the first run finds some of its own
+            first = run('a')
+            files = sorted(cache.glob('*.bin'))
+            self.assertTrue(files)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+            hits = run('b') # another binary: no whole pipelines, but every stage
+            self.assertEqual(hits, first + len(files))
+            good = files[0].read_bytes()
+            half = len(good)//2 # contents lost in a power cut, size unchanged
+            files[0].write_bytes(good[:half] + bytes(b ^ 0xff for b in good[half:]))
+            self.assertLess(run('c'), hits)
+            self.assertEqual(files[0].read_bytes(), good)
+            self.assertEqual([f.name for f in cache.iterdir() if f.suffix not in ('.bin', '.prog')], [])
+            cache.chmod(0o777)
+            self.assertEqual(run('d'), 0)
+
+    def test_program_cache(self):
+        """A pipeline drawn before comes back whole, without translating its AIR (a second on the A55), the same
+        as it was built; another binary or a changed function builds it again, and so does a damaged file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)/'malum-mali'
+            def run(build='a'):
+                report = self.survey(tmp, MFMALI_USER_CACHE=tmp, MFMALI_BUILD_ID=build)[0]
+                return report, 'from the program cache' in self.output
+            built, cached = run()
+            self.assertFalse(cached)
+            self.assertEqual(run(), (built, True))
+            self.assertEqual(run('b'), (built, False))
+            progs = sorted(cache.glob('*.prog'))
+            self.assertEqual(len(progs), 2)
+            for f in progs:
+                data = f.read_bytes()
+                f.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            self.assertEqual(run(), (built, False))
+            self.assertEqual(run(), (built, True))
+            source = (ROOT/'tests/graphics/air-unit/frag_position.ll').read_text()
+            changed = Path(tmp)/'changed.ll'
+            changed.write_text(source + '\ndefine void @unrelated() {\n  ret void\n}\n')
+            self.fragment = changed
+            self.assertEqual(run(), (built, False))
+
+@unittest.skipUnless(SURVEY.exists() and shutil.which('llvm-as'),
+                     'Mali host survey or llvm-as missing (scripts/build-rock3a-mali-m3.py survey)')
 class TestRock3aMaliFragmentPosition(unittest.TestCase):
     def test_position_is_the_pixel_centre(self):
         """[[position]] on the GPU path is the pixel centre like on the CPU (x + 0.5): Bifrost's frag coord is

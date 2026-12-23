@@ -256,7 +256,7 @@ class TestRock3aPeripherals(unittest.TestCase):
                                               "power_timeout", "already_on"])
 
     def test_mali_write_value_job(self):
-        self.run_driver("rock3a_gpu_job_driver", ["writes_value", "syncs", "pool", "layout", "faults", "timeout_stops_slot",
+        self.run_driver("rock3a_gpu_job_driver", ["writes_value", "syncs", "pool", "layout", "faults", "timeout_stops_slot", "long_job_completes",
                                                   "refuses", "disables"])
 
     def test_mali_gpu_address_space(self):

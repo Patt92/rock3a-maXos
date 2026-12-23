@@ -9,6 +9,7 @@
 #include "air2nir.h"
 #include "compiler/glsl_types.h"
 #include "mfcs.h"
+#include "mfmali_desc.h"
 #include "mfmali_pipe.h"
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/pan_nir.h"
@@ -140,7 +141,9 @@ int main(int argc, char **argv) {
             d.fs_size = fs_size;
             d.fs_name = argv[i + 1];
             d.rasterization_enabled = 1;
-            p = mfmali_program_build(&d, NULL, NULL, err, sizeof(err));
+            p = mfmali_program_cached(&d, NULL, NULL); /* as mfcpu_pipeline.c (MFMALI_USER_CACHE) */
+            if (p) printf("pair %s/%s from the program cache\n", argv[i], argv[i + 1]);
+            else p = mfmali_program_build(&d, NULL, NULL, err, sizeof(err));
         } else {
             snprintf(err, sizeof(err), "missing bitcode");
         }
@@ -172,6 +175,11 @@ int main(int argc, char **argv) {
         fprintf(report, "preload type 0x%x attachment %u: %s (fs output 0x%x)\n", types[k % 3], rt, pre ? "ok" : err,
                 pre ? pre->fs.info.bifrost.blend[rt].type : 0);
     }
+    /* the texture and target formats of the GPU path: MTLPixelFormat and hardware format word */
+    fprintf(report, "pixel formats:");
+    for (uint32_t f = 1; f < 600; ++f)
+        if (mfmali_pixel_format(f)) fprintf(report, " %u:0x%x", f, mfmali_hw_format(mfmali_pixel_format(f)));
+    fprintf(report, "\n");
     fprintf(report, "%u of %u pairs compile\n", ok, total);
     fclose(report);
     printf("%u of %u pairs compile\n", ok, total);

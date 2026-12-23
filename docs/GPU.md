@@ -103,6 +103,26 @@ WindowServer / app
   Precompiled programs ship in the bundle (`Contents/Resources/mali-cache/<key>.bin`, key = BLAKE3 over the
   compile inputs and the NIR before the Bifrost back end). A program is used only when its key matches;
   otherwise the shader stays on the CPU. Host and board NIR must come from a clang build of Mesa.
+- **User cache** (`mfmali_cache.c`, 2026-12-23): what the board compiles itself is kept in
+  `$(getconf DARWIN_USER_CACHE_DIR)malum-mali` (WindowServer: below its own subdirectory `WindowServer`), mode
+  0700, every file with a BLAKE3 checksum. `.bin` files are single stages under the key above; `.prog` files are
+  whole pipelines under a key of the caller's input and the bundle's LC_UUID, so a hit skips the AIR
+  translation too (3 ms instead of 1–2 s per QuartzCore pipeline). The CPU program of such a pipeline is made
+  only when the CPU draws it, or in the background for the pass bounds (`mfcpu_pipeline.c`). A new bundle
+  builds each pipeline once more, but from the `.bin` stages. Deleting the directory is safe.
+
+  | WindowServer start at the login window | pipelines built on the board | passes on the CPU | GPU failures |
+  |---|---|---|---|
+  | empty cache (mali56) | 60, 104 s | 54 | 0 |
+  | stages cached (mali56) | 59, 49 s | 54 | 1 (500 ms limit) |
+  | whole pipelines cached (mali57), after a reboot | 0 | 0 of 9984 | 0 |
+
+  | logged-in session, after starting up (mali57) | 123, 879 s of one core | 270 of 40 690, all of them while compiling | 0 |
+
+  The last row is WindowServer's first start with your desktop picture. Its blur and glass specialisations are
+  not among the precompiled entries and take seconds each; after that the session was idle at load below 1.
+  Compiling in the background keeps that start usable (`kill -STOP`ping WindowServer and waiting for the
+  threads ended them all: the load average fell from 145 to 0.9).
 
 ### What still runs on the CPU
 
@@ -127,6 +147,7 @@ in the background is drawn by the CPU until the program is ready.
 | Grey login wallpaper | Not a GPU bug: SecurityAgent decoded the 4K HEIC in software after the only full-screen pass. The image now ships a PNG in `/var/db/Wallpapers/<uid>/`. |
 | RenderBox strokes (the login clock's digits) missing on the GPU | The stroke vertex function declares `[[vertex_id]]` as `ushort`; air2nir put the 32-bit id into its 16-bit arithmetic (invalid NIR). Bifrost then doubled the 16-bit constants (`corner < 2` became `< 0x20002`), every stroke quad collapsed to no area. Built-in integer inputs are now cast to the declared type (`tests/graphics/air-unit/vertex_id_ushort.ll`). |
 | RenderBox plane draws wrote nothing on the GPU | The fragment `[[position]]` input was a varying filled with a constant, so the function saw position 0 and failed its bounds test. WindowServer's shaders use the position only for dither noise, which hid it. Now read as the frag coord. |
+| Exception `0x04` on full-screen passes, then up to 67 s for the same pass on the CPU | TERMINATED: the driver hard-stopped the job at its own limit of 100 ms. The limit is now 10 s, and the waiting thread sleeps after 1 ms of polling (`gpu_mali_job_rk3568.hpp`); 0 failures in 16 000 passes. |
 | WindowServer at 85–115 % while idle | First the Pi's hand-written rasteriser, then a 33 MB copy of the wallpaper per pass; fixed by the AIR path for every pipeline and in-place no-copy buffers. |
 
 ## Tools and tests
@@ -162,12 +183,12 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
 
 ## Open
 
-- Job completion is polled with `kpi_IODelay` steps, so a CPU core busy-waits while the GPU renders.
-  GIC SPI interrupts would remove that.
+- Job completion is polled: 1 ms with `kpi_IODelay` steps, then one look per `kpi_IOSleep(1)`. GIC SPI
+  interrupts would remove the rest of the polling.
 - At the login window the caret animation keeps WindowServer busy (about 4600 small passes per minute);
   each pass still cleans the 33 MB wallpaper from the CPU cache when a draw binds it.
-- The first `fixed_vert_lph_spc/fixed_frag_lph_cpf` 1080p pass after boot failed with exception `0x04` on
-  two of three boots; cause unknown.
+- The login window's first full-screen pass (1920x1080, seven layers of the uber shader) takes 2.9 s on the
+  GPU, about 100 clocks per fragment at 500 MHz (`CLKSEL_CON6` 0x4191: CPLL / 2, assuming U-Boot's 1 GHz CPLL).
 - No clock or voltage scaling; the GPU runs at the rate BL31 set.
 - RenderBox edge differences between GPU and CPU in a logged-in session (knob `C`, dumps of 2026-12-22):
   - `plane__vertex/fpba2ja11dheja4`, 160x160 RGBA16Float, scissor 148x148: the GPU writes the last column
@@ -193,8 +214,10 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
     right and bottom edges run through pixel centres (x, y = 31.5), all four rule values and both windings
     gave the top-left result (31×31 pixels), the same as the CPU's rasteriser.
 - NotificationCenter cannot open the GPU client from its sandbox (`0xe00002e2`) and draws on the CPU.
-- WindowServer drew one 1080p pass on the CPU for a 128x128 texture of format 110 with 5 mip levels
-  ("not supported").
+- Textures of format 20 (R16Unorm, the 3840x2160 desktop picture) and 110 (RGBA16Unorm, 128x128 with 5 mip
+  levels, 384x384) put every 1080p pass that used them on the CPU. 20, 60 (RG16Unorm) and 110 are now mapped in
+  `mfmali_desc.c`. Host-tested; the login window does not use them, a logged-in session is not yet checked.
+- Line primitives (`primitive 1`, single draws in 64 pixel high passes) are drawn on the CPU.
 - A change in air2nir or in the NIR passes changes the cache key of the uber shader; its entries must
   then be rebuilt on the host (`MFMALI_NIR_LIMIT=200000 MFMALI_CACHE_OUT=DIR mali_pipe_survey …` from the
   board's `/private/tmp/mfmali-pipe-N.bin`), or WindowServer draws those passes on the CPU. The committed

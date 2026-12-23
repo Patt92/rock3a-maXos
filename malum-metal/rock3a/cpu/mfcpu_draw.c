@@ -222,9 +222,13 @@ bool mfcpu_draw_extent(const struct mfrp_pass *pass, const struct mfrp_draw_stat
     const struct mfrp_pipeline *pl = st->pipeline;
     r[0] = r[1] = r[2] = r[3] = 0;
     if (!dr->vertex_count || !dr->instance_count) return true;
-    if ((dr->primitive != PRIM_TRIANGLE && dr->primitive != PRIM_TRIANGLE_STRIP) || !pl || !pl->vs ||
+    if ((dr->primitive != PRIM_TRIANGLE && dr->primitive != PRIM_TRIANGLE_STRIP) || !pl ||
         dr->vertex_count > kMaxVertices || dr->instance_count > kMaxInstances)
         return false;
+    if (!mfcpu_pipeline_has_cpu(pl)) {
+        mfcpu_pipeline_want_cpu(st->pipeline); /* known for later passes */
+        return false;
+    }
     uint32_t *ids = malloc((size_t)dr->vertex_count * 4);
     struct mfcpu_vertex *v = malloc((size_t)dr->vertex_count * sizeof(*v));
     char err[160];
@@ -260,6 +264,7 @@ bool mfcpu_draw_extent(const struct mfrp_pass *pass, const struct mfrp_draw_stat
 static bool run_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
                      size_t err_size) {
     const struct mfrp_pipeline *pl = st->pipeline;
+    if (!mfcpu_pipeline_cpu(st->pipeline, err, err_size)) return false;
     const bool strip = dr->primitive == PRIM_TRIANGLE_STRIP || dr->primitive == PRIM_LINE_STRIP;
     const unsigned per = dr->primitive == PRIM_TRIANGLE ? 3 : dr->primitive == PRIM_LINE ? 2 : 1;
     const uint32_t chunk = strip ? dr->vertex_count : CHUNK - CHUNK % per;

@@ -48,6 +48,28 @@ rock3a_usb_otg=1`. The GPU path is on only while `/private/tmp/malum_mali_on` ex
 | Thermal | [TSADC](../malum-kext/rock3a/tsadc_rk3568.cpp): firmware leaves it off on this board, so the kext sets it up as Linux does and publishes CPU/GPU temperatures (`rock3a_tsadc=0` keeps it off). No hardware over-temperature shutdown (TSHUT is not routed), no throttling or fan control. See [Temperature sensors](#temperature-sensors-tsadc). |
 | Halt/restart | The shared halt action requests GMAC and xHCI DMA stop and NVMe normal shutdown. Check logs for timeouts. |
 
+### Background pictures (System Settings > Hintergrundbild)
+
+The pane is an ExtensionKit extension (`Wallpaper.appex`, `com.apple.Wallpaper-Settings.extension`) that asks
+`com.apple.wallpaper.agent` for the picture list. With that label disabled in
+`/private/var/db/com.apple.xpc.launchd/disabled.501.plist` the agent is not in the gui domain at all, the
+extension exits while System Settings hosts it and the pane stays empty ("Extension process
+`Hintergrundbild` exited", `com.apple.extensionKit.errorDomain` 15). Observed on 26C91 on 2026-12-23.
+
+`build_nvme_image.py` no longer disables it (`IDLE_AGENTS`). On an image built before that:
+
+```
+sudo bash scripts/malum-quiet.sh --undo com.apple.wallpaper.agent --uid 501
+```
+
+then log out and in. On the board it is enabled since 2026-12-23 (`"com.apple.wallpaper.agent" => false`).
+The agent then reads `/System/Library/Desktop Pictures` (63 `.madesktop` bundles plus HEIC files and their
+thumbnails, 500 MB) and downloads aerial videos under
+`~/Library/Application Support/com.apple.wallpaper/aerials`. That download (604 MB, and one 4K HEVC decode)
+is what keeps the load high for minutes after a login. Its errors in the agent log (`NSCocoaErrorDomain 4099`,
+`WallpaperExtensionError 3` on the aerials provider) come with the videos still being fetched; the picture
+list does not depend on them.
+
 No Wi-Fi, Bluetooth, onboard audio or LED driver is included in this target.
 USB Bluetooth dongles (e.g. CSR `0a12:0001`) stay unused: the shared xHCI driver sets their
 configuration but binds no interface. `bluetoothd` (26B131) finds dongles only as `IOUSBHostDevice`
@@ -2018,7 +2040,7 @@ Still open:
 - Compile cost: 19 s and 520 MB on the host. On the board (mali37) WindowServer stood still for more than
   15 min inside `bi_register_allocate` on the drawing thread; the GPU path was switched off by hand.
 - Fix (mali22): WindowServer's deferred pipelines get their GPU program from one background thread (utility
-  QoS, `mfcpu_pass.c` `queue_mali`); until it is stored (release/acquire) those draws stay on the CPU. The
+  QoS, now `mfcpu_pipeline.c` `queue_job`); until it is stored (release/acquire) those draws stay on the CPU. The
   compiler guard (`mfmali_guarded`) is now per thread, so the drawing thread's blend/preload compiles do not
   wait for it.
 - Dump finding: the glass draws do have their textures (slots 3 and 4); the first two slots are placeholders.

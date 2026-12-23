@@ -56,9 +56,11 @@ unsigned mfmali_pixel_format(uint32_t mtl) {
     switch (mtl) {
     case 1: f = PIPE_FORMAT_A8_UNORM; break;
     case 10: f = PIPE_FORMAT_R8_UNORM; break;
+    case 20: f = PIPE_FORMAT_R16_UNORM; break; /* luma of a 10-bit desktop picture (3840x2160) */
     case 25: f = PIPE_FORMAT_R16_FLOAT; break;
     case 30: f = PIPE_FORMAT_R8G8_UNORM; break;
     case 55: f = PIPE_FORMAT_R32_FLOAT; break;
+    case 60: f = PIPE_FORMAT_R16G16_UNORM; break;
     case 65: f = PIPE_FORMAT_R16G16_FLOAT; break;
     case 70: f = PIPE_FORMAT_R8G8B8A8_UNORM; break;
     case 71: f = PIPE_FORMAT_R8G8B8A8_SRGB; break;
@@ -66,6 +68,7 @@ unsigned mfmali_pixel_format(uint32_t mtl) {
     case 81: f = PIPE_FORMAT_B8G8R8A8_SRGB; break;
     case 90: f = PIPE_FORMAT_R10G10B10A2_UNORM; break; /* red in the low bits (mfcpu_tex.c PF_RGB10A2) */
     case 94: f = PIPE_FORMAT_B10G10R10A2_UNORM; break; /* blue in the low bits: WindowServer's clock digits */
+    case 110: f = PIPE_FORMAT_R16G16B16A16_UNORM; break;
     case 115: f = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
     case 125: f = PIPE_FORMAT_R32G32B32A32_FLOAT; break;
     /* integer formats (WindowServer's jump-flood passes render RG16Uint) */

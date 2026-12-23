@@ -51,6 +51,9 @@ struct mfmali_program {
 /* NULL and a reason in err when the pipeline cannot run on the GPU. Constants may be NULL. */
 struct mfmali_program *mfmali_program_build(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
                                             const struct mf_air_constants *fs_fc, char *err, size_t err_size);
+/* The program from the user's program cache (mfmali_cache.h), or NULL: nothing is compiled. */
+struct mfmali_program *mfmali_program_cached(const struct mfrp_pipeline_desc *d, const struct mf_air_constants *vs_fc,
+                                             const struct mf_air_constants *fs_fc);
 void mfmali_program_free(struct mfmali_program *p);
 /* Run fn(ctx), a Mesa compile, so that a compiler trap/abort/fault on this thread returns its signal number
  * instead of ending the process (0: fn returned). Guarded calls on different threads may overlap. */

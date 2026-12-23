@@ -28,6 +28,7 @@ job::Memory memory() noexcept {
 struct BootClock {
     uint64_t now_us() const noexcept { return now_usec(); }
     void delay_us(uint32_t us) const noexcept { kpi_IODelay(us); }
+    void sleep_ms(uint32_t ms) const noexcept { kpi_IOSleep(ms); }
 };
 
 void publish(const Probe &p) noexcept {

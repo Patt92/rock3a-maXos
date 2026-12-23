@@ -14,6 +14,8 @@
 #include "air2nir.h"
 #include "mfcpu.h"
 
+#include <pthread.h>
+
 #define MFCPU_MAX_VARYING_COMPS 132 /* 33 locations x 4 */
 
 struct mfmali_program;
@@ -23,7 +25,11 @@ struct mfrp_pipeline {
     /* linked functions and constant pointers are not kept; the bitcode pointers only matter for a
      * deferred pipeline, whose bitcode stays mapped (mfcs.h) */
     struct mfrp_pipeline_desc d;
-    int state;                      /* 0 not translated yet, 1 ready, -1 failed (err) */
+    int state;                      /* 0 not translated yet, 1 drawable, -1 failed (err) */
+    int cpu_state;                  /* the CPU programs vs/fs and what follows from them: 0 not made, 1, -1 (err) */
+    bool cpu_wanted;                /* queued for the background translation */
+    pthread_mutex_t cpu_lock;       /* held while cpu_state leaves 0 */
+    void *own;                      /* copies of the bitcode and names d points to (not deferred, cached GPU program) */
     char err[384];
     bool cached;                    /* a deferred pipeline: shared, kept for the process */
     int refs;                       /* mfrp_pipeline_create's reference and recorded draws' (not cached) */
@@ -88,8 +94,13 @@ struct mfrp_pass {
 bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size);
 bool mfcpu_pass_run_first(struct mfrp_pass *pass, uint32_t n, char *err, size_t err_size);
 void mfcpu_pass_drop_draws(struct mfrp_pass *pass);
-/* mfcpu_pass.c: a pipeline reference for a recorded draw (released by mfrp_pipeline_destroy) */
+/* mfcpu_pipeline.c: a pipeline reference for a recorded draw (released by mfrp_pipeline_destroy) */
 void mfcpu_pipeline_retain(struct mfrp_pipeline *p);
+/* The CPU programs of a drawable pipeline: made now if they are missing (false + err when they cannot be),
+ * whether they are there, and a request to make them in the background. */
+bool mfcpu_pipeline_cpu(struct mfrp_pipeline *pl, char *err, size_t err_size);
+bool mfcpu_pipeline_has_cpu(const struct mfrp_pipeline *pl);
+void mfcpu_pipeline_want_cpu(struct mfrp_pipeline *pl);
 
 /* mfcpu_vertex.c */
 unsigned mfcpu_vertex_format_comps(uint8_t format);
