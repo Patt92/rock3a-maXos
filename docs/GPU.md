@@ -119,6 +119,12 @@ WindowServer / app
 
   | logged-in session, after starting up (mali57) | 123, 879 s of one core | 270 of 40 690, all of them while compiling | 0 |
 
+  The session's own blur and glass specialisations (`variable_blur_*`, `downsample_blur_*`, `sdf_filter_*`)
+  are not among the precompiled entries and are compiled on the board (seconds each); with the user's cache a
+  process that starts later finds them. QuartzCore's function bitcodes do not carry the constants an
+  application resolves, so compiling them the way WindowServer does needs constants from a pipeline the board
+  dumped (`/private/tmp/mfair`, knob `X`).
+
   The last row is WindowServer's first start with your desktop picture. Its blur and glass specialisations are
   not among the precompiled entries and take seconds each; after that the session was idle at load below 1.
   Compiling in the background keeps that start usable (`kill -STOP`ping WindowServer and waiting for the
@@ -162,10 +168,17 @@ in the background is drawn by the CPU until the program is ready.
   the NIR behind a cache key. `mali_decode.c` decodes pass dumps.
 - On the board: pass dumps `/private/tmp/mfmali-fail-N.bin`, framebuffer shots with
   `touch /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`), diagnostic letters in
-  `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`). Letter `C` draws every pass of at most 512x512 with a
-  second colour target or a stencil attachment on the GPU and again on the CPU, logs the differing pixels
-  (`CMP:` lines), keeps the CPU's result and names the first draw that differs in the first three such
-  passes of a process. Letter `X` writes every pipeline's AIR to `/private/tmp/mfair` for the host survey.
+  `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`; the file is re-read when it changes). Letter `C` draws
+  every pass with a second colour target or a stencil attachment on the GPU and again on the CPU, logs the
+  differing pixels (`CMP:` lines), keeps the CPU's result and names the first draw that differs in the first
+  three such passes of a process; the GPU's own result is kept for a later check of it. Letter `X` writes
+  every pipeline's AIR to `/private/tmp/mfair` for the host survey.
+- The user's cache on the board (`<DARWIN_USER_CACHE_DIR>/malum-mali`) holds whole pipelines (`.prog`) and
+  single stages (`.bin`), keyed by the bundle's LC_UUID. The host survey writes the same files:
+  `MFMALI_USER_CACHE=DIR MFMALI_BUILD_ID=<id> mali_pipe_survey AIRDIR PIPE.bin REPORT` for pipelines and
+  `MFMALI_CACHE_DIR=DIR MFMALI_NIR_LIMIT=1000000` for stages (`TestRock3aMaliCacheCommands`). `DIR` is the
+  cache directory itself; a new bundle's identity (`llvm-otool -l … | grep uuid`) needs the pipelines built
+  once more.
 - Host: `BIFROST_MESA_DEBUG=shaders,internal` with `mali_pipe_survey` prints the lowered NIR and the
   Bifrost assembly of a dumped pipeline; that is how the doubled constants were found.
 - `tests/metal/rock3a_mfcpu_probe.m` renders the same passes with the GPU path off and on and compares
@@ -219,7 +232,7 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
   `mfmali_desc.c`. Host-tested; the login window does not use them, a logged-in session is not yet checked.
 - Line primitives (`primitive 1`, single draws in 64 pixel high passes) are drawn on the CPU.
 - A change in air2nir or in the NIR passes changes the cache key of the uber shader; its entries must
-  then be rebuilt on the host (`MFMALI_NIR_LIMIT=200000 MFMALI_CACHE_OUT=DIR mali_pipe_survey …` from the
-  board's `/private/tmp/mfmali-pipe-N.bin`), or WindowServer draws those passes on the CPU. The committed
+  then be rebuilt on the host from the board's `/private/tmp/mfmali-pipe-N.bin` (knob `X`'s dumps), or
+  WindowServer draws those passes on the CPU. The committed
   `prebuilt/` bundle (mali45) matches its own cache; a bundle built from the current source needs the
   entries rebuilt after the fragment-position change.

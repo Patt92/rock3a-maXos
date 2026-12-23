@@ -283,21 +283,31 @@ static int run_on_gpu(struct mfrp_pass *pass) {
 
 /* Diagnostics (knob C, mfmali_dev.h): a pass of at most 512x512 with a second colour attachment or a stencil
  * attachment is drawn on the GPU and then again on the CPU from the same start. The colour attachments are
- * compared, the CPU's result stays, the first 12 such passes are logged in full and the first 6 that differ
- * are written to /private/tmp/mfcmp-N.bin: "MFCMP001", width, height, attachments; per attachment format,
- * pitch, bytes (u32 each); then per attachment its rows before the pass, after the GPU and after the CPU. */
+ * compared, the CPU's result stays, the first 12 such passes are logged in full and the first that differs is
+ * written to /private/tmp/mfcmp-N.bin: "MFCMP001", width, height, attachments; per attachment format,
+ * pitch, bytes (u32 each); then per attachment its rows before the pass, after the GPU and after the CPU. The
+ * GPU's result and the recording are kept, so a later pass can be checked against them again
+ * (compare_check). */
 struct compare {
     uint8_t *before[MFRP_MAX_RTS], *gpu[MFRP_MAX_RTS];
     size_t bytes[MFRP_MAX_RTS];
     uint32_t serial;
     bool on;
+    struct mfrp_pass *saved;               /* the pass as compare_save left it */
+    uint8_t *saved_color[MFRP_MAX_RTS];
+    struct mfcpu_recorded_copy *saved_rec;
+    uint32_t saved_rec_count;
 };
 
 static void compare_free(struct compare *c) {
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
         free(c->before[i]);
         free(c->gpu[i]);
+        free(c->saved_color[i]);
     }
+    for (uint32_t i = 0; i < c->saved_rec_count; i++) mfrp_pipeline_destroy(c->saved_rec[i].st.pipeline);
+    free(c->saved_rec);
+    free(c->saved);
     memset(c, 0, sizeof(*c));
 }
 
@@ -305,7 +315,7 @@ static void compare_begin(const struct mfrp_pass *pass, struct compare *c) {
     memset(c, 0, sizeof(*c));
 #ifdef MFCPU_WITH_MALI
     static uint32_t serial;
-    if (!mfmali_knob('C') || pass->d.width > 512 || pass->d.height > 512 ||
+    if (!mfmali_knob('C') || pass->d.width > 4096 || pass->d.height > 4096 ||
         (!pass->color[1].p && !pass->d.stencil.pixel_format))
         return;
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
@@ -329,8 +339,32 @@ static void compare_begin(const struct mfrp_pass *pass, struct compare *c) {
 #endif
 }
 
+/* The GPU's result and the recording, kept for compare_check. */
+static void compare_save(const struct mfrp_pass *pass, struct compare *c) {
+    struct mfrp_pass *p = calloc(1, sizeof(*p));
+    struct mfcpu_recorded_set set;
+    if (!p) return;
+    mfcpu_record_copy(pass, &set);
+    for (uint32_t i = 0; i < set.count; i++)
+        c->saved_rec[i] = set.c[i];
+    c->saved_rec_count = set.count;
+    *p = *pass;
+    p->rec = NULL;
+    p->rec_count = set.count;
+    c->saved = p;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        if (!c->gpu[i]) continue;
+        uint8_t *m = malloc(c->bytes[i]);
+        if (!m) continue;
+        memcpy(m, c->gpu[i], c->bytes[i]);
+        c->saved_color[i] = m;
+        p->color[i].p = m;
+    }
+}
+
 /* The GPU drew the pass: its result is kept aside and the attachments are put back for the CPU. */
 static void compare_gpu_done(const struct mfrp_pass *pass, struct compare *c) {
+    if (!c->saved) compare_save(pass, c);
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
         if (!c->before[i]) continue;
         memcpy(c->gpu[i], pass->color[i].p, c->bytes[i]);
@@ -501,6 +535,26 @@ static void compare_bisect(struct mfrp_pass *pass, struct compare *c) {
 }
 #endif
 
+/* Draw the recording of a pass whose draws have been run and released (compare_save) and compare its result
+ * with `now`: false + err when a draw fails or an attachment differs. */
+
+/* Draw the recording of a pass whose draws have been run and released (compare_save) and compare its result
+ * with `now`: false + err when a draw fails or an attachment differs. */
+static bool compare_check(const struct mfrp_pass *now, struct compare *c, char *err, size_t err_size) {
+    struct mfrp_pass p = *c->saved;
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < c->saved_rec_count; i++)
+        ok = mfcpu_pass_run_first(&p, i + 1, err, err_size); /* the first i + 1 draws */
+    for (uint32_t i = 0; ok && i < MFRP_MAX_RTS; i++)
+        if (p.color[i].p && now->color[i].p)
+            ok = !memcmp(p.color[i].p, now->color[i].p, now->d.color[i].pitch * now->d.height);
+    if (!ok)
+        mfcpu_log("CMP: #%u a later pass does not reproduce the comparison (%s)", c->serial,
+                  err[0] ? err : "the attachments differ");
+    mfcpu_pass_drop_draws(&p);
+    return ok;
+}
+
 /* The CPU drew the pass too: compare, log, write the first passes that differ. */
 static void compare_end(const struct mfrp_pass *pass, struct compare *c) {
     if (compare_targets(pass, c, "whole pass")) compare_write(pass, c, c->before, "");
@@ -556,11 +610,16 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
     (void)root, (void)next_gen;
     if (!pass) return 0;
     const bool shot = screenshot_due(pass);
+#ifdef MFCPU_WITH_MALI
+    /* the diagnostic comparison needs the recording and the GPU's result of the pass */
+    const bool keep = mfmali_knob('C') && pass->rec_count != 0;
+#endif
     int on_gpu = 0;
     struct compare cmp;
     compare_begin(pass, &cmp);
 #ifdef MFCPU_WITH_MALI
     if (cmp.on && cmp.serial <= 3) compare_bisect(pass, &cmp);
+    if (keep) compare_save(pass, &cmp);
     on_gpu = run_on_gpu(pass);
 #endif
     if (on_gpu && cmp.on) { /* diagnostics: the CPU draws it again */
@@ -581,6 +640,11 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
         for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
             mfcpu_resolve_target(&pass->color[i], pass->d.width, pass->d.height);
         if (cmp.on) compare_end(pass, &cmp);
+#ifdef MFCPU_WITH_MALI
+        /* the GPU's own result, drawn again from the recording */
+        if (cmp.on && cmp.saved) compare_check(pass, &cmp, err, err_size);
+#endif
+        compare_free(&cmp);
     }
     if (shot) write_screenshot(pass, "/private/tmp/malum-shot.raw");
     if (pass->shot_after) {

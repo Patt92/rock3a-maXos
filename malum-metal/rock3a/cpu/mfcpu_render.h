@@ -74,6 +74,19 @@ struct mfcpu_recorded_draw {
     struct mfrp_draw_state st;
     struct mfrp_draw dr;
     uint8_t *bytes;
+    uint32_t bytes_len;
+};
+
+/* One recorded draw for the diagnostic comparison (mfcpu_pass.c): the same, without ownership. */
+struct mfcpu_recorded_copy {
+    struct mfrp_draw_state st;
+    struct mfrp_draw dr;
+    const void *bytes;
+    uint32_t len;
+};
+struct mfcpu_recorded_set {
+    struct mfcpu_recorded_copy c[MFRP_MAX_RTS];
+    uint32_t count;
 };
 
 struct mfrp_pass {
@@ -94,6 +107,10 @@ struct mfrp_pass {
 bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size);
 bool mfcpu_pass_run_first(struct mfrp_pass *pass, uint32_t n, char *err, size_t err_size);
 void mfcpu_pass_drop_draws(struct mfrp_pass *pass);
+/* mfcpu_draw.c: a pass's recording as mfcpu_pass.c keeps it (compare_save); its pipeline references are
+ * released with mfcpu_record_release. */
+void mfcpu_record_copy(const struct mfrp_pass *pass, struct mfcpu_recorded_set *out);
+void mfcpu_record_release(const struct mfcpu_recorded_set *set);
 /* mfcpu_pipeline.c: a pipeline reference for a recorded draw (released by mfrp_pipeline_destroy) */
 void mfcpu_pipeline_retain(struct mfrp_pipeline *p);
 /* The CPU programs of a drawable pipeline: made now if they are missing (false + err when they cannot be),

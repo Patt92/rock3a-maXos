@@ -10,6 +10,7 @@ Runs the tools scripts/build-rock3a-mfcpu.py builds against real macOS 27.2.1 sh
 Skipped when the host build or the extracted shaders are missing (they need the IPSW and LLVM).
 """
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -174,6 +175,42 @@ class TestRock3aMaliFragmentPosition(unittest.TestCase):
                             f'{axis}: the pixel coordinate is used without the centre offset')
 
 
+@unittest.skipUnless(SURVEY.exists() and shutil.which('llvm-as'),
+                     'Mali host survey or llvm-as missing (scripts/build-rock3a-mali-m3.py survey)')
+class TestRock3aMaliCacheCommands(unittest.TestCase):
+    """The commands of docs/GPU.md that compile pipelines and stages on the host."""
+
+    def test_compile_commands(self):
+        """Compiling on the host writes whole pipelines (.prog) and single stages (.bin) into the user's
+        cache (MFMALI_USER_CACHE) and reads them back; MFMALI_BUILD_ID stands in for the binary's identity
+        there, as the bundle's LC_UUID does on the board."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            fixtures = tmp/'air'
+            fixtures.mkdir()
+            for name in ('SimpleVertex', 'SimpleTextureFragment', 'SimpleColorVertex', 'SimpleColorFragment'):
+                shutil.copy(AIR/'skylight'/f'{name}.bc', fixtures/f'{name}.bc')
+            cache = tmp/'malum-mali'  # the tool keeps its files in $MFMALI_USER_CACHE/malum-mali
+            env = dict(os.environ, MFCPU_LOG='-', MFMALI_USER_CACHE=str(tmp), MFMALI_BUILD_ID='test')
+
+            def run(*pair):
+                r = subprocess.run([SURVEY, fixtures, *pair, str(tmp/'report.txt')], check=True,
+                                   capture_output=True, text=True, env=env)
+                return r.stdout, sorted(f.name for f in cache.glob('*.prog'))
+
+            out, programs = run('SimpleVertex', 'SimpleTextureFragment')
+            self.assertEqual(len(programs), 1, programs)
+            self.assertNotIn('from the program cache', out)
+            out, _ = run('SimpleVertex', 'SimpleTextureFragment')
+            self.assertIn('from the program cache', out)
+            # another pipeline: its own program
+            out, programs = run('SimpleColorVertex', 'SimpleColorFragment')
+            self.assertNotIn('from the program cache', out)
+            self.assertEqual(len(programs), 2, programs)
+            out, _ = run('SimpleColorVertex', 'SimpleColorFragment')
+            self.assertIn('from the program cache', out)
+
+
 @unittest.skipUnless(shutil.which('cc'), 'no host C compiler')
 class TestRock3aCpuBufferRequests(unittest.TestCase):
     def test_cpu_bo(self):
@@ -209,3 +246,4 @@ class TestRock3aMfcpuSources(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
