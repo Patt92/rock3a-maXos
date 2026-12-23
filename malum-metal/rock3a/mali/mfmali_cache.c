@@ -113,7 +113,7 @@ static char user_dir[PATH_MAX];
 static void find_user_dir(void) {
     char base[PATH_MAX - 16] = "";
 #ifdef MFMALI_SURVEY
-    const char *env = getenv("MFMALI_USER_CACHE"); /* the user's cache itself, not its directory */
+    const char *env = getenv("MFMALI_USER_CACHE"); /* stands for DARWIN_USER_CACHE_DIR; files go to its malum-mali */
     if (env) snprintf(base, sizeof(base), "%s", env);
 #elif defined(__APPLE__)
     const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base));

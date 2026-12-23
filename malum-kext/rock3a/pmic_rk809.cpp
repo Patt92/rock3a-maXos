@@ -12,8 +12,9 @@
 namespace ravyn::rk809 {
 using namespace rk3x_i2c;
 
-bool enable_hdmi_rails() noexcept {
-    MmioRegion pmucru{}, i2c{};
+namespace {
+/* Map and clock I2C0 and check the chip ID; `i2c` is ready for a RegisterBus on success. */
+bool open_pmic(MmioRegion &pmucru, MmioRegion &i2c) noexcept {
     if (!pmucru.map(kPmuCruPa, kMmioSize) || !i2c.map(kI2c0Pa, kMmioSize)) {
         klog("[ROCK3A-PMIC] PMUCRU/I2C0 mapping failed\n");
         return false;
@@ -46,6 +47,21 @@ bool enable_hdmi_rails() noexcept {
         klog("[ROCK3A-PMIC] no RK809 at I2C0 0x20 (SCL=%u Hz, ID 0x%02x%02x)\n", scl_hz(hz, div), id[0], id[1]);
         return false;
     }
+    return true;
+}
+} // namespace
+
+uint32_t vdd_gpu_uv() noexcept {
+    MmioRegion pmucru{}, i2c{};
+    if (!open_pmic(pmucru, i2c)) return 0u;
+    const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> bus{i2c, &kpi_IODelay, kI2cAddr};
+    return read_vdd_gpu(bus);
+}
+
+bool enable_hdmi_rails() noexcept {
+    MmioRegion pmucru{}, i2c{};
+    if (!open_pmic(pmucru, i2c)) return false;
+    const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> bus{i2c, &kpi_IODelay, kI2cAddr};
     bool all_on = true;
     for (const Ldo &ldo : kHdmiRails) {
         uint8_t en = 0u, vsel = 0u;

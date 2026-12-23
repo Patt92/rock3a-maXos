@@ -54,9 +54,14 @@ WindowServer / app
 
 - **Bring-up** (`gpu_mali_rk3568.cpp`): refuses the PVTPLL clock source, ungates `clk_gpu_src`/`clk_gpu`,
   releases the GPU resets, powers PD_GPU through the PMU, then reads `GPU_ID` and refuses anything but a
-  G52. Soft reset, the JM quirk, then L2, shader and tiler power-on. Clock rates and `vdd_gpu` stay as
-  BL31 and U-Boot set them; there is no DVFS. Register sources: Linux panfrost and the RK3568 power-domain
-  and clock drivers.
+  G52. Soft reset, the JM quirk, then L2, shader and tiler power-on. Register sources: Linux panfrost and
+  the RK3568 power-domain and clock drivers.
+- **Clock** (`raise_clock`, before bring-up): firmware leaves `clk_gpu_src` at CPLL / 2. The driver selects
+  GPLL / 2 with the GPU clock gated, if GPLL is locked in integer mode, the result is at most 600 MHz and
+  `vdd_gpu` (RK809 DCDC2, read over I2C) is at least 900 mV, the DT's voltage for 600 MHz. Otherwise the
+  clock stays and the log gives the reason. No PLL and no voltage is changed; there is no DVFS. The IORegistry
+  holds `Rock3aMaliGpllHalfHz`, `Rock3aMaliVddUv`, `Rock3aMaliClockRaise` (0 = raised) and
+  `Rock3aMaliMeasuredHz`, counted by the GPU's own cycle counter.
 - **MMU** (`gpu_mali_vm_rk3568.hpp`): page tables in the `ARM_MALI_LPAE` format panfrost uses on the
   RK3568, 4 KiB pages, a 1 GiB window at GPU VA `0x40000000`. AS0 is the kernel's diagnostic space; AS1
   carries client work, with each client's own tables loaded before each of its chains.
@@ -169,15 +174,15 @@ in the background is drawn by the CPU until the program is ready.
 - On the board: pass dumps `/private/tmp/mfmali-fail-N.bin`, framebuffer shots with
   `touch /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`), diagnostic letters in
   `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`; the file is re-read when it changes). Letter `C` draws
-  every pass with a second colour target or a stencil attachment on the GPU and again on the CPU, logs the
-  differing pixels (`CMP:` lines), keeps the CPU's result and names the first draw that differs in the first
-  three such passes of a process; the GPU's own result is kept for a later check of it. Letter `X` writes
+  every pass of at most 512x512 with a second colour target or a stencil attachment on the GPU and again on
+  the CPU, logs the differing pixels (`CMP:` lines), keeps the CPU's result and names the first draw that
+  differs in the first three such passes of a process (`TestRock3aCompareKnob`). Letter `X` writes
   every pipeline's AIR to `/private/tmp/mfair` for the host survey.
 - The user's cache on the board (`<DARWIN_USER_CACHE_DIR>/malum-mali`) holds whole pipelines (`.prog`) and
   single stages (`.bin`), keyed by the bundle's LC_UUID. The host survey writes the same files:
   `MFMALI_USER_CACHE=DIR MFMALI_BUILD_ID=<id> mali_pipe_survey AIRDIR PIPE.bin REPORT` for pipelines and
-  `MFMALI_CACHE_DIR=DIR MFMALI_NIR_LIMIT=1000000` for stages (`TestRock3aMaliCacheCommands`). `DIR` is the
-  cache directory itself; a new bundle's identity (`llvm-otool -l … | grep uuid`) needs the pipelines built
+  `MFMALI_CACHE_DIR=DIR MFMALI_NIR_LIMIT=1000000` for stages. The pipelines go to `DIR/malum-mali`
+  (`TestRock3aMaliCacheCommands`); a new bundle's identity (`llvm-otool -l … | grep uuid`) needs the pipelines built
   once more.
 - Host: `BIFROST_MESA_DEBUG=shaders,internal` with `mali_pipe_survey` prints the lowered NIR and the
   Bifrost assembly of a dumped pipeline; that is how the doubled constants were found.
@@ -198,11 +203,10 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
 
 - Job completion is polled: 1 ms with `kpi_IODelay` steps, then one look per `kpi_IOSleep(1)`. GIC SPI
   interrupts would remove the rest of the polling.
-- At the login window the caret animation keeps WindowServer busy (about 4600 small passes per minute);
-  each pass still cleans the 33 MB wallpaper from the CPU cache when a draw binds it.
-- The login window's first full-screen pass (1920x1080, seven layers of the uber shader) takes 2.9 s on the
-  GPU, about 100 clocks per fragment at 500 MHz (`CLKSEL_CON6` 0x4191: CPLL / 2, assuming U-Boot's 1 GHz CPLL).
-- No clock or voltage scaling; the GPU runs at the rate BL31 set.
+- Knob `C` crashed WindowServer from commit `8bd5a82` until the evening of 2026-12-23: its "keep the GPU's
+  result for a later check" (`compare_save`) wrote through an array it never allocated, at the first pass
+  of a process with knob `C` on. The comparison is back at its state of `10fa811`; a crash report with
+  `compare_save` or `mfcpu_pass_drop_draws` on top comes from a bundle of that time.
 - RenderBox edge differences between GPU and CPU in a logged-in session (knob `C`, dumps of 2026-12-22):
   - `plane__vertex/fpba2ja11dheja4`, 160x160 RGBA16Float, scissor 148x148: the GPU writes the last column
     and row inside the scissor (293 pixels at x = 147 and y = 147), the CPU leaves them untouched.

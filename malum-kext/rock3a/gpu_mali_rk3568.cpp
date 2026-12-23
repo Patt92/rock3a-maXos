@@ -2,6 +2,7 @@
 #include "gpu_mali_core_rk3568.hpp"
 #include "gpu_mali_steps_rk3568.hpp"
 #include "malum_platform.hpp"
+#include "pmic_rk809.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::rk3568_mali {
@@ -264,7 +265,20 @@ bool start() noexcept {
         return false;
     }
     BootClock clock;
+    const uint32_t before = cru.rd32(kCruClkselCon6), vdd_uv = rk809::vdd_gpu_uv();
+    const uint64_t gpll_hz = gpll_half_hz(cru);
+    const ClockRaise raised = raise_clock(cru, vdd_uv);
+    klog("[ROCK3A-MALI] clock %s: CLKSEL_CON6 0x%08x -> 0x%08x, GPLL / 2 = %llu Hz, vdd_gpu %u uV\n",
+         describe(raised), before, cru.rd32(kCruClkselCon6), static_cast<unsigned long long>(gpll_hz), vdd_uv);
     const Probe p = bring_up(cru, pmu, gpu, clock);
+    const uint64_t hz = p.stage == Stage::kOk ? measure_hz(gpu, clock) : 0u;
+    klog("[ROCK3A-MALI] measured GPU clock %llu Hz\n", static_cast<unsigned long long>(hz));
+    if (auto *platform = kpi_IOService_getPlatform()) {
+        kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliMeasuredHz", hz, 64u);
+        kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliGpllHalfHz", gpll_hz, 64u);
+        kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliVddUv", vdd_uv, 32u);
+        kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliClockRaise", static_cast<uint64_t>(raised), 32u);
+    }
     klog("[ROCK3A-MALI] %s: CLKSEL_CON6=0x%08x pd=%u GPU_ID=0x%08x%s\n", describe(p.stage), p.clksel6,
          static_cast<unsigned>(p.pd), p.gpu_id, p.hard_reset ? " (hard reset)" : "");
     if (p.gpu_id && p.stage != Stage::kNoGpu)

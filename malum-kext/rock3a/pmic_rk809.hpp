@@ -82,6 +82,24 @@ constexpr uint8_t enable_write(uint8_t en) noexcept {
     return static_cast<uint8_t>((en & ~kEnable) | kEnable);
 }
 
+/* vdd_gpu = RK809 DCDC2 (board DT), read only. rk808-regulator.c rk809_reg RK817_ID_DCDC2: vsel
+ * RK817_BUCK2_ON_VSEL_REG 0xbe, mask 0x7f, rk817_buck1_voltage_ranges (500 mV + 12.5 mV * sel up to 80),
+ * enable POWER_EN_REG(0) bit 1. */
+inline constexpr uint8_t kGpuBuckEnReg = 0xb1u, kGpuBuckEnBit = 1u << 1, kGpuBuckVselReg = 0xbeu;
+
+/* 0 for selectors above 1.5 V, which no GPU operating point uses. */
+constexpr uint32_t buck_uv(uint8_t vsel) noexcept {
+    const uint32_t sel = vsel & kVselMask;
+    return sel <= 80u ? 500000u + 12500u * sel : 0u;
+}
+
+/* The rail's voltage, or 0 when it is off, out of range or not readable. */
+template <class Bus> uint32_t read_vdd_gpu(const Bus &bus) noexcept {
+    uint8_t en = 0u, vsel = 0u;
+    if (!bus.read_regs(kGpuBuckEnReg, &en, 1u) || !bus.read_regs(kGpuBuckVselReg, &vsel, 1u)) return 0u;
+    return (en & kGpuBuckEnBit) ? buck_uv(vsel) : 0u;
+}
+
 enum class Rail : uint8_t { kWasOn, kSwitchedOn, kWrongVoltage, kIoError, kNoEffect };
 inline constexpr const char *kRailText[] = {"already on", "switched on", "voltage differs, left off",
                                             "I2C error", "enable did not latch"};
@@ -101,5 +119,8 @@ Rail bring_up_rail(const Bus &bus, Delay delay, const Ldo &ldo, uint8_t &en, uin
 
 /* Boot thread only, before the HDMI probe. True when both rails are on afterwards. */
 bool enable_hdmi_rails() noexcept;
+
+/* Boot thread only: vdd_gpu in microvolts, 0 when unknown. Writes no PMIC register. */
+uint32_t vdd_gpu_uv() noexcept;
 
 } // namespace ravyn::rk809

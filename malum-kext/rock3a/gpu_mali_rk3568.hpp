@@ -7,9 +7,10 @@
  * clocks and rk3568-cru.h SRST_GPU/SRST_A_GPU_NIU/SRST_P_GPU_NIU (resets 32..34).
  *
  * Clock policy: rk356x.dtsi gives the GPU "gpu" = SCMI clock 1 (owned by BL31) and "bus" = CRU CLK_GPU.
- * Bring-up never changes a rate, mux or the vdd_gpu rail; only the root-only client can lower the
- * clk_gpu_src divider on request (see gpu_mali_steps_rk3568.hpp). It only ungates CLK_GPU_SRC/CLK_GPU and
- * releases the GPU resets, and refuses to touch GPU registers when the clock source is the PVTPLL
+ * Before bring-up, raise_clock moves clk_gpu_src from the firmware's CPLL / 2 to GPLL / 2 when vdd_gpu
+ * already holds the voltage the DT asks for at that rate; no PLL and no voltage is changed. The root-only
+ * client can lower the divider on request (gpu_mali_steps_rk3568.hpp). Bring-up itself only ungates
+ * CLK_GPU_SRC/CLK_GPU and releases the GPU resets, and refuses to touch GPU registers when the clock source is the PVTPLL
  * (whose oscillator nothing here checks) or the power domain does not report on. Accessing the GPU's
  * MMIO with its domain or bus clock off stalls the interconnect, so every check comes before the
  * first GPU register read.
@@ -45,6 +46,54 @@ constexpr uint32_t gpu_src_divider(uint32_t clksel6) noexcept {
 /* The diagnostic slow-down: divide clk_gpu_src by 16 and leave the parent and the pre mux alone. */
 inline constexpr uint32_t kGpuSlowestDividerWrite = hiword(kGpuSrcDivMask, kGpuSrcDivMask);
 
+/* GPLL: CRU PLL_CON(16), mode in MODE_CON0[7:6] (1 = PLL output), power-down CON1 bit 13. */
+inline constexpr uint32_t kCruGpllCon = 0x40u, kCruModeCon0 = 0xc0u, kPllPowerDown = 1u << 13;
+/* clk_gpu_src = GPLL / 2; ACLK/PCLK_GPU_PRE dividers in the same register keep their ratios. */
+inline constexpr uint32_t kGpuSrcMask = (3u << 6) | kGpuSrcDivMask, kGpuSrcGpllHalf = (1u << 6) | 1u;
+/* rk356x.dtsi gpu_opp_table: opp-600000000 needs 900 mV. */
+inline constexpr uint64_t kGpuMaxHz = 600000000ULL;
+inline constexpr uint32_t kGpuMaxHzUv = 900000u;
+
+enum class ClockRaise : uint8_t { kRaised, kAlready, kPvtpll, kGpllUnusable, kTooFast, kLowVoltage, kNoEffect };
+constexpr const char *describe(ClockRaise r) noexcept {
+    switch (r) {
+    case ClockRaise::kRaised: return "GPLL / 2 selected";
+    case ClockRaise::kAlready: return "GPLL / 2 was selected";
+    case ClockRaise::kPvtpll: return "unchanged, PVTPLL selected";
+    case ClockRaise::kGpllUnusable: return "unchanged, GPLL not locked in integer mode";
+    case ClockRaise::kTooFast: return "unchanged, GPLL / 2 above 600 MHz";
+    case ClockRaise::kLowVoltage: return "unchanged, vdd_gpu unknown or below 900 mV";
+    case ClockRaise::kNoEffect: return "restored, the mux did not latch";
+    }
+    return "unknown";
+}
+
+/* GPLL / 2 in Hz, 0 when GPLL is not a running integer-mode PLL. */
+template <typename Cru> uint64_t gpll_half_hz(const Cru &cru) noexcept {
+    const uint32_t con0 = cru.rd32(kCruGpllCon), con1 = cru.rd32(kCruGpllCon + rk3568_vo::kPllCon1);
+    const rk3568_vo::PllParams p = rk3568_vo::pll_decode(con0, con1);
+    if (((cru.rd32(kCruModeCon0) >> 6) & 3u) != 1u || !(con1 & rk3568_vo::kPllLockStatus) ||
+        (con1 & kPllPowerDown) || !rk3568_vo::pll_integer_mode(con1) || !rk3568_vo::pll_valid(p))
+        return 0u;
+    return rk3568_vo::pll_out_hz(p) / 2u;
+}
+
+/* Only before bring_up: the switch happens with the GPU clock gated and nothing using it; bring_up ungates. */
+template <typename Cru> ClockRaise raise_clock(const Cru &cru, uint32_t vdd_uv) noexcept {
+    const uint32_t before = cru.rd32(kCruClkselCon6);
+    if (before & kGpuPreMuxPvtpll) return ClockRaise::kPvtpll;
+    if ((before & kGpuSrcMask) == kGpuSrcGpllHalf) return ClockRaise::kAlready;
+    const uint64_t hz = gpll_half_hz(cru);
+    if (!hz) return ClockRaise::kGpllUnusable;
+    if (hz > kGpuMaxHz) return ClockRaise::kTooFast;
+    if (vdd_uv < kGpuMaxHzUv) return ClockRaise::kLowVoltage;
+    cru.wr32(kCruClkgateCon2, hiword(kGpuGates, kGpuGates));
+    cru.wr32(kCruClkselCon6, hiword(kGpuSrcMask, kGpuSrcGpllHalf));
+    if ((cru.rd32(kCruClkselCon6) & kGpuSrcMask) == kGpuSrcGpllHalf) return ClockRaise::kRaised;
+    cru.wr32(kCruClkselCon6, hiword(kGpuSrcMask, before & kGpuSrcMask));
+    return ClockRaise::kNoEffect;
+}
+
 /* panfrost_regs.h */
 inline constexpr uint32_t kGpuId = 0x00, kL2Features = 0x04, kCoreFeatures = 0x08, kTilerFeatures = 0x0c,
                           kMemFeatures = 0x10, kMmuFeatures = 0x14, kAsPresent = 0x18, kJsPresent = 0x1c;
@@ -54,6 +103,7 @@ inline constexpr uint32_t kShaderReady = 0x140, kTilerReady = 0x150, kL2Ready = 
 inline constexpr uint32_t kShaderPwron = 0x180, kTilerPwron = 0x190, kL2Pwron = 0x1a0;
 inline constexpr uint32_t kCoherencyFeatures = 0x300, kJmConfig = 0xf00;
 inline constexpr uint32_t kCmdSoftReset = 1u, kCmdHardReset = 2u;
+inline constexpr uint32_t kCmdCycleCountStart = 5u, kCmdCycleCountStop = 6u, kCycleCountLo = 0x90u;
 inline constexpr uint32_t kIrqResetCompleted = 1u << 8;
 inline constexpr uint32_t kIrqAll = (1u << 0) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 16) |
                                     (1u << 17);
@@ -172,6 +222,19 @@ Probe bring_up(const Cru &cru, const Pmu &pmu, const Gpu &gpu, Clock &clock) noe
     else if (!power(kTilerPwron, kTilerReady, p.tiler_present)) p.stage = Stage::kTilerTimeout;
     else p.stage = Stage::kOk;
     return p;
+}
+
+/* The GPU clock counted by the GPU itself over about 2 ms; 0 when the counter does not run. Powered GPU only. */
+template <typename Gpu, typename Clock> uint64_t measure_hz(const Gpu &gpu, Clock &clock) noexcept {
+    gpu.wr32(kGpuCmd, kCmdCycleCountStart);
+    clock.delay_us(10u);
+    const uint64_t t0 = clock.now_us();
+    const uint32_t c0 = gpu.rd32(kCycleCountLo);
+    clock.delay_us(2000u);
+    const uint32_t c1 = gpu.rd32(kCycleCountLo);
+    const uint64_t us = clock.now_us() - t0;
+    gpu.wr32(kGpuCmd, kCmdCycleCountStop);
+    return us ? static_cast<uint64_t>(c1 - c0) * 1000000u / us : 0u;
 }
 
 /* Boot: M1 bring-up and, when it passed, the on-demand client (gpu_mali_client_rk3568.cpp). */

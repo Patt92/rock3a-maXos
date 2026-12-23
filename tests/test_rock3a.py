@@ -253,7 +253,8 @@ class TestRock3aPeripherals(unittest.TestCase):
 
     def test_mali_bring_up(self):
         self.run_driver("rock3a_gpu_driver", ["ready", "refused_before_gpu", "not_g52", "resets",
-                                              "power_timeout", "already_on"])
+                                              "power_timeout", "already_on", "raises_clock", "keeps_clock",
+                                              "measures_clock"])
 
     def test_mali_write_value_job(self):
         self.run_driver("rock3a_gpu_job_driver", ["writes_value", "syncs", "pool", "layout", "faults", "timeout_stops_slot", "long_job_completes",

@@ -12,6 +12,7 @@ Skipped when the host build or the extracted shaders are missing (they need the 
 from pathlib import Path
 import os
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -150,6 +151,20 @@ class TestRock3aMaliPrograms(unittest.TestCase):
             self.fragment = changed
             self.assertEqual(run(), (built, False))
 
+    def test_program_cache_is_stable(self):
+        """The key of a program is BLAKE3 over the file's fields, not over its length: two files that differ
+        anywhere in their content must not collide (a power cut that rewrites pages changes content)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)/'malum-mali'
+            self.survey(tmp, MFMALI_USER_CACHE=tmp, MFMALI_BUILD_ID='stable')
+            self.assertTrue(list(cache.glob('*.prog')), 'the survey wrote no program')
+            for f in sorted(cache.glob('*.prog')):
+                data = f.read_bytes()
+                f.write_bytes(data[:-1] + bytes([data[-1] ^ 1])) # one bit, at the very end
+            report, cached = (self.survey(tmp, MFMALI_USER_CACHE=tmp, MFMALI_BUILD_ID='stable')[0],
+                              'from the program cache' in self.output)
+            self.assertFalse(cached, 'a changed file was taken for the program it replaced')
+
 @unittest.skipUnless(SURVEY.exists() and shutil.which('llvm-as'),
                      'Mali host survey or llvm-as missing (scripts/build-rock3a-mali-m3.py survey)')
 class TestRock3aMaliFragmentPosition(unittest.TestCase):
@@ -212,6 +227,30 @@ class TestRock3aMaliCacheCommands(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which('cc'), 'no host C compiler')
+class TestRock3aCompareKnob(unittest.TestCase):
+    """Knob C (mfcpu_pass.c) draws a GPU pass again on the CPU and compares. With it on, WindowServer crashed
+    at its first pass with more than four draws (2026-12-23, compare_save of 8bd5a82 wrote through an array it
+    never allocated). Passes with 1 to 9 draws run through mfrp_pass_end under the address sanitizer."""
+
+    def test_passes_with_many_draws(self):
+        cpu = ROOT/'malum-metal/rock3a/cpu'
+        flags = ROOT/'build/mfcpu/host/mesa.flags'
+        if not flags.exists():
+            self.skipTest('host Mesa build missing (scripts/build-rock3a-mesa.py --target host)')
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/'compare_knob_test'
+            subprocess.run(['cc', '-std=gnu17', '-Wall', '-Wextra', '-Werror', '-Wno-sign-compare', '-O1', '-g',
+                            '-fsanitize=address', '-I', cpu, '-I', ROOT/'malum-air2v3d/runtime',
+                            '-I', ROOT/'malum-metal/v3d', '-I', ROOT/'malum-metal/rock3a/mali', '-DMFCPU_WITH_MALI',
+                            *shlex.split(flags.read_text()), '-o', exe, ROOT/'tests/mfcpu/compare_knob_test.c',
+                            cpu/'mfcpu_pass.c', cpu/'mfcpu_draw.c', cpu/'mfcpu_mem.c',
+                            ROOT/'tests/mfcpu/mfcpu_pass_stubs.c', '-lpthread', '-lm'],
+                           check=True, capture_output=True, text=True)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ALL PASS', r.stdout)
+
+
 class TestRock3aCpuBufferRequests(unittest.TestCase):
     def test_cpu_bo(self):
         """rock3a/cpu/cpu_bo.c answers the plug-in's V3D buffer requests with registered host memory."""

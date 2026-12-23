@@ -89,10 +89,25 @@ void rails() {
     CHECK(bring_up_rail(c, &delay, kHdmiRails[1], en, vsel) == Rail::kSwitchedOn && q.reg[0xb4] == 0x01);
     CHECK(q.reg[0xb2] == 0 && q.reg[0xcc] == 0);
 }
+
+void gpu_rail() {
+    static_assert(buck_uv(32) == 900000u && buck_uv(80 | 0x80) == 1500000u && buck_uv(81) == 0u);
+    Pmic p;
+    BusRef b{p};
+    p.reg[0xbe] = 32;
+    CHECK(read_vdd_gpu(b) == 0u); // DCDC2 off
+    p.reg[0xb1] = 0x0d;
+    CHECK(read_vdd_gpu(b) == 0u); // the other three converters on
+    p.reg[0xb1] = 0x02;
+    CHECK(read_vdd_gpu(b) == 900000u && p.writes == 0);
+    p.fail = true;
+    CHECK(read_vdd_gpu(b) == 0u);
+}
 } // namespace
 
 int main() {
     constants();
     rails();
+    gpu_rail();
     std::puts("ok");
 }

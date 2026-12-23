@@ -333,8 +333,6 @@ static void release(struct mfcpu_recorded_draw *r) {
     free(r->bytes);
 }
 
-static bool record(struct mfrp_pass *pass, const struct mfcpu_recorded_copy *c, char *err, size_t err_size);
-
 int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
               size_t err_size) {
     if (!pass || !st || !dr) {
@@ -348,28 +346,20 @@ int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const st
         return 0;
     }
     if (!dr->vertex_count || !dr->instance_count) return 1;
-    struct mfcpu_recorded_copy c = {.st = *st, .dr = *dr};
-    return record(pass, &c, err, err_size) ? 1 : 0;
-}
-
-/* One draw into the pass's recording: its state, its draw, and every setBytes buffer copied into one block
- * that the bindings point into. */
-static bool record(struct mfrp_pass *pass, const struct mfcpu_recorded_copy *c, char *err, size_t err_size) {
     if (pass->rec_count == pass->rec_cap) {
         const uint32_t cap = pass->rec_cap ? pass->rec_cap * 2 : 16;
         struct mfcpu_recorded_draw *rec = realloc(pass->rec, (size_t)cap * sizeof(*rec));
         if (!rec) {
             snprintf(err, err_size, "CPU: out of memory recording a draw");
-            return false;
+            return 0;
         }
         pass->rec = rec;
         pass->rec_cap = cap;
     }
     struct mfcpu_recorded_draw *r = &pass->rec[pass->rec_count];
-    r->st = c->st;
-    r->dr = c->dr;
+    r->st = *st;
+    r->dr = *dr;
     r->bytes = NULL;
-    r->bytes_len = 0;
     struct mfcs_buffer *copied[2 * MFCS_MAX_BUFFERS + 1];
     unsigned n = 0;
     size_t total = 0;
@@ -383,10 +373,9 @@ static bool record(struct mfrp_pass *pass, const struct mfcpu_recorded_copy *c, 
     }
     if (total) {
         r->bytes = malloc(total);
-        r->bytes_len = (uint32_t)total;
         if (!r->bytes) {
             snprintf(err, err_size, "CPU: out of memory for %zu bytes of setBytes data", total);
-            return false;
+            return 0;
         }
         size_t at = 0;
         for (unsigned i = 0; i < n; i++) {
@@ -397,7 +386,7 @@ static bool record(struct mfrp_pass *pass, const struct mfcpu_recorded_copy *c, 
     }
     mfcpu_pipeline_retain(r->st.pipeline);
     pass->rec_count++;
-    return true;
+    return 1;
 }
 
 bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size) {
@@ -412,6 +401,7 @@ bool mfcpu_pass_run_draws(struct mfrp_pass *pass, char *err, size_t err_size) {
     pass->rec_count = pass->rec_cap = 0;
     return ok;
 }
+
 /* Diagnostics: the first n recorded draws, the recording kept (mfcpu_pass.c compares them with the GPU's). */
 bool mfcpu_pass_run_first(struct mfrp_pass *pass, uint32_t n, char *err, size_t err_size) {
     bool ok = true;
@@ -427,18 +417,3 @@ void mfcpu_pass_drop_draws(struct mfrp_pass *pass) {
     pass->rec = NULL;
     pass->rec_count = pass->rec_cap = 0;
 }
-
-void mfcpu_record_copy(const struct mfrp_pass *pass, struct mfcpu_recorded_set *out) {
-    out->count = 0;
-    for (uint32_t i = 0; i < pass->rec_count; i++) {
-        const struct mfcpu_recorded_draw *r = &pass->rec[i];
-        out->c[out->count] = (struct mfcpu_recorded_copy){.st = r->st, .dr = r->dr, .bytes = r->bytes,
-                                                          .len = r->bytes_len};
-        out->count++;
-    }
-}
-
-void mfcpu_record_release(const struct mfcpu_recorded_set *set) {
-    for (uint32_t i = 0; i < set->count; i++) mfrp_pipeline_destroy(set->c[i].st.pipeline);
-}
-
