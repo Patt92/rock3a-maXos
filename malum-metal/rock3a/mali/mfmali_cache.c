@@ -9,9 +9,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#ifdef __APPLE__
-#include <mach-o/loader.h>
-#endif
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -222,7 +219,12 @@ void mfmali_cache_store(const uint8_t key[MFMALI_CACHE_KEY_BYTES], const struct 
 
 static const char kProgramMagic[8] = {'M', 'F', 'M', 'P', '0', '0', '0', '1'};
 
-/* What identifies the code that translates AIR here: the LC_UUID of the image this function is in. */
+/* What identifies the code that translates AIR here: a digest of the archives that do it (libmfmali, libmfcpu
+ * with air2nir, Mesa's NIR, LLVM), which the bundle build links in (scripts/build-rock3a-metal-bundle.py
+ * compiler_id). A bundle that changes only the plug-in keeps the .prog files. */
+#if defined(__APPLE__) && !defined(MFMALI_SURVEY)
+extern const uint8_t mfmali_compiler_id[16];
+#endif
 static uint8_t build_id[16];
 static bool have_build_id;
 static void find_build_id(void) {
@@ -231,20 +233,8 @@ static void find_build_id(void) {
     snprintf((char *)build_id, sizeof(build_id), "%s", env ? env : "survey");
     have_build_id = true;
 #elif defined(__APPLE__)
-    Dl_info info;
-    if (!dladdr((const void *)&mfmali_cache_load, &info) || !info.dli_fbase) return;
-    const struct mach_header_64 *h = info.dli_fbase;
-    if (h->magic != MH_MAGIC_64) return;
-    const uint8_t *p = (const uint8_t *)(h + 1);
-    for (uint32_t i = 0; i < h->ncmds; ++i) {
-        const struct load_command *c = (const void *)p;
-        if (c->cmd == LC_UUID) {
-            memcpy(build_id, ((const struct uuid_command *)c)->uuid, sizeof(build_id));
-            have_build_id = true;
-            return;
-        }
-        p += c->cmdsize;
-    }
+    memcpy(build_id, mfmali_compiler_id, sizeof(build_id));
+    have_build_id = true;
 #endif
 }
 

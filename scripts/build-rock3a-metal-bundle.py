@@ -305,6 +305,30 @@ def mfcpu_archives():
     return archives if ready else None
 
 
+def archive_members(data):
+    """The contents of each member of an ar archive, without the headers (their dates and owners)."""
+    require(data.startswith(b'!<arch>\n'), 'not an ar archive')
+    pos = 8
+    while pos < len(data):
+        require(pos + 60 <= len(data) and data[pos + 58:pos + 60] == b'`\n', 'malformed ar member header')
+        size = int(data[pos + 48:pos + 58])
+        require(pos + 60 + size <= len(data), 'ar member past the end')
+        yield data[pos + 60:pos + 60 + size]
+        pos += 60 + size + (size & 1)
+
+
+def compiler_id(archives):
+    """16 bytes that change with the code translating AIR for the Mali (mfmali_cache.c find_build_id)."""
+    h = hashlib.sha256(b'malum rock3a compiler id 1\0')
+    for archive in archives:
+        members = list(archive_members(Path(archive).read_bytes()))
+        h.update(struct.pack('<Q', len(members)))
+        for member in members:
+            h.update(struct.pack('<Q', len(member)))
+            h.update(member)
+    return h.digest()[:16]
+
+
 def dylibs(binary):
     out = sp.check_output(['llvm-objdump', '--macho', '--dylibs-used', binary], text=True, timeout=60)
     return {line.split(' (compatibility')[0].strip() for line in out.splitlines()[1:] if line.strip()}
@@ -387,6 +411,12 @@ def build(out, mali_cache=None):
             obj = work/(source.stem + '.o')
             sp.run(['clang', *FLAGS, *extra, *search, '-c', source, '-o', obj], check=True, timeout=600)
             objects.append(obj)
+        if archives:
+            ident = work/'mfmali_compiler_id.c'
+            ident.write_text('const unsigned char mfmali_compiler_id[16] = {%s};\n'
+                             % ', '.join(str(b) for b in compiler_id(archives)))
+            sp.run(['clang', *FLAGS, *STRICT_C, '-c', ident, '-o', work/'mfmali_compiler_id.o'], check=True, timeout=60)
+            objects.append(work/'mfmali_compiler_id.o')
         thin = work/NAME  # file name becomes the signature identifier
         link = ['ld64.lld', '-arch', 'arm64', '-platform_version', 'macos', '15.0', '15.0', '-bundle',
                 '-fixup_chains', '-adhoc_codesign', '-o', thin, *objects]

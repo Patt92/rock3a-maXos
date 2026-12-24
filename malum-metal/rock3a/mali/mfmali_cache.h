@@ -21,8 +21,10 @@
  * Reaching that key still means translating the AIR, a second per QuartzCore pipeline on the A55. So whole
  * pipelines are kept there too, <key>.prog: struct mfmali_program and both stages' code, "MFMP0001" and
  * BLAKE3 as above. Their key is computed from the caller's input alone (bitcode, names, function constants,
- * linked functions, target formats) and from this binary's LC_UUID, because nothing in it stands for the
- * translation itself: a new bundle does not use the old one's .prog files, but still its .bin files. */
+ * linked functions, target formats) and from the identity of the code that translates (mfmali_compiler_id,
+ * a digest of the archives the bundle links), because nothing in it stands for the translation itself: a
+ * bundle with another libmfmali, libmfcpu, Mesa or LLVM does not use the old .prog files, but still the .bin
+ * files; one that changes only the plug-in uses both. */
 #ifndef MFMALI_CACHE_H
 #define MFMALI_CACHE_H
 

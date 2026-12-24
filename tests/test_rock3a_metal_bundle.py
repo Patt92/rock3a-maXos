@@ -34,6 +34,49 @@ def independent_cdhash(slice_bytes):
     raise AssertionError('no CodeDirectory')
 
 
+def ar_archive(members, mtime):
+    out = b'!<arch>\n'
+    for i, data in enumerate(members):
+        out += (b'm%-15d' % i) + (b'%-12d' % mtime) + b'0     0     100644  ' + (b'%-10d' % len(data)) + b'`\n'
+        out += data + (b'\n' if len(data) & 1 else b'')
+    return out
+
+
+class TestRock3aCompilerId(unittest.TestCase):
+    """The pipeline cache (.prog, mfmali_cache.c) is keyed by the archives that translate AIR, not the bundle's
+    LC_UUID: before, every new bundle threw the board's pipelines away and WindowServer drew on the CPU for
+    minutes after the next login while it translated them again (2026-12-24)."""
+
+    def ident(self, tmp, *archives):
+        paths = []
+        for i, data in enumerate(archives):
+            path = Path(tmp)/f'lib{i}.a'
+            path.write_bytes(data)
+            paths.append(path)
+        return bundle.compiler_id(paths)
+
+    def test_same_code_same_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.ident(tmp, ar_archive([b'abc', b'defg'], 1), ar_archive([b'x'], 1))
+            b = self.ident(tmp, ar_archive([b'abc', b'defg'], 999), ar_archive([b'x'], 5))  # rebuilt, other dates
+            self.assertEqual(a, b)
+            self.assertEqual(len(a), 16)
+
+    def test_other_code_other_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.ident(tmp, ar_archive([b'abc', b'defg'], 1))
+            self.assertNotEqual(base, self.ident(tmp, ar_archive([b'abc', b'defh'], 1)))
+            self.assertNotEqual(base, self.ident(tmp, ar_archive([b'abcdefg'], 1)))  # same bytes, other split
+            self.assertNotEqual(base, self.ident(tmp, ar_archive([b'abc'], 1), ar_archive([b'defg'], 1)))
+
+    def test_malformed_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                self.ident(tmp, b'not an archive')
+            with self.assertRaises(ValueError):
+                self.ident(tmp, ar_archive([b'abcd'], 1)[:-2])
+
+
 @unittest.skipUnless(all(shutil.which(t) for t in ('clang', 'ld64.lld', 'llvm-lipo')), 'needs clang/lld/lipo')
 class TestRock3aMetalBundle(unittest.TestCase):
     @classmethod
