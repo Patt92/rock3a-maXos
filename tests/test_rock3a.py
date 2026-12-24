@@ -75,7 +75,8 @@ def _stock_like_dt() -> DeviceTree:
         _node({"name": s("cpus")}, cpus),
         _node({"name": s("arm-io"), "ranges": struct.pack("<3Q", 0, 0x10000000, 0x70000000)}, arm_io_children),
         _node({"name": s("defaults"), "serial-device": struct.pack("<I", 8)}),
-        _node({"name": s("product"), "product-name": s("VirtualMac2,1"), "product-description": s("x")}),
+        _node({"name": s("product"), "product-name": s("VirtualMac2,1"), "product-description": s("x"),
+               "artwork-display-gamut": s("P3")}),
         _node({"name": s("port-virtual-1")}),
     ])
     return DeviceTree(root)
@@ -103,6 +104,14 @@ class TestRock3aDeviceTree(unittest.TestCase):
     def q(self, path: str, prop: str) -> tuple[int, ...]:
         v = self.dt.get(path, prop)
         return struct.unpack(f"<{len(v) // 8}Q", v)
+
+    def test_display_gamut_is_srgb(self) -> None:
+        # P3 gave a 10-bit display framebuffer (HasExtendedColorDisplay); the HDMI output is 8-bit sRGB
+        self.assertEqual(self.dt.get("/device-tree/product", "artwork-display-gamut"), b"sRGB\x00")
+        dt = _stock_like_dt()
+        dt.set("/device-tree/product", "artwork-display-gamut", b"sRGB\x00")
+        with self.assertRaises(ValueError):
+            board_rock3a.patch_devicetree(dt)
 
     def test_cpus_use_rk3568_affinity(self) -> None:
         self.assertEqual([c.rsplit("/", 1)[1] for c in self.dt.children["/device-tree/cpus"]],
@@ -261,6 +270,10 @@ class TestRock3aPeripherals(unittest.TestCase):
         self.run_driver("rock3a_cpufreq_driver", ["raises", "already", "no_scmi", "vdd_fails", "refused_goes_back", "back_confirmed_by_rate",
                                                   "keeps_voltage_if_not_back", "levels", "level_up", "level_down",
                                                   "scmi_messages"])
+
+    def test_vmm_present_hidden_from_windowserver(self):
+        self.run_driver("rock3a_vmm_present_driver", ["hidden_from_windowserver", "others_see_device_tree",
+                                                      "no_vmm_in_device_tree"])
 
     def test_mali_write_value_job(self):
         self.run_driver("rock3a_gpu_job_driver", ["writes_value", "syncs", "pool", "layout", "faults", "timeout_stops_slot", "long_job_completes",

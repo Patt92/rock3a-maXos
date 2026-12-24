@@ -145,6 +145,12 @@ def patch_devicetree(dt: DeviceTree) -> None:
     dt.set("/device-tree/product", "product-name", b"Radxa ROCK 3A\x00")
     dt.set("/device-tree/product", "product-description", b"Radxa ROCK 3A running Project Malum\x00")
     dt.put("/device-tree/product", "product-soc-name", b"Rockchip RK3568\x00")
+    # The stock vma2 product says P3, so MobileGestalt answers HasExtendedColorDisplay and QuartzCore picks a
+    # 10-bit BGRA10_XR display framebuffer (the Mali back end renders no XR formats). The board's HDMI output is
+    # 8-bit sRGB (mfb_rk3568 ColorElements). See also rock3a/vmm_present_rk3568.hpp.
+    if dt.get("/device-tree/product", "artwork-display-gamut") != b"P3\x00":
+        raise ValueError("unexpected stock vma2 /product artwork-display-gamut; expected P3")
+    dt.set("/device-tree/product", "artwork-display-gamut", b"sRGB\x00")
 
     cpus = "/device-tree/cpus"
     for i in range(CPU_COUNT, 32):

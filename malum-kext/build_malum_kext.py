@@ -107,6 +107,7 @@ ROCK3A_SOURCES = [
     "tsadc_rk3568.cpp",
     "pmic_rk809.cpp",
     "cpufreq_rk3568.cpp",
+    "vmm_present_rk3568.cpp",
     "wdt_rk3568.cpp",
     "display_rk3568.cpp",
     "bootlogo_rk3568.cpp",
@@ -484,7 +485,7 @@ def main() -> None:
     elf_path = build / elf_name
     subprocess.run(
         ["ld.lld", "-T", str(ld_path), "--gc-sections", "-z", "max-page-size=16384",
-         *(["-u", "ravyn_hv_vmm_present_hook"] if pi5 else []),
+         "-u", "ravyn_hv_vmm_present_hook",
          *[str(o) for o in objs], "-o", str(elf_path)],
         check=True,
     )
@@ -535,7 +536,7 @@ def main() -> None:
     rx_span = syms["_rx_end"] - slots.kext_rx
     rw_span = syms["_rw_end"] - slots.kext_rw
     entry_va = syms["ravyn_pi5_before_find_bsd_root"]
-    vmm_hook_va = syms["ravyn_hv_vmm_present_hook"] if pi5 else None
+    vmm_hook_va = syms["ravyn_hv_vmm_present_hook"]
 
     validate_region_sizes(len(ro_bytes), ro_span, len(rx_bytes), rx_span, rw_span,
                           ro_max=slots.kext_ro_max, rx_max=slots.kext_rx_max, rw_max=slots.kext_rw_max)
@@ -581,28 +582,21 @@ def main() -> None:
     ref = args.kc_ref.read_bytes()
     kc_syms, _ = gen_vma2_kpi.load_symbols(args.kc_ref)
 
-    vmm_target_va = None
-    if pi5:
-        # Patch sysctl_hv_vmm_present -> ravyn_hv_vmm_present_hook (no-op unless malum_bt=1)
-        vmm_target_va = gen_vma2_kpi.find_sysctl_hv_vmm_present(ref, kc_syms)
-        vmm_off = vmm_target_va - VIRT_BASE
-        cur_vmm = struct.unpack_from("<I", kc, vmm_off)[0]
-        new_vmm = enc_b(vmm_target_va, vmm_hook_va)
-        cur_is_kext_b = False
-        if (cur_vmm & 0xfc000000) == 0x14000000:
-            imm26 = cur_vmm & 0x3ffffff
-            if imm26 & (1 << 25):
-                imm26 -= (1 << 26)
-            cur_target = vmm_target_va + (imm26 << 2)
-            cur_is_kext_b = slots.kext_rx <= cur_target < slots.kext_rx + slots.kext_rx_max
-        if cur_vmm not in (0xD503237F, 0xD503245F, new_vmm) and not cur_is_kext_b:
-            raise RuntimeError(f"Unexpected instruction at sysctl_hv_vmm_present {vmm_target_va:#x}: {cur_vmm:#010x}")
-        struct.pack_into("<I", kc, vmm_off, new_vmm)
-    else:
-        # A Pi 5 suite injected earlier leaves this branch pointing into the replaced RX region.
-        vmm_target_va = gen_vma2_kpi.find_sysctl_hv_vmm_present(ref, kc_syms)
-        if struct.unpack_from("<I", kc, vmm_target_va - VIRT_BASE)[0] not in (0xD503237F, 0xD503245F):
-            raise RuntimeError("kernelcache already carries the Pi 5 suite; inject into a fresh vma2_arm64_e.img")
+    # Patch sysctl_hv_vmm_present -> ravyn_hv_vmm_present_hook (rock3a/vmm_present_rk3568.hpp)
+    vmm_target_va = gen_vma2_kpi.find_sysctl_hv_vmm_present(ref, kc_syms)
+    vmm_off = vmm_target_va - VIRT_BASE
+    cur_vmm = struct.unpack_from("<I", kc, vmm_off)[0]
+    new_vmm = enc_b(vmm_target_va, vmm_hook_va)
+    cur_is_kext_b = False
+    if (cur_vmm & 0xfc000000) == 0x14000000:
+        imm26 = cur_vmm & 0x3ffffff
+        if imm26 & (1 << 25):
+            imm26 -= (1 << 26)
+        cur_target = vmm_target_va + (imm26 << 2)
+        cur_is_kext_b = slots.kext_rx <= cur_target < slots.kext_rx + slots.kext_rx_max
+    if cur_vmm not in (0xD503237F, 0xD503245F, new_vmm) and not cur_is_kext_b:
+        raise RuntimeError(f"Unexpected instruction at sysctl_hv_vmm_present {vmm_target_va:#x}: {cur_vmm:#010x}")
+    struct.pack_into("<I", kc, vmm_off, new_vmm)
 
     if args.apple_usb:
         import apple_usb_patches
@@ -617,7 +611,7 @@ def main() -> None:
     args.kc_out.write_bytes(kc)
     print(
         f"[KEXT] Injected {args.board} suite ({kbuild.build}) into {args.kc_out} | hook {hook_va:#x} -> {entry_va:#x}"
-        + (f" | vmm_hook {vmm_target_va:#x} -> {vmm_hook_va:#x}" if pi5 else "")
+        + f" | vmm_hook {vmm_target_va:#x} -> {vmm_hook_va:#x}"
     )
 
 
