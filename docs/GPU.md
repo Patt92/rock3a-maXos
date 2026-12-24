@@ -201,6 +201,13 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
 
 ## Open
 
+- WindowServer's clears (`MTLLoadActionClear` of a render target) were filled pixel by pixel on the CPU
+  (`fill_texture`): the Pi's V3D compositor clear (`rv_gpu_clear`) is off on the ROCK. Since 2026-12-24 the
+  encoder keeps the clear (`rv_ws_clear_now`) and the first AIR pass into the target takes it as its load
+  action; every other writer clears on the CPU first. Board (bundle mali70, the same sequence of three
+  Apple-menu openings and a new Finder window, `sample WindowServer 20 1`): 1143 busy samples, 69 % of them
+  in the CPU clear, before; 643 and 3 % after. Still visible in that profile: `open()` of the knob file on
+  every pass (`mfmali_knob`) and `mfmali_cache_flush`.
 - Job completion is polled: 1 ms with `kpi_IODelay` steps, then one look per `kpi_IOSleep(1)`. GIC SPI
   interrupts would remove the rest of the polling.
 - Knob `C` crashed WindowServer from commit `8bd5a82` until the evening of 2026-12-23: its "keep the GPU's

@@ -1109,6 +1109,9 @@ struct rv_mirror_set;
     MalumV3DTexture *_airDst;
     struct rv_mirror_set *_airMir;
     uint32_t _airDraws;
+    /* MTLLoadActionClear of the colour attachment, not yet done (rv_ws_clear_now) */
+    BOOL _clearPending;
+    MTLClearColor _clearColor;
 }
 - (void)setRenderPipelineState:(id)pso;
 - (void)setDepthStencilState:(id)dss;
@@ -7732,6 +7735,36 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
 static int rv_ws_air_allows(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipelineState *pso,
                             BOOL dynamicShader);
 static void rv_ws_air_pass_end(MalumV3DRenderCommandEncoder *e);
+/* WindowServer: the colour attachment's MTLLoadActionClear when the encoder was made, if no AIR pass
+ * has taken it as its load action yet (rv_ws_air_draw): done on the CPU, as -renderCommandEncoder...
+ * did before deferring it. Every writer other than an AIR pass calls this first. */
+static void rv_ws_clear_now(MalumV3DRenderCommandEncoder *e) {
+    if (!e->_clearPending) return;
+    e->_clearPending = NO;
+    MalumV3DTexture *tex = e->_colorTex;
+    MalumV3DCommandBuffer *cb = e->_cb;
+    if (!tex || !tex->_contents || !tex->_pitch || !tex->_bytesLen) return;
+    const MTLClearColor cc = e->_clearColor;
+    const uint32_t bgra = ((uint32_t)(clamp01((float)cc.alpha) * 255.0f) << 24) |
+                          ((uint32_t)(clamp01((float)cc.red) * 255.0f) << 16) |
+                          ((uint32_t)(clamp01((float)cc.green) * 255.0f) << 8) |
+                          ((uint32_t)(clamp01((float)cc.blue) * 255.0f));
+    const NSUInteger bpp = malum_bpp(tex->_pixelFormat);
+    mfws_flush();
+    if (bpp == 4 && gDev.useHwBo && cb && v3d_hw_rcl_clear_bgra(cb->_conn, tex, bgra, &cb->_gpuDurationSec)) return;
+    rv_tex_sync_for_cpu(tex);
+    if (bpp == 4 || bpp == 8) {
+        fill_texture(tex, 0, 0, tex->_width, tex->_height, bgra, NO);
+    } else {
+        NSUInteger clen = tex->_height * tex->_pitch;
+        if (clen > tex->_bytesLen) clen = tex->_bytesLen;
+        memset(tex->_contents, 0, clen);
+    }
+    rv_tex_mark_cpu_wrote(tex);
+    e->_cpuWrote = YES;
+    if (cb && tex == cb->_presentTex) cb->_cpuWrotePresent = YES;
+}
+
 @implementation MalumV3DRenderCommandEncoder
 static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInteger idx, NSUInteger *len) {
     *len = 0;
@@ -7777,6 +7810,7 @@ static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInt
     if (!air) {
         rv_ws_air_pass_end(self);
         mfrp_desktop_barrier(); /* hand-drawn and CPU paths have no AIR resource list */
+        rv_ws_clear_now(self);
     }
     if (!pso || (pso->_rvVs == RV_VS_UNKNOWN && !air) || gRvForceLegacy == 1) {
         ++gRvStatLegacy;
@@ -7810,6 +7844,7 @@ static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInt
         /* declined (logged) or still compiling: the hand path draws it, after the pass's draws */
         rv_ws_air_pass_end(self);
         mfrp_desktop_barrier();
+        rv_ws_clear_now(self);
         if (pso->_rvVs == RV_VS_UNKNOWN) {
             ++gRvStatLegacy;
             rv_tex_damage_all(_colorTex);
@@ -9249,6 +9284,7 @@ RV_TILE_SETTERS
     } else {
         rv_ws_air_pass_end(self); /* the AIR draws so far (2m) */
         mfrp_desktop_barrier();
+        rv_ws_clear_now(self);
         mfws_flush(); /* and the hand paths' queued draws */
         if ((_hwPassActive || _wsHwPassActive) && gDev.hwCtx.pass.active) {
             mfws_flush();
@@ -9967,6 +10003,7 @@ static int gMalumPresentSeq = 0;
 }
 - (void)endEncoding {
     rv_ws_air_pass_end(self); /* WindowServer's AIR draws (2m) */
+    rv_ws_clear_now(self);    /* a clear without a draw */
     /* Only kick async early for offscreen passes; leave display-surface passes open so consecutive
      * load=1 encoders targeting the 1920x1080 display surface merge into ONE V3D tile pass! */
     int isDisplay = (_colorTex && malum_present_rank_size(_colorTex) > 0);
@@ -12076,6 +12113,12 @@ static int gMalumCommitLog = 0;
                     if (gIsWindowServer &&
                         rv_gpu_clear(tex, (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha)) {
                         rv_cs_mark(tex->_contents, 0);
+                    } else if (gIsWindowServer) {
+                        /* The first AIR pass into this target clears it as its load action (on the
+                         * GPU when it draws the pass); every other writer first clears it on the CPU
+                         * (rv_ws_clear_now), as the code below did here before. */
+                        e->_clearPending = YES;
+                        e->_clearColor = cc;
                     } else {
                         mfws_flush();
                         if (bpp == 4 &&
@@ -15333,10 +15376,18 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
         ca->gpu_clean = mt.gpu_clean;
         ca->no_post_sync = mt.no_post_sync;
         ca->load = 1; /* MTLLoadActionLoad: draw over what earlier draws left */
+        if (e->_clearPending) { /* the encoder's MTLLoadActionClear, done by the pass */
+            ca->load = 2;
+            ca->clear[0] = e->_clearColor.red;
+            ca->clear[1] = e->_clearColor.green;
+            ca->clear[2] = e->_clearColor.blue;
+            ca->clear[3] = e->_clearColor.alpha;
+        }
         ca->store = 1;
         pd.width = mt.width;
         pd.height = mt.height;
         e->_airPass = mfrp_pass_begin(&pd, err, sizeof(err));
+        if (e->_airPass) e->_clearPending = NO;
         if (!e->_airPass) {
             rv_mirror_free(&mir);
             rv_ws_air_decline(pso, err);
