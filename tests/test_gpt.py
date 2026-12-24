@@ -18,7 +18,6 @@ DISK_SECTORS = 32768  # 16 MiB
 ENTRIES = 128
 APFS = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 ISC = "69646961-6700-11AA-AA11-00306543ECAC"
-EFI_T = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 
 
 def header(cur: int, backup: int, entries_lba: int, entries_crc: int) -> bytes:
@@ -94,55 +93,6 @@ class TestAddPartition(unittest.TestCase):
         img = disk([(APFS, 40 + i, 40 + i) for i in range(ENTRIES)])
         with self.assertRaises(ValueError):
             gpt.add_partition(img, 4 << 20, ISC, "iSC")
-
-
-class TestInsertBefore(unittest.TestCase):
-    """ROCK 3A layout: the iSC container in front of APFS, so APFS can grow into the rest of a bigger drive."""
-
-    def test_moves_apfs_up_and_fills_the_gap(self) -> None:
-        img = disk([(EFI_T, 40, 2047), (APFS, 2048, 8191)])
-        first, last = gpt.insert_before(img, 2, 1 << 20, ISC, "iSC", unique_guid=uuid.UUID(int=99))
-        self.assertEqual((first, last), (2048, 4095))
-        prim_h, prim = parse(img, 1)
-        _, back = parse(img, DISK_SECTORS - 1)
-        self.assertEqual(prim, back)
-        self.assertEqual(prim[0][2:4], (40, 2047))  # EFI untouched
-        self.assertEqual(uuid.UUID(bytes_le=prim[1][0]), uuid.UUID(APFS))  # entry 2 stays APFS ...
-        self.assertEqual(uuid.UUID(bytes_le=prim[1][1]), uuid.UUID(int=3))  # ... with its PARTUUID (fixture: i + 2)
-        self.assertEqual(prim[1][2:4], (4096, 10239))
-        self.assertEqual(uuid.UUID(bytes_le=prim[2][0]), uuid.UUID(ISC))  # the iSC is entry 3, in front
-        self.assertEqual(prim[2][2:4], (2048, 4095))
-        parts = gpt.partitions(img)
-        self.assertEqual([p["type"] for p in parts], [EFI_T, APFS, ISC])
-
-    def test_board_layout(self) -> None:
-        # the ROCK 3A's table as diskutil wrote it (2026-12-24): EFI 40..409639, APFS from 409640, 512-byte sectors
-        import tempfile
-        with tempfile.TemporaryFile() as f:
-            sectors = (48 << 30) // 512
-            f.truncate(sectors * 512)
-            apfs_last = 409640 + (15 << 30) // 512 - 1
-            gpt.write_table(f, sectors, [
-                {"type": EFI_T, "guid": str(uuid.UUID(int=1)), "first_lba": 40, "last_lba": 409639, "name": "EFI"},
-                {"type": APFS, "guid": str(uuid.UUID(int=2)), "first_lba": 409640, "last_lba": apfs_last}],
-                uuid.UUID(int=9))
-            first, last = gpt.insert_before(f, 2, 2 << 30, ISC, "iSC")
-            parts = gpt.partitions(f)
-        self.assertEqual((first, last), (409640, 409640 + (2 << 30) // 512 - 1))
-        self.assertEqual([p["type"] for p in parts], [EFI_T, APFS, ISC])
-        self.assertEqual(parts[1]["first_lba"], last + 1)
-        self.assertEqual(parts[1]["first_lba"] * 512 % 4096, 0)
-        self.assertEqual(parts[1]["guid"], str(uuid.UUID(int=2)).upper())
-
-    def test_refuses_without_room_or_on_overlap(self) -> None:
-        with self.assertRaises(ValueError):  # would end past the last usable LBA
-            gpt.insert_before(disk([(APFS, 2048, DISK_SECTORS - 1024)]), 1, 1 << 20, ISC, "iSC")
-        with self.assertRaises(ValueError):
-            gpt.insert_before(disk([(APFS, 2048, 4095), (EFI_T, 5000, 8191)]), 1, 1 << 20, ISC, "iSC")
-        with self.assertRaises(ValueError):
-            gpt.insert_before(disk([(APFS, 2048, 4095)]), 2, 1 << 20, ISC, "iSC")
-        with self.assertRaises(ValueError):  # not 1 MiB aligned
-            gpt.insert_before(disk([(APFS, 2048, 4095)]), 1, 4096, ISC, "iSC")
 
 
 class TestPartitions(unittest.TestCase):

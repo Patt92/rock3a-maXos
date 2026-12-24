@@ -315,21 +315,6 @@ class TestServicesAndSleep(unittest.TestCase):
         self.assertEqual(bni.build_parser().parse_args(["--feature-flags-off", "A/B"]).feature_flags_off, "A/B")
 
 
-class TestApfsGrow(unittest.TestCase):
-    def test_daemon_grows_once_after_boot(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bni.os, "chown"), mock.patch("builtins.print"):
-            bni.install_apfs_grow(Path(tmp))
-            path = Path(tmp, "Library/LaunchDaemons", bni.APFS_GROW + ".plist")
-            daemon = plistlib.loads(path.read_bytes())
-        self.assertTrue(daemon["RunAtLoad"])
-        script = daemon["ProgramArguments"][2]
-        self.assertIn("resizeContainer", script)
-        self.assertIn(bni.APFS_GROW_MARKER, script)  # marker: runs once
-        self.assertIn("not the last partition", script)  # never touches a drive where iSC still follows
-        import subprocess
-        self.assertEqual(subprocess.run(["sh", "-n", "-c", script]).returncode, 0)
-
-
 class TestMaliAutostart(unittest.TestCase):
     def test_daemon_creates_the_opt_in_file_and_spares_logged_in_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bni.os, "chown"), mock.patch("builtins.print"):

@@ -3,8 +3,7 @@
 
 Layout (GPT): EFI; an APFS container holding the stock System volume copied block-for-block from the
 decrypted OS image plus Data (volume-grouped with System), Preboot and VM volumes; and a 2 GiB iSC
-container (iSCPreboot, xART, Hardware). On rock3a the iSC partition goes in front of APFS instead (gpt.insert_before,
-APFS_GROW), so APFS is the last partition and grows to the whole drive after the first boot. Data is seeded from the System volume's Data template and set
+container (iSCPreboot, xART, Hardware). Data is seeded from the System volume's Data template and set
 up for headless use; the SystemOS and AppOS cryptexes are copied into Preboot/Cryptexes/{OS,App}.
 The xART volume's role is written into the detached image (apfs_xart.py), so the Pi needs no
 single-user pass. With --boot-dir the EFI partition becomes BOOT with a cmdline.txt naming the
@@ -289,45 +288,6 @@ def install_mali_autostart(data: Path) -> None:
               "StandardErrorPath": "/private/tmp/rock3a-mali-autostart.log"}
     root_file(data / f"Library/LaunchDaemons/{MALI_AUTOSTART}.plist", plistlib.dumps(daemon))
     print(f"[NVME-IMG] {MALI_AUTOSTART}: WindowServer renders on the Mali-G52 from boot", flush=True)
-
-
-# ROCK 3A: the image puts the iSC container in front of APFS (gpt.insert_before), so APFS is the last partition
-# and can grow into the rest of a drive bigger than the image. This daemon does that once, after boot: only if the
-# booted container's partition is the last one on its disk with at least 1 GiB behind it; then (and when there is
-# nothing to grow) it leaves a marker and does not run again. MALUM_GROW_DRY=1 prints the decision only;
-# MALUM_GROW_STORE=diskNsM checks that store instead of the startup volume's (tests on a disk image).
-APFS_GROW = "local.rock3a.apfs-grow"
-APFS_GROW_MARKER = "/private/var/db/malum-apfs-grown"
-APFS_GROW_SCRIPT = r"""
-m=/private/var/db/malum-apfs-grown; [ -e $m ] && exit 0
-finish() { [ -n "$MALUM_GROW_DRY" ] || touch $m; exit 0; }
-get() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - - 2>/dev/null; }
-s=${MALUM_GROW_STORE:-$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -o - - 2>/dev/null)}
-[ -n "$s" ] || exit 0
-d=$(get "$s" ParentWholeDisk); off=$(get "$s" PartitionMapPartitionOffset); size=$(get "$s" TotalSize)
-total=$(get "$d" TotalSize)
-[ -n "$d" ] && [ -n "$off" ] && [ -n "$size" ] && [ -n "$total" ] || exit 0
-n=$(diskutil list -plist "$d" | plutil -extract AllDisksAndPartitions.0.Partitions raw -o - -)
-i=0; while [ "$i" -lt "${n:-0}" ]; do
-  p=$(diskutil list -plist "$d" | plutil -extract AllDisksAndPartitions.0.Partitions.$i.DeviceIdentifier raw -o - -)
-  o=$(get "$p" PartitionMapPartitionOffset)
-  if [ -n "$o" ] && [ "$o" -gt "$off" ]; then echo "$s is not the last partition ($p follows): nothing to grow"; finish; fi
-  i=$((i + 1))
-done
-free=$((total - off - size))
-if [ "$free" -lt 1073741824 ]; then echo "$s: $free bytes behind it, nothing to grow"; finish; fi
-echo "$s: growing into $free bytes"
-[ -n "$MALUM_GROW_DRY" ] && exit 0
-diskutil apfs resizeContainer "$s" 0 && touch $m
-"""
-
-
-def install_apfs_grow(data: Path) -> None:
-    daemon = {"Label": APFS_GROW, "RunAtLoad": True, "ProgramArguments": ["/bin/sh", "-c", APFS_GROW_SCRIPT],
-              "StandardOutPath": "/private/var/log/rock3a-apfs-grow.log",
-              "StandardErrorPath": "/private/var/log/rock3a-apfs-grow.log"}
-    root_file(data / f"Library/LaunchDaemons/{APFS_GROW}.plist", plistlib.dumps(daemon))
-    print(f"[NVME-IMG] {APFS_GROW}: the APFS container grows to the drive once, after the first boot", flush=True)
 
 
 PLUTIL = Path("/usr/bin/plutil")
@@ -651,16 +611,6 @@ def main() -> None:
         ents = attach(args.out, "-imagekey", "diskimage-class=CRawDiskImage", "-nomount")
         disk = whole_disk(ents)
         run("diskutil", "partitionDisk", disk, "GPT", "APFS", "MalumTmp", f"{part_bytes}B", "Free Space", "Free", "R")
-        if args.board == "rock3a":
-            # the iSC container in front of APFS (APFS_GROW). APFS keeps table entry 2 (U-Boot's part uuid
-            # nvme 0:2) and its PARTUUID; it is still empty, its data comes with the dd below.
-            run("hdiutil", "detach", disk)
-            with args.out.open("r+b") as f:
-                isc_first, isc_last = gpt.insert_before(f, 2, ISC_BYTES, ISC_TYPE, "iSC")
-                f.seek(isc_first * gpt.SECTOR)  # the empty MalumTmp container started here: not a container now
-                f.write(bytes(1 << 20))
-            ents = attach(args.out, "-imagekey", "diskimage-class=CRawDiskImage", "-nomount")
-            disk = whole_disk(ents)
         target = apfs_partition(disk)
         if plist("diskutil", "info", "-plist", target)["TotalSize"] < src_bytes:
             sys.exit(f"partition {target} is smaller than the OS container ({src_bytes} B)")
@@ -669,9 +619,8 @@ def main() -> None:
     finally:
         run("hdiutil", "detach", whole_disk(os_ents))
     run("hdiutil", "detach", disk)
-    if args.board != "rock3a":
-        with args.out.open("r+b") as f:  # apfs_boot_util aborts mount-phase-1 without an iSC container
-            isc_first, isc_last = gpt.add_partition(f, ISC_BYTES, ISC_TYPE, "iSC")
+    with args.out.open("r+b") as f:  # apfs_boot_util aborts mount-phase-1 without an iSC container
+        isc_first, isc_last = gpt.add_partition(f, ISC_BYTES, ISC_TYPE, "iSC")
 
     ents = attach(args.out, "-imagekey", "diskimage-class=CRawDiskImage", "-nomount")
     disk = whole_disk(ents)
@@ -712,8 +661,6 @@ def main() -> None:
             install_bundle(args.metal_bundle, data_mnt)
         if args.mali_autostart:
             install_mali_autostart(data_mnt)
-        if args.board == "rock3a":
-            install_apfs_grow(data_mnt)
         # Malum's PAC rewriting fails cc_fips_test's integrity check, and launchd panics on that.
         run("mount", "-uw", str(sys_mnt))
         fips = sys_mnt / "usr/libexec/cc_fips_test"
