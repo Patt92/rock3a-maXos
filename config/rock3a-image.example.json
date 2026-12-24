@@ -64,7 +64,6 @@
       "com.apple.modelmanagerd",
       "com.apple.modelcatalogd",
       "com.apple.photoanalysisd",
-      "com.apple.photolibraryd",
       "com.apple.mediaanalysisd",
       "com.apple.cloudphotod",
       "com.apple.homed",
