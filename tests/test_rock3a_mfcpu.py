@@ -251,6 +251,22 @@ class TestRock3aCompareKnob(unittest.TestCase):
         self.assertIn('ALL PASS', r.stdout)
 
 
+class TestRock3aKnobFile(unittest.TestCase):
+    def test_read_at_most_once_a_second(self):
+        """mfmali_knob opened /private/tmp/malum_mali_knobs on every call, several times per draw (about a sixth
+        of WindowServer's busy samples, 2026-12-24); mfmali_knob.c reads it at most once a second."""
+        mali = ROOT/'malum-metal/rock3a/mali'
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/'knob_test'
+            subprocess.run(['cc', '-std=gnu17', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address',
+                            '-I', mali, '-I', ROOT/'malum-metal/rock3a/cpu', '-I', ROOT/'malum-air2v3d/runtime',
+                            '-I', ROOT/'malum-metal/v3d', '-o', exe, ROOT/'tests/mfcpu/knob_test.c',
+                            mali/'mfmali_knob.c'], check=True, capture_output=True, text=True)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ALL PASS', r.stdout)
+
+
 class TestRock3aCpuBufferRequests(unittest.TestCase):
     def test_cpu_bo(self):
         """rock3a/cpu/cpu_bo.c answers the plug-in's V3D buffer requests with registered host memory."""

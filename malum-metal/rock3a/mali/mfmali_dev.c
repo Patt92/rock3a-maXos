@@ -51,8 +51,6 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static mach_port_t conn;
 static bool ready;
-static char knobs[16]; /* the letters of /private/tmp/malum_mali_knobs, see read_knobs */
-static bool read_knobs(bool first);
 static struct mfmali_region shaders, pass, heap, stack;
 static struct import imports[kMaxImports];
 /* Objects the kernel refused with every other import evicted: not tried again (each try would evict
@@ -133,31 +131,14 @@ static void open_device(void) {
         conn = 0;
         return;
     }
-    /* diagnostics only: letters in /private/tmp/malum_mali_knobs (mfmali_dev.h), re-read when it changes */
-    if (read_knobs(true)) mfcpu_log("GPU: diagnostic knobs '%s'", knobs);
+    /* diagnostics only: letters in /private/tmp/malum_mali_knobs (mfmali_dev.h, mfmali_knob.c) */
+    const char *knobs = mfmali_knobs_init();
+    mfcpu_log("GPU: diagnostic knobs '%s'", knobs);
     /* before the first compile: Mesa reads BIFROST_MESA_DEBUG once */
     if (strchr(knobs, 'M')) setenv("BIFROST_MESA_DEBUG", "nopreload", 1);
     ready = region_init(&shaders, kShaderBytes) && region_init(&pass, kPassBytes) && region_init(&heap, kHeapBytes) &&
             region_init(&stack, kStackBytes);
     mfcpu_log("%s", ready ? "GPU: Mali-G52 render path ready" : "CPU: Mali regions could not be imported");
-}
-
-/* The letters of /private/tmp/malum_mali_knobs into `knobs`, true when they differ from what was read before.
- * The GPU's threads read `knobs`; the diagnostic ones write it; a letter is a character. */
-static bool read_knobs(bool first) {
-    char next[sizeof(knobs)];
-    const int kfd = open("/private/tmp/malum_mali_knobs", 0);
-    const long n = kfd >= 0 ? read(kfd, next, sizeof(next) - 1) : -1;
-    if (kfd >= 0) close(kfd);
-    next[n > 0 ? n : 0] = 0;
-    if (!first && !strcmp(next, knobs)) return false;
-    memcpy(knobs, next, sizeof(knobs));
-    return true;
-}
-
-bool mfmali_knob(char c) {
-    if (read_knobs(false)) mfcpu_log("GPU: diagnostic knobs '%s'", knobs);
-    return strchr(knobs, c) != NULL;
 }
 
 bool mfmali_dev_ready(void) {

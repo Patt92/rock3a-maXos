@@ -36,8 +36,10 @@ bool mfmali_dev_ready(void);
  * G glass fragment functions replaced by a constant colour, F every pass covers its whole target (no bounds from
  * the draws' scissors), C small passes with a second colour attachment or stencil are drawn again on the CPU
  * and compared (mfcpu_pass.c; the CPU's result stays), X the AIR of every pipeline built is written to
- * /private/tmp/mfair. They change what is drawn or how; off by default. */
+ * /private/tmp/mfair. They change what is drawn or how; off by default. The file is read again at most once
+ * a second (mfmali_knob.c). */
 bool mfmali_knob(char c);
+const char *mfmali_knobs_init(void); /* reads the file now; the letters */
 struct mfmali_region *mfmali_shader_region(void);
 struct mfmali_region *mfmali_pass_region(void); /* reset at the start of every pass */
 uint64_t mfmali_heap_va(uint32_t *bytes);

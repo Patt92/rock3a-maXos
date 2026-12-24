@@ -207,8 +207,10 @@ BOOT trust cache. Try risky kernel changes as a [one-shot A/B boot](ROCK3A.md#ri
   encoder keeps the clear (`rv_ws_clear_now`) and the first AIR pass into the target takes it as its load
   action; every other writer clears on the CPU first. Board (bundle mali70, the same sequence of three
   Apple-menu openings and a new Finder window, `sample WindowServer 20 1`): 1143 busy samples, 69 % of them
-  in the CPU clear, before; 643 and 3 % after. Still visible in that profile: `open()` of the knob file on
-  every pass (`mfmali_knob`) and `mfmali_cache_flush`.
+  in the CPU clear, before; 643 and 3 % after. 100 of those 643 were `open()` of the knob file, once per
+  `mfmali_knob` call; since bundle mali71 `mfmali_knob.c` reads it at most once a second (0 samples in
+  `open` at the login window). The largest share left is `mfmali_cache_flush` (158 of 310 busy samples at
+  the login window, 2026-12-24).
 - Job completion is polled: 1 ms with `kpi_IODelay` steps, then one look per `kpi_IOSleep(1)`. GIC SPI
   interrupts would remove the rest of the polling.
 - Knob `C` crashed WindowServer from commit `8bd5a82` until the evening of 2026-12-23: its "keep the GPU's
