@@ -154,19 +154,17 @@ def insert_before(f: BinaryIO, index: int, size_bytes: int, type_guid: str, name
     if not 1 <= index <= count or not any(entries[index - 1][0]):
         raise ValueError(f"no partition {index}")
     move = entries[index - 1]
+    first = move[2]
     sectors = size_bytes // SECTOR
-    if size_bytes % align_bytes:
-        raise ValueError("size must be a multiple of align_bytes")
-    # diskutil starts APFS at LBA 409640 (4 KiB aligned); the new partition starts at the next align_bytes
-    # boundary instead (apfs_xart maps the iSC container, and macOS mmap wants 16 KiB), the moved one after it
-    align = align_bytes // SECTOR
-    first = -(-move[2] // align) * align
-    shift = first + sectors - move[2]
-    new_last = move[3] + shift
+    if size_bytes % align_bytes or first % (4096 // SECTOR):
+        # a whole number of align_bytes keeps the moved partition's alignment (diskutil starts APFS at LBA
+        # 409640: 4 KiB, the APFS block size, not 1 MiB)
+        raise ValueError("size must be a multiple of align_bytes and the partition 4 KiB aligned")
+    new_last = move[3] + sectors
     if new_last > primary[8]:
         raise ValueError(f"no room to move partition {index} up by {size_bytes} B")
     others = [e for i, e in enumerate(entries) if any(e[0]) and i != index - 1]
-    if any(e[2] <= new_last and e[3] >= move[2] for e in others):
+    if any(e[2] <= new_last and e[3] >= first for e in others):
         raise ValueError(f"moving partition {index} would overlap another partition")
     free = next((i for i, e in enumerate(entries) if not any(e[0])), None)
     if free is None:
