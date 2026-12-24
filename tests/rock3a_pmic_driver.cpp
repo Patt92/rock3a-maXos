@@ -103,11 +103,34 @@ void gpu_rail() {
     p.fail = true;
     CHECK(read_vdd_gpu(b) == 0u);
 }
+
+// Raising vdd_gpu for 800 MHz: exact selectors up to 1.000 V only, the high bit kept, read back after the ramp.
+void gpu_rail_set() {
+    static_assert(buck_sel(1000000u) == 40 && buck_sel(900000u) == 32 && buck_sel(1012500u) == -1 &&
+                  buck_sel(950001u) == -1 && buck_sel(400000u) == -1);
+    Pmic p;
+    BusRef b{p};
+    p.reg[0xb1] = 0x02;
+    p.reg[0xbe] = 0x80 | 32;
+    g_delay = 0;
+    CHECK(set_vdd_gpu(b, delay, 1000000u) == VddSet::kSet && p.reg[0xbe] == (0x80 | 40) && g_delay == kVddRampUs);
+    CHECK(read_vdd_gpu(b) == 1000000u);
+    CHECK(set_vdd_gpu(b, delay, 1000000u) == VddSet::kAlready && p.writes == 1);
+    CHECK(set_vdd_gpu(b, delay, 1050000u) == VddSet::kRefused && p.reg[0xbe] == (0x80 | 40) && p.writes == 1);
+    CHECK(set_vdd_gpu(b, delay, 900000u) == VddSet::kSet && p.reg[0xbe] == (0x80 | 32));
+    Pmic off;
+    BusRef ob{off};
+    off.reg[0xbe] = 32;
+    CHECK(set_vdd_gpu(ob, delay, 1000000u) == VddSet::kRailOff && off.writes == 0);
+    off.fail = true;
+    CHECK(set_vdd_gpu(ob, delay, 1000000u) == VddSet::kIoError);
+}
 } // namespace
 
 int main() {
     constants();
     rails();
     gpu_rail();
+    gpu_rail_set();
     std::puts("ok");
 }

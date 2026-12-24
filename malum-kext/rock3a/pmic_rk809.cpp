@@ -58,6 +58,18 @@ uint32_t vdd_gpu_uv() noexcept {
     return read_vdd_gpu(bus);
 }
 
+uint32_t set_vdd_gpu_uv(uint32_t uv) noexcept {
+    MmioRegion pmucru{}, i2c{};
+    if (!open_pmic(pmucru, i2c)) return 0u;
+    const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> bus{i2c, &kpi_IODelay, kI2cAddr};
+    const uint32_t before = read_vdd_gpu(bus);
+    const VddSet r = set_vdd_gpu(bus, &kpi_IODelay, uv);
+    const uint32_t after = read_vdd_gpu(bus);
+    klog("[ROCK3A-PMIC] vdd_gpu %u -> %u uV (asked %u): %s\n", before, after, uv,
+         kVddSetText[static_cast<unsigned>(r)]);
+    return after;
+}
+
 bool enable_hdmi_rails() noexcept {
     MmioRegion pmucru{}, i2c{};
     if (!open_pmic(pmucru, i2c)) return false;

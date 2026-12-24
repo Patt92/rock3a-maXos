@@ -54,7 +54,21 @@ inline constexpr uint32_t kGpuSrcMask = (3u << 6) | kGpuSrcDivMask, kGpuSrcGpllH
 inline constexpr uint64_t kGpuMaxHz = 600000000ULL;
 inline constexpr uint32_t kGpuMaxHzUv = 900000u;
 
-enum class ClockRaise : uint8_t { kRaised, kAlready, kPvtpll, kGpllUnusable, kTooFast, kLowVoltage, kNoEffect };
+/* 800 MHz (rk356x.dtsi opp-800000000 at 1.000 V): clk_gpu_src = NPLL / 2 with NPLL at 1600 MHz (24 MHz / 3 * 200,
+ * no post-divider). Firmware leaves NPLL locked at 1200 MHz but in slow mode (MODE_CON0[11:10] = 0, measured on the
+ * board 2026-12-24), so nothing runs from it; only then is it reprogrammed. */
+inline constexpr uint32_t kCruNpllCon = 0x80u, kNpllModeShift = 10u;
+inline constexpr rk3568_vo::PllParams kNpll1600 = {3u, 200u, 1u, 1u};
+inline constexpr uint32_t kGpuSrcNpllHalf = (3u << 6) | 1u;
+inline constexpr uint64_t kGpuFastHz = 800000000ULL;
+inline constexpr uint32_t kGpuFastUv = 1000000u;
+static_assert(rk3568_vo::pll_valid(kNpll1600) && rk3568_vo::pll_out_hz(kNpll1600) == 2u * kGpuFastHz);
+constexpr bool npll_unused(uint32_t mode_con0) noexcept {
+    return ((mode_con0 >> kNpllModeShift) & 3u) == 0u;
+}
+
+enum class ClockRaise : uint8_t { kRaised, kAlready, kPvtpll, kGpllUnusable, kTooFast, kLowVoltage, kNoEffect,
+                                  kFast, kFastAlready, kNpllInUse, kNpllNoLock };
 constexpr const char *describe(ClockRaise r) noexcept {
     switch (r) {
     case ClockRaise::kRaised: return "GPLL / 2 selected";
@@ -64,6 +78,10 @@ constexpr const char *describe(ClockRaise r) noexcept {
     case ClockRaise::kTooFast: return "unchanged, GPLL / 2 above 600 MHz";
     case ClockRaise::kLowVoltage: return "unchanged, vdd_gpu unknown or below 900 mV";
     case ClockRaise::kNoEffect: return "restored, the mux did not latch";
+    case ClockRaise::kFast: return "NPLL / 2 (800 MHz) selected";
+    case ClockRaise::kFastAlready: return "NPLL / 2 (800 MHz) was selected";
+    case ClockRaise::kNpllInUse: return "800 MHz not tried, NPLL is in use";
+    case ClockRaise::kNpllNoLock: return "800 MHz not set, NPLL did not lock at 1600 MHz";
     }
     return "unknown";
 }
@@ -92,6 +110,36 @@ template <typename Cru> ClockRaise raise_clock(const Cru &cru, uint32_t vdd_uv) 
     if ((cru.rd32(kCruClkselCon6) & kGpuSrcMask) == kGpuSrcGpllHalf) return ClockRaise::kRaised;
     cru.wr32(kCruClkselCon6, hiword(kGpuSrcMask, before & kGpuSrcMask));
     return ClockRaise::kNoEffect;
+}
+
+/* Only before bring_up and with vdd_gpu already at kGpuFastUv: NPLL to 1600 MHz, then clk_gpu_src = NPLL / 2 with the
+ * GPU clock gated. On kNpllNoLock NPLL is left in slow mode as found (program_pll), so nothing changed for others. */
+template <typename Cru, typename Clock>
+ClockRaise raise_clock_fast(const Cru &cru, Clock &clock, uint32_t vdd_uv) noexcept {
+    const uint32_t before = cru.rd32(kCruClkselCon6);
+    if (before & kGpuPreMuxPvtpll) return ClockRaise::kPvtpll;
+    if ((before & kGpuSrcMask) == kGpuSrcNpllHalf) return ClockRaise::kFastAlready;
+    if (!npll_unused(cru.rd32(kCruModeCon0))) return ClockRaise::kNpllInUse;
+    if (vdd_uv < kGpuFastUv) return ClockRaise::kLowVoltage;
+    if (rk3568_vo::program_pll(cru, kCruNpllCon, kCruModeCon0, kNpllModeShift, kNpll1600, clock) !=
+        rk3568_vo::PllResult::kOk)
+        return ClockRaise::kNpllNoLock;
+    cru.wr32(kCruClkgateCon2, hiword(kGpuGates, kGpuGates));
+    cru.wr32(kCruClkselCon6, hiword(kGpuSrcMask, kGpuSrcNpllHalf));
+    if ((cru.rd32(kCruClkselCon6) & kGpuSrcMask) == kGpuSrcNpllHalf) return ClockRaise::kFast;
+    cru.wr32(kCruClkselCon6, hiword(kGpuSrcMask, before & kGpuSrcMask));
+    return ClockRaise::kNoEffect;
+}
+
+/* After bring_up: a measured clock this far below kGpuFastHz means NPLL / 2 is not what the GPU gets (a wrong mode
+ * field leaves NPLL at 24 MHz); fall_back_to_gpll then switches the running, idle GPU to GPLL / 2 with its clock
+ * stopped for the switch. */
+inline constexpr uint64_t kGpuFastMinHz = 760000000ULL;
+template <typename Cru> bool fall_back_to_gpll(const Cru &cru) noexcept {
+    cru.wr32(kCruClkgateCon2, hiword(kGpuGates, kGpuGates));
+    cru.wr32(kCruClkselCon6, hiword(kGpuSrcMask, kGpuSrcGpllHalf));
+    cru.wr32(kCruClkgateCon2, hiword(kGpuGates, 0u));
+    return (cru.rd32(kCruClkselCon6) & kGpuSrcMask) == kGpuSrcGpllHalf && !(cru.rd32(kCruClkgateCon2) & kGpuGates);
 }
 
 /* panfrost_regs.h */

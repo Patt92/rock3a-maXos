@@ -265,19 +265,49 @@ bool start() noexcept {
         return false;
     }
     BootClock clock;
-    const uint32_t before = cru.rd32(kCruClkselCon6), vdd_uv = rk809::vdd_gpu_uv();
+    const uint32_t before = cru.rd32(kCruClkselCon6), vdd_before = rk809::vdd_gpu_uv();
     const uint64_t gpll_hz = gpll_half_hz(cru);
-    const ClockRaise raised = raise_clock(cru, vdd_uv);
+    // 800 MHz at 1.000 V when NPLL is free (raise_clock_fast); otherwise, or when any step fails, vdd_gpu goes back
+    // and the GPU gets GPLL / 2 as before.
+    uint32_t vdd_uv = vdd_before;
+    ClockRaise raised = ClockRaise::kNpllInUse;
+    if (vdd_before && !(before & kGpuPreMuxPvtpll) && npll_unused(cru.rd32(kCruModeCon0))) {
+        vdd_uv = rk809::set_vdd_gpu_uv(kGpuFastUv);
+        raised = raise_clock_fast(cru, clock, vdd_uv);
+    }
+    if (raised != ClockRaise::kFast && raised != ClockRaise::kFastAlready) {
+        klog("[ROCK3A-MALI] 800 MHz: %s\n", describe(raised));
+        if (vdd_uv != vdd_before) vdd_uv = rk809::set_vdd_gpu_uv(vdd_before);
+        raised = raise_clock(cru, vdd_uv);
+    }
     klog("[ROCK3A-MALI] clock %s: CLKSEL_CON6 0x%08x -> 0x%08x, GPLL / 2 = %llu Hz, vdd_gpu %u uV\n",
          describe(raised), before, cru.rd32(kCruClkselCon6), static_cast<unsigned long long>(gpll_hz), vdd_uv);
     const Probe p = bring_up(cru, pmu, gpu, clock);
-    const uint64_t hz = p.stage == Stage::kOk ? measure_hz(gpu, clock) : 0u;
+    uint64_t hz = p.stage == Stage::kOk ? measure_hz(gpu, clock) : 0u;
+    if (raised == ClockRaise::kFast && hz && hz < kGpuFastMinHz) {
+        const bool back = fall_back_to_gpll(cru);
+        klog("[ROCK3A-MALI] NPLL / 2 measured %llu Hz, back to GPLL / 2: %s\n", static_cast<unsigned long long>(hz),
+             back ? "done" : "mux did not latch");
+        vdd_uv = rk809::set_vdd_gpu_uv(vdd_before);
+        raised = back ? ClockRaise::kRaised : ClockRaise::kNoEffect;
+        hz = measure_hz(gpu, clock);
+    }
     klog("[ROCK3A-MALI] measured GPU clock %llu Hz\n", static_cast<unsigned long long>(hz));
     if (auto *platform = kpi_IOService_getPlatform()) {
         kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliMeasuredHz", hz, 64u);
         kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliGpllHalfHz", gpll_hz, 64u);
         kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliVddUv", vdd_uv, 32u);
         kpi_IORegistryEntry_setPropU64(platform, "Rock3aMaliClockRaise", static_cast<uint64_t>(raised), 32u);
+        // The other clk_gpu_src parents' PLLs as firmware left them (CON1 << 32 | CON0), read only: which of them
+        // could give the GPU 800 MHz (docs/GPU.md, Clock).
+        static constexpr struct {
+            const char *key;
+            uint32_t con;
+        } kPlls[] = {{"Rock3aCruCpll", 0x60u}, {"Rock3aCruNpll", 0x80u}, {"Rock3aCruVpll", 0xa0u}};
+        for (const auto &pll : kPlls)
+            kpi_IORegistryEntry_setPropU64(
+                platform, pll.key, uint64_t{cru.rd32(pll.con + rk3568_vo::kPllCon1)} << 32 | cru.rd32(pll.con), 64u);
+        kpi_IORegistryEntry_setPropU64(platform, "Rock3aCruModeCon0", cru.rd32(kCruModeCon0), 32u);
     }
     klog("[ROCK3A-MALI] %s: CLKSEL_CON6=0x%08x pd=%u GPU_ID=0x%08x%s\n", describe(p.stage), p.clksel6,
          static_cast<unsigned>(p.pd), p.gpu_id, p.hard_reset ? " (hard reset)" : "");

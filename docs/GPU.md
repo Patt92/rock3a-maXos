@@ -56,12 +56,22 @@ WindowServer / app
   releases the GPU resets, powers PD_GPU through the PMU, then reads `GPU_ID` and refuses anything but a
   G52. Soft reset, the JM quirk, then L2, shader and tiler power-on. Register sources: Linux panfrost and
   the RK3568 power-domain and clock drivers.
-- **Clock** (`raise_clock`, before bring-up): firmware leaves `clk_gpu_src` at CPLL / 2. The driver selects
-  GPLL / 2 with the GPU clock gated, if GPLL is locked in integer mode, the result is at most 600 MHz and
-  `vdd_gpu` (RK809 DCDC2, read over I2C) is at least 900 mV, the DT's voltage for 600 MHz. Otherwise the
-  clock stays and the log gives the reason. No PLL and no voltage is changed; there is no DVFS. The IORegistry
-  holds `Rock3aMaliGpllHalfHz`, `Rock3aMaliVddUv`, `Rock3aMaliClockRaise` (0 = raised) and
-  `Rock3aMaliMeasuredHz`, counted by the GPU's own cycle counter.
+- **Clock** (before bring-up): firmware leaves `clk_gpu_src` at CPLL / 2. The board DTB's `gpu_opp_table` has
+  600 MHz at 900 mV, 700 MHz at 950 mV and 800 MHz at 1.000 V, which is also every point's maximum.
+  - 800 MHz (`raise_clock_fast`): firmware leaves NPLL locked at 1200 MHz but in slow mode (`MODE_CON0[11:10]`
+    = 0), so nothing runs from it. Only then the driver sets `vdd_gpu` (RK809 DCDC2) to 1.000 V
+    (`rk809::set_vdd_gpu`: exact 12.5 mV selectors up to 1.000 V, read back after the ramp), programs NPLL to
+    1600 MHz and selects NPLL / 2 with the GPU clock gated. A measured clock below 760 MHz after bring-up
+    switches the GPU to GPLL / 2 and `vdd_gpu` back (`fall_back_to_gpll`).
+  - 600 MHz (`raise_clock`), when any 800 MHz step is refused or fails: `vdd_gpu` goes back to the value
+    found, and GPLL / 2 is selected with the GPU clock gated if GPLL is locked in integer mode, the result is at
+    most 600 MHz and `vdd_gpu` is at least 900 mV. Otherwise the clock stays and the log gives the reason.
+  - There is no DVFS. The IORegistry holds `Rock3aMaliGpllHalfHz`, `Rock3aMaliVddUv`, `Rock3aMaliClockRaise`
+    (7 = NPLL / 2, 0 = GPLL / 2), `Rock3aMaliMeasuredHz` (the GPU's own cycle counter) and the raw CPLL, NPLL,
+    VPLL and `MODE_CON0` registers as firmware left them (`Rock3aCru*`).
+  - Board (2026-12-24, one-shot A/B boot, then made the default): 799.6 MHz at 1.000 V, 0 GPU failures in
+    17 664 passes, 79 to 81 °C at the login window as at 600 MHz; the login window's first 1920x1080 pass took
+    1.84 s, 2.4 s at 600 MHz and 2.9 s at 500 MHz.
 - **MMU** (`gpu_mali_vm_rk3568.hpp`): page tables in the `ARM_MALI_LPAE` format panfrost uses on the
   RK3568, 4 KiB pages, a 1 GiB window at GPU VA `0x40000000`. AS0 is the kernel's diagnostic space; AS1
   carries client work, with each client's own tables loaded before each of its chains.

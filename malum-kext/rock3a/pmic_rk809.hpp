@@ -100,6 +100,32 @@ template <class Bus> uint32_t read_vdd_gpu(const Bus &bus) noexcept {
     return (en & kGpuBuckEnBit) ? buck_uv(vsel) : 0u;
 }
 
+/* Setting vdd_gpu: only to an exact selector and never above kVddGpuMaxUv, the highest voltage of every point in
+ * rk356x.dtsi gpu_opp_table (opp-800000000: 1.000 V; the board DTB reads the same). A rail that is off stays off.
+ * After the write the converter ramps (RK809 DCDC: microseconds per 12.5 mV step); the selector is read back. */
+inline constexpr uint32_t kVddGpuMaxUv = 1000000u;
+inline constexpr uint32_t kVddRampUs = 1000u;
+constexpr int buck_sel(uint32_t uv) noexcept {
+    return uv >= 500000u && uv <= kVddGpuMaxUv && (uv - 500000u) % 12500u == 0u ? int((uv - 500000u) / 12500u) : -1;
+}
+enum class VddSet : uint8_t { kSet, kAlready, kRefused, kRailOff, kIoError, kNoEffect };
+inline constexpr const char *kVddSetText[] = {"set", "already set", "refused (not an allowed voltage)", "rail is off",
+                                              "I2C error", "selector did not latch"};
+template <class Bus, class Delay> VddSet set_vdd_gpu(const Bus &bus, Delay delay, uint32_t uv) noexcept {
+    const int sel = buck_sel(uv);
+    if (sel < 0) return VddSet::kRefused;
+    uint8_t en = 0u, vsel = 0u;
+    if (!bus.read_regs(kGpuBuckEnReg, &en, 1u) || !bus.read_regs(kGpuBuckVselReg, &vsel, 1u)) return VddSet::kIoError;
+    if (!(en & kGpuBuckEnBit)) return VddSet::kRailOff;
+    if ((vsel & kVselMask) == sel) return VddSet::kAlready;
+    const uint8_t value = static_cast<uint8_t>((vsel & ~kVselMask) | sel);
+    if (!bus.write_regs(kGpuBuckVselReg, &value, 1u)) return VddSet::kIoError;
+    delay(kVddRampUs);
+    uint8_t back = 0u;
+    if (!bus.read_regs(kGpuBuckVselReg, &back, 1u)) return VddSet::kIoError;
+    return (back & kVselMask) == sel ? VddSet::kSet : VddSet::kNoEffect;
+}
+
 enum class Rail : uint8_t { kWasOn, kSwitchedOn, kWrongVoltage, kIoError, kNoEffect };
 inline constexpr const char *kRailText[] = {"already on", "switched on", "voltage differs, left off",
                                             "I2C error", "enable did not latch"};
@@ -122,5 +148,8 @@ bool enable_hdmi_rails() noexcept;
 
 /* Boot thread only: vdd_gpu in microvolts, 0 when unknown. Writes no PMIC register. */
 uint32_t vdd_gpu_uv() noexcept;
+/* Boot thread only, before the GPU runs: set_vdd_gpu to `uv`; returns the voltage read back afterwards (0 when
+ * unknown). */
+uint32_t set_vdd_gpu_uv(uint32_t uv) noexcept;
 
 } // namespace ravyn::rk809

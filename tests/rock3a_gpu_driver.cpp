@@ -9,7 +9,7 @@ using namespace ravyn::rk3568_mali;
 using ravyn::rk3568_vo::PdResult;
 
 namespace {
-enum class Fault { None, Pvtpll, StuckGate, PowerStuck, NotG52, SoftReset, Reset, Shader };
+enum class Fault { None, Pvtpll, StuckGate, PowerStuck, NotG52, SoftReset, Reset, Shader, NpllNoLock };
 
 struct Hiword {
     mutable uint32_t v[0x1000 / 4]{};
@@ -25,6 +25,11 @@ struct Cru : Hiword {
     void wr32(uint32_t off, uint32_t val) const {
         if (fault == Fault::StuckGate && off == kCruClkgateCon2) return;
         Hiword::wr32(off, val);
+        // NPLL locks once powered up (CON1 bit 13 clear), unless the fault says it does not
+        if (off == kCruNpllCon + 4u) {
+            const bool up = !(v[off / 4] & kPllPowerDown) && fault != Fault::NpllNoLock;
+            v[off / 4] = up ? v[off / 4] | (1u << 10) : v[off / 4] & ~(1u << 10);
+        }
     }
 };
 
@@ -185,6 +190,49 @@ bool keeps_clock() {
            refused(fast, 900'000u, ClockRaise::kTooFast) && refused(pvtpll, 900'000u, ClockRaise::kPvtpll);
 }
 
+// 800 MHz: NPLL (slow mode, as firmware leaves it) to 1600 MHz in normal mode, clk_gpu_src = NPLL / 2, clock gated.
+Board firmware_npll() {
+    Board b = firmware_clock();
+    b.cru.v[kCruNpllCon / 4] = (1u << 12) | 50u; // 1200 MHz, locked, slow mode (MODE_CON0[11:10] = 0)
+    b.cru.v[kCruNpllCon / 4 + 1] = (1u << 12) | (1u << 10) | (1u << 6) | 1u;
+    return b;
+}
+bool raises_clock_fast() {
+    Board b = firmware_npll();
+    if (raise_clock_fast(b.cru, b.clock, 1'000'000u) != ClockRaise::kFast) return false;
+    const ravyn::rk3568_vo::PllParams p = ravyn::rk3568_vo::pll_decode(b.cru.v[kCruNpllCon / 4], b.cru.v[kCruNpllCon / 4 + 1]);
+    if (ravyn::rk3568_vo::pll_out_hz(p) != 1'600'000'000u || ((b.cru.v[kCruModeCon0 / 4] >> kNpllModeShift) & 3u) != 1u ||
+        ((b.cru.v[kCruModeCon0 / 4] >> 6) & 3u) != 1u) // GPLL's mode untouched
+        return false;
+    if ((b.cru.v[kCruClkselCon6 / 4] & kGpuSrcMask) != kGpuSrcNpllHalf ||
+        (b.cru.v[kCruClkgateCon2 / 4] & kGpuGates) != kGpuGates)
+        return false;
+    return b.run().stage == Stage::kOk && raise_clock_fast(b.cru, b.clock, 1'000'000u) == ClockRaise::kFastAlready;
+}
+// A GPU running from NPLL / 2 is switched to GPLL / 2 and left running (fall_back_to_gpll).
+bool falls_back_to_gpll() {
+    Board b = firmware_npll();
+    if (raise_clock_fast(b.cru, b.clock, 1'000'000u) != ClockRaise::kFast || b.run().stage != Stage::kOk) return false;
+    return fall_back_to_gpll(b.cru) && (b.cru.v[kCruClkselCon6 / 4] & kGpuSrcMask) == kGpuSrcGpllHalf &&
+           !(b.cru.v[kCruClkgateCon2 / 4] & kGpuGates) && kGpuFastMinHz < kGpuFastHz && kGpuFastMinHz > 2 * 300'000'000u;
+}
+
+// Refusals: NPLL in use, too little voltage, PVTPLL, and an NPLL that does not lock (left in slow mode).
+bool keeps_clock_fast() {
+    Board used = firmware_npll(), low = firmware_npll(), pvt = firmware_npll(), nolock = firmware_npll();
+    used.cru.v[kCruModeCon0 / 4] |= 1u << kNpllModeShift;
+    pvt.cru.v[kCruClkselCon6 / 4] |= kGpuPreMuxPvtpll;
+    nolock.cru.fault = Fault::NpllNoLock;
+    const uint32_t sel = 0x4191u;
+    const bool ok = raise_clock_fast(used.cru, used.clock, 1'000'000u) == ClockRaise::kNpllInUse &&
+                    raise_clock_fast(low.cru, low.clock, 900'000u) == ClockRaise::kLowVoltage &&
+                    raise_clock_fast(pvt.cru, pvt.clock, 1'000'000u) == ClockRaise::kPvtpll &&
+                    raise_clock_fast(nolock.cru, nolock.clock, 1'000'000u) == ClockRaise::kNpllNoLock;
+    return ok && used.cru.v[kCruClkselCon6 / 4] == sel && low.cru.v[kCruClkselCon6 / 4] == sel &&
+           nolock.cru.v[kCruClkselCon6 / 4] == sel && ((nolock.cru.v[kCruModeCon0 / 4] >> kNpllModeShift) & 3u) == 0u &&
+           low.cru.v[kCruNpllCon / 4] == ((1u << 12) | 50u); // not reprogrammed
+}
+
 struct CountingGpu { // counts at 594 MHz while started; the low word wraps during the measurement
     const Clock &clock;
     mutable bool running = false;
@@ -206,7 +254,7 @@ bool measures_clock() {
 
 int main(int argc, char **argv) {
     if (argc == 1) return std::puts("ready refused_before_gpu not_g52 resets power_timeout already_on raises_clock "
-                                    "keeps_clock measures_clock") < 0;
+                                    "keeps_clock measures_clock raises_clock_fast keeps_clock_fast falls_back_to_gpll") < 0;
     if (!std::strcmp(argv[1], "ready")) return !ready();
     if (!std::strcmp(argv[1], "refused_before_gpu")) return !refused_before_gpu();
     if (!std::strcmp(argv[1], "not_g52")) return !not_g52();
@@ -215,6 +263,9 @@ int main(int argc, char **argv) {
     if (!std::strcmp(argv[1], "already_on")) return !already_on();
     if (!std::strcmp(argv[1], "raises_clock")) return !raises_clock();
     if (!std::strcmp(argv[1], "keeps_clock")) return !keeps_clock();
+    if (!std::strcmp(argv[1], "raises_clock_fast")) return !raises_clock_fast();
+    if (!std::strcmp(argv[1], "keeps_clock_fast")) return !keeps_clock_fast();
+    if (!std::strcmp(argv[1], "falls_back_to_gpll")) return !falls_back_to_gpll();
     if (!std::strcmp(argv[1], "measures_clock")) return !measures_clock();
     return 2;
 }
