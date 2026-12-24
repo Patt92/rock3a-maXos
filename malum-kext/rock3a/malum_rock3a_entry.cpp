@@ -17,6 +17,7 @@
 #include "rk3568_pipe.hpp"
 #include "shutdown_pi5.hpp"
 #include "tsadc_rk3568.hpp"
+#include "cpufreq_rk3568.hpp"
 #include "wdt_rk3568.hpp"
 #include "usb_storage_rp1.hpp"
 #include "vma2_kpi.hpp"
@@ -106,6 +107,7 @@ extern "C" int ravyn_pi5_before_find_bsd_root(char *rootName, unsigned int rootN
             uint32_t mali = 0;
             if (kpi_PE_parse_boot_argn("rock3a_mali", &mali, sizeof(mali)) && mali == 1u)
                 report(ravyn::rk3568_mali::start() ? "mali+ " : "mali- ");
+            report(ravyn::rk3568_cpu::raise() ? "cpu+ " : "cpu- ");
             ravyn::eth::register_timesync_ethernet_stub(false);
             report(ravyn::eth::register_ethernet() ? "eth+ " : "eth- ");
             report(ravyn::tsadc::start_monitor() ? "temp+ " : "temp- ");

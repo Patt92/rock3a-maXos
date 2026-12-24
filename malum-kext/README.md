@@ -88,6 +88,7 @@ These are the kext's defaults. Your packed image can already set some, like `rav
 | `malum_eth_phyreset` | `1` | ROCK 3A: `0` skips the GPIO3_B0 PHY reset; still configures MDIO. |
 | `rock3a_hdmi` | `1` | `0` skips VOP2 and DW-HDMI boot framebuffer setup, and with it the boot logo (`bootlogo_rk3568.cpp`, [ROCK3A.md](../docs/ROCK3A.md#boot-screen-logo-and-progress-bar)). |
 | `rock3a_hdmi_hz` | `60` | `50` selects 1080p50 for capture devices; all other values select 1080p60. |
+| `rock3a_cpu_mhz` | `1992` | Highest CPU clock in whole MHz (816 leaves the boot rate). Boot starts at 1416 MHz; then the temperature monitor moves one level per 2 s reading between 1992, 1608, 1416 and 1104 MHz (down at 75, 83 and 89 °C, up at 65, 75 and 83 °C), vdd_cpu (TCS4525) at each level's DT voltage: up = voltage then clock, down = clock then voltage. The clock goes through the firmware's SCMI (EL2 HVC `0x7777000A`), which takes only its own rates; a refused faster level is not tried again, a refused 1104 MHz falls to 816. |
 | `rock3a_tsadc` | `1` | If firmware left the TSADC off, set it up as Linux does (clocks, reset, GRF analog enable, auto mode) and publish CPU/GPU temperatures. No TSHUT routing: there is no hardware over-temperature shutdown. `0` keeps it off. |
 | `rock3a_hdmi_rails` | `1` | `0` skips the RK809 LDO1/LDO9 check and enable sequence before HDMI. |
 | `rock3a_bootfb` | `0` | `1` attempts to attach Apple's IOBootFramebuffer after HDMI lock. |

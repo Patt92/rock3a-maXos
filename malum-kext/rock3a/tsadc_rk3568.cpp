@@ -1,4 +1,6 @@
 #include "tsadc_rk3568.hpp"
+
+#include "cpufreq_rk3568.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::tsadc {
@@ -7,7 +9,7 @@ namespace {
 MmioRegion cru, grf, adc;
 constexpr unsigned kFirstSampleMs = 50; // 20 auto periods of 2.5 ms
 
-bool update(IOService *svc) noexcept {
+bool update(IOService *svc, int32_t *cpu_mc = nullptr) noexcept {
     const bool ready = clocked(cru);
     bool any = false;
     for (unsigned ch = 0; ch < 2; ++ch) {
@@ -17,6 +19,7 @@ bool update(IOService *svc) noexcept {
         const bool ok = ready && sample(adc, ch, temp) &&
                         kpi_IORegistryEntry_setPropU64(svc, key, static_cast<uint32_t>(temp), 32u);
         if (kpi_IORegistryEntry_setPropBool(svc, valid, ok) && ok) any = true;
+        if (ok && ch == 0 && cpu_mc) *cpu_mc = temp;
     }
     return any;
 }
@@ -32,7 +35,9 @@ void monitor(void *arg) {
     auto *svc = static_cast<IOService *>(arg);
     for (;;) {
         kpi_IOSleep(2000u);
-        update(svc);
+        int32_t cpu = INT32_MIN;
+        update(svc, &cpu);
+        if (cpu != INT32_MIN) rk3568_cpu::thermal(cpu); // the CPU clock's thermal limit (cpufreq_rk3568.hpp)
         publish_raw(svc);
     }
 }

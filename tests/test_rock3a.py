@@ -257,6 +257,11 @@ class TestRock3aPeripherals(unittest.TestCase):
                                               "measures_clock", "raises_clock_fast", "keeps_clock_fast",
                                               "falls_back_to_gpll"])
 
+    def test_cpu_clock_raise(self):
+        self.run_driver("rock3a_cpufreq_driver", ["raises", "already", "no_scmi", "vdd_fails", "refused_goes_back", "back_confirmed_by_rate",
+                                                  "keeps_voltage_if_not_back", "levels", "level_up", "level_down",
+                                                  "scmi_messages"])
+
     def test_mali_write_value_job(self):
         self.run_driver("rock3a_gpu_job_driver", ["writes_value", "syncs", "pool", "layout", "faults", "timeout_stops_slot", "long_job_completes",
                                                   "refuses", "disables"])

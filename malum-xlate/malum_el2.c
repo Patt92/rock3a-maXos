@@ -108,6 +108,7 @@ static inline void uart_putc(char c) {
 
 #ifdef TARGET_ROCK3A
 #include "rock3a_mlog.h"
+#include "rock3a_scmi.h"
 
 /* RAM boot log (rock3a_mlog.h). The real MPIDR picks the ring, so this also works before
  * el2_setup_cpu() has written VMPIDR_EL2. */
@@ -461,6 +462,42 @@ static inline uint64_t psci_smc4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
 
 void el2_handle_unhandled(TrapFrame *tf);
 
+#ifdef TARGET_ROCK3A
+/* One SCMI clock message on the firmware's channel (rock3a_scmi.h). EL2 runs with its MMU off, so the channel
+ * at ROCK3A_SCMI_SHMEM_PA is plain DRAM for both sides. Returns the response status, -101 when busy. */
+static int64_t rock3a_scmi_clock(uint32_t message, const uint32_t *payload, unsigned words) {
+    volatile uint8_t *shm = (volatile uint8_t *)(uintptr_t)ROCK3A_SCMI_SHMEM_PA;
+    static uint32_t token;
+    for (uint32_t i = 0; !scmi_free(shm); ++i)
+        if (i > 1000000u) return -101;
+    scmi_put(shm, scmi_header(SCMI_PROTOCOL_CLOCK, message, token++), payload, words);
+    __asm__ volatile("dsb sy" ::: "memory");
+    (void)psci_smc4(ROCK3A_SCMI_SMC_ID, 0ULL, 0ULL, 0ULL); /* synchronous: answered on return */
+    __asm__ volatile("dsb sy" ::: "memory");
+    return scmi_free(shm) ? (int64_t)(int32_t)scmi_get(shm, 0) : -101;
+}
+
+/* ROCK3A_HVC_CPU_RATE: set ARMCLK to an allowed rate (set_hz != 0), then read it back into *rate. */
+static uint64_t rock3a_cpu_rate(uint64_t set_hz, uint64_t *rate) {
+    int64_t status = 0;
+    *rate = 0;
+    /* static: no stack arrays or address-taken locals, which would need the stack protector's guard symbol */
+    static uint32_t payload[4];
+    if (set_hz) {
+        if (!rock3a_cpu_rate_allowed(set_hz)) return (uint64_t)-100LL;
+        scmi_rate_set_payload(set_hz, payload);
+        status = rock3a_scmi_clock(SCMI_CLOCK_RATE_SET, payload, 4u);
+    }
+    payload[0] = SCMI_ARMCLK_ID;
+    const int64_t got = rock3a_scmi_clock(SCMI_CLOCK_RATE_GET, payload, 1u);
+    if (got == 0) {
+        const volatile uint8_t *shm = (const volatile uint8_t *)(uintptr_t)ROCK3A_SCMI_SHMEM_PA;
+        *rate = ((uint64_t)scmi_get(shm, 2) << 32) | scmi_get(shm, 1);
+    }
+    return (uint64_t)(status ? status : got);
+}
+#endif
+
 void el2_handle_irq(TrapFrame *tf) {
     uint64_t cpu = el2_current_cpu();
     if (g_relay_active[cpu]) {
@@ -569,6 +606,12 @@ void el2_handle_sync(TrapFrame *tf) {
                 if (end) break;
             }
             tf->x[0] = 0ULL;
+#endif
+#ifdef TARGET_ROCK3A
+        } else if (fid == ROCK3A_HVC_CPU_RATE) {
+            uint64_t rate = 0;
+            tf->x[0] = rock3a_cpu_rate(tf->x[1], &rate);
+            tf->x[1] = rate;
 #endif
         } else if (fid == RAVYN_HVC_EL0_TIER1) {
             if (g_t1_logs < 12) {

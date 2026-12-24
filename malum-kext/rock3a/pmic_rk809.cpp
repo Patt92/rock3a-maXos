@@ -13,9 +13,13 @@ namespace ravyn::rk809 {
 using namespace rk3x_i2c;
 
 namespace {
-/* Map and clock I2C0 and check the chip ID; `i2c` is ready for a RegisterBus on success. */
+/* Mapped once and kept: ml_io_map has no unmap here, and the CPU clock's thermal levels set vdd_cpu from the
+ * temperature monitor thread at runtime (cpufreq_rk3568.cpp). After boot that thread is I2C0's only user. */
+MmioRegion g_pmucru, g_i2c;
+
+/* Map (once) and clock I2C0 and check the chip ID; `i2c` is ready for a RegisterBus on success. */
 bool open_pmic(MmioRegion &pmucru, MmioRegion &i2c) noexcept {
-    if (!pmucru.map(kPmuCruPa, kMmioSize) || !i2c.map(kI2c0Pa, kMmioSize)) {
+    if ((!pmucru.valid() && !pmucru.map(kPmuCruPa, kMmioSize)) || (!i2c.valid() && !i2c.map(kI2c0Pa, kMmioSize))) {
         klog("[ROCK3A-PMIC] PMUCRU/I2C0 mapping failed\n");
         return false;
     }
@@ -52,14 +56,14 @@ bool open_pmic(MmioRegion &pmucru, MmioRegion &i2c) noexcept {
 } // namespace
 
 uint32_t vdd_gpu_uv() noexcept {
-    MmioRegion pmucru{}, i2c{};
+    MmioRegion &pmucru = g_pmucru, &i2c = g_i2c;
     if (!open_pmic(pmucru, i2c)) return 0u;
     const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> bus{i2c, &kpi_IODelay, kI2cAddr};
     return read_vdd_gpu(bus);
 }
 
 uint32_t set_vdd_gpu_uv(uint32_t uv) noexcept {
-    MmioRegion pmucru{}, i2c{};
+    MmioRegion &pmucru = g_pmucru, &i2c = g_i2c;
     if (!open_pmic(pmucru, i2c)) return 0u;
     const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> bus{i2c, &kpi_IODelay, kI2cAddr};
     const uint32_t before = read_vdd_gpu(bus);
@@ -70,8 +74,27 @@ uint32_t set_vdd_gpu_uv(uint32_t uv) noexcept {
     return after;
 }
 
+uint32_t vdd_cpu_uv() noexcept {
+    MmioRegion &pmucru = g_pmucru, &i2c = g_i2c;
+    if (!open_pmic(pmucru, i2c)) return 0u;
+    const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> cpu{i2c, &kpi_IODelay, kCpuRegAddr};
+    return read_vdd_cpu(cpu);
+}
+
+uint32_t set_vdd_cpu_uv(uint32_t uv) noexcept {
+    MmioRegion &pmucru = g_pmucru, &i2c = g_i2c;
+    if (!open_pmic(pmucru, i2c)) return 0u;
+    const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> cpu{i2c, &kpi_IODelay, kCpuRegAddr};
+    const uint32_t before = read_vdd_cpu(cpu);
+    const VddSet r = set_vdd_cpu(cpu, &kpi_IODelay, uv);
+    const uint32_t after = read_vdd_cpu(cpu);
+    klog("[ROCK3A-PMIC] vdd_cpu %u -> %u uV (asked %u): %s\n", before, after, uv,
+         kVddSetText[static_cast<unsigned>(r)]);
+    return after;
+}
+
 bool enable_hdmi_rails() noexcept {
-    MmioRegion pmucru{}, i2c{};
+    MmioRegion &pmucru = g_pmucru, &i2c = g_i2c;
     if (!open_pmic(pmucru, i2c)) return false;
     const RegisterBus<MmioRegion, decltype(&kpi_IODelay)> bus{i2c, &kpi_IODelay, kI2cAddr};
     bool all_on = true;

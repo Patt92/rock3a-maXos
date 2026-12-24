@@ -126,6 +126,40 @@ template <class Bus, class Delay> VddSet set_vdd_gpu(const Bus &bus, Delay delay
     return (back & kVselMask) == sel ? VddSet::kSet : VddSet::kNoEffect;
 }
 
+/* vdd_cpu: TCS4525 at I2C0 0x1c (board DT regulator@1c, "tcs,tcs4525", fcs,suspend-voltage-selector = 1, so the
+ * running selector is VSEL0, fan53555.c fan53526_voltages_setup_tcs): 600 mV + 6.25 mV * NSEL[6:0], bit 7 the
+ * enable, kept. The DT allows at most 1.150 V (regulator-max-microvolt, every cpu0_opp_table point's maximum);
+ * ramp 2.3 mV/us, so 300 mV take 130 us. A selector outside 800..1150 mV is not this regulator's. */
+inline constexpr uint8_t kCpuRegAddr = 0x1cu, kCpuVsel0 = 0x11u;
+inline constexpr uint32_t kVddCpuMinUv = 800000u, kVddCpuMaxUv = 1150000u, kVddCpuRampUs = 1000u;
+constexpr uint32_t tcs_uv(uint8_t vsel) noexcept {
+    return 600000u + 6250u * (vsel & kVselMask);
+}
+constexpr int tcs_sel(uint32_t uv) noexcept {
+    return uv >= kVddCpuMinUv && uv <= kVddCpuMaxUv && (uv - 600000u) % 6250u == 0u ? int((uv - 600000u) / 6250u)
+                                                                                      : -1;
+}
+template <class Bus> uint32_t read_vdd_cpu(const Bus &bus) noexcept {
+    uint8_t vsel = 0u;
+    if (!bus.read_regs(kCpuVsel0, &vsel, 1u)) return 0u;
+    const uint32_t uv = tcs_uv(vsel);
+    return uv >= kVddCpuMinUv && uv <= kVddCpuMaxUv ? uv : 0u;
+}
+template <class Bus, class Delay> VddSet set_vdd_cpu(const Bus &bus, Delay delay, uint32_t uv) noexcept {
+    const int sel = tcs_sel(uv);
+    if (sel < 0) return VddSet::kRefused;
+    uint8_t vsel = 0u;
+    if (!bus.read_regs(kCpuVsel0, &vsel, 1u)) return VddSet::kIoError;
+    if (tcs_uv(vsel) < kVddCpuMinUv || tcs_uv(vsel) > kVddCpuMaxUv) return VddSet::kRefused; // not a known state
+    if ((vsel & kVselMask) == sel) return VddSet::kAlready;
+    const uint8_t value = static_cast<uint8_t>((vsel & ~kVselMask) | sel);
+    if (!bus.write_regs(kCpuVsel0, &value, 1u)) return VddSet::kIoError;
+    delay(kVddCpuRampUs);
+    uint8_t back = 0u;
+    if (!bus.read_regs(kCpuVsel0, &back, 1u)) return VddSet::kIoError;
+    return (back & kVselMask) == sel ? VddSet::kSet : VddSet::kNoEffect;
+}
+
 enum class Rail : uint8_t { kWasOn, kSwitchedOn, kWrongVoltage, kIoError, kNoEffect };
 inline constexpr const char *kRailText[] = {"already on", "switched on", "voltage differs, left off",
                                             "I2C error", "enable did not latch"};
@@ -151,5 +185,8 @@ uint32_t vdd_gpu_uv() noexcept;
 /* Boot thread only, before the GPU runs: set_vdd_gpu to `uv`; returns the voltage read back afterwards (0 when
  * unknown). */
 uint32_t set_vdd_gpu_uv(uint32_t uv) noexcept;
+/* Boot thread only: vdd_cpu (TCS4525) read, or set_vdd_cpu then read back; 0 when unknown. */
+uint32_t vdd_cpu_uv() noexcept;
+uint32_t set_vdd_cpu_uv(uint32_t uv) noexcept;
 
 } // namespace ravyn::rk809

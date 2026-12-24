@@ -125,6 +125,24 @@ void gpu_rail_set() {
     off.fail = true;
     CHECK(set_vdd_gpu(ob, delay, 1000000u) == VddSet::kIoError);
 }
+// vdd_cpu (TCS4525 VSEL0): 6.25 mV steps between 800 mV and the DT's 1.150 V, bit 7 kept, read back.
+void cpu_rail_set() {
+    static_assert(tcs_sel(1025000u) == 68 && tcs_sel(850000u) == 40 && tcs_sel(1150000u) == 88 &&
+                  tcs_sel(1156250u) == -1 && tcs_sel(1020000u) == -1 && tcs_uv(68 | 0x80) == 1025000u);
+    Pmic p;
+    BusRef b{p};
+    p.reg[0x11] = 0x80 | 40;
+    CHECK(read_vdd_cpu(b) == 850000u);
+    g_delay = 0;
+    CHECK(set_vdd_cpu(b, delay, 1025000u) == VddSet::kSet && p.reg[0x11] == (0x80 | 68) && g_delay == kVddCpuRampUs);
+    CHECK(set_vdd_cpu(b, delay, 1025000u) == VddSet::kAlready && p.writes == 1);
+    CHECK(set_vdd_cpu(b, delay, 1200000u) == VddSet::kRefused && p.writes == 1);
+    CHECK(set_vdd_cpu(b, delay, 850000u) == VddSet::kSet && p.reg[0x11] == (0x80 | 40));
+    Pmic odd;
+    BusRef ob{odd};
+    odd.reg[0x11] = 0x7f; // 1.394 V: not a state this regulator is in
+    CHECK(read_vdd_cpu(ob) == 0u && set_vdd_cpu(ob, delay, 1025000u) == VddSet::kRefused && odd.writes == 0);
+}
 } // namespace
 
 int main() {
@@ -132,5 +150,6 @@ int main() {
     rails();
     gpu_rail();
     gpu_rail_set();
+    cpu_rail_set();
     std::puts("ok");
 }

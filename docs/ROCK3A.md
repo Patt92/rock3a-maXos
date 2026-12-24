@@ -328,6 +328,32 @@ reboot; the same kernel was running as the one-shot test). A boot from that BOOT
 after a cold power-on (all tests were warm reboots), and the cooling of this board: 87.5 °C is 7.5 °C below
 Linux's shutdown threshold, and this kernel has neither a shutdown nor throttling.
 
+## CPU clock and thermal levels
+
+Firmware leaves ARMCLK at 816 MHz (814 MHz measured with a dependent-add loop) and macOS has no cpufreq driver
+for this SoC. The kext (`malum-kext/rock3a/cpufreq_rk3568.{hpp,cpp}`) changes it the way Linux does:
+
+- **Clock:** through the firmware's SCMI clock protocol (`<&scmi_clk 0>`, `arm,scmi-smc` 0x82000010, channel at
+  0x10f000, outside XNU's RAM). EL2 traps SMC, so the kext asks EL2 with HVC `0x7777000A`
+  (`malum-xlate/rock3a_scmi.h`, `malum_el2.c`); TF-A switches the PLL and the core dividers. The firmware takes
+  only its own rates (1104, 1416, 1608, 1800, 1992 MHz; it refused 1333) and makes the faster ones with its
+  voltage-tracking oscillator: asked for 1992 MHz at 1.15 V it ran at 1814 MHz measured, for 1416 MHz at 1.025 V
+  at 1481 MHz.
+- **Voltage:** vdd_cpu is a TCS4525 on I2C0 (address 0x1c, VSEL0 0x11, 600 mV + 6.25 mV steps, DT maximum
+  1.150 V), set to the board DTB's voltage for each level. Going faster sets the voltage first, going slower the
+  clock first; the voltage is lowered only after the read-back rate confirms the slower clock.
+- **Levels** (temperature monitor, every 2 s, one level per reading): 1992 MHz (down at 75 °C), 1608 MHz (down
+  at 83 °C, up to 1992 at 65 °C), 1416 MHz (down at 89 °C, up at 75 °C), 1104 MHz (up at 83 °C). Boot starts
+  at 1416 MHz. `rock3a_cpu_mhz` caps the levels (`816` leaves the boot rate). A refused faster level is not
+  tried again; a refused 1104 MHz falls to 816 MHz.
+- **Heat:** without a heatsink the board idled near 80 °C at 816 MHz, and all four cores at 1416 MHz went from
+  87 °C to 95.6 °C (DT critical: 95 °C). The TSADC's hardware shutdown is not routed
+  ([Temperature sensors](#temperature-sensors-tsadc)), so the levels are the only limit. With cooling
+  (2026-12-24): 62.8 °C idle at the top level; a three-minute four-core load stepped down to 1608 MHz at 75 °C
+  and held 74.4 °C.
+- Changes were tried as one-shot A/B boots (the A/B script checks each kernel against its own size, since the
+  EL2 change made the kernel 448 bytes larger) and then made the default.
+
 ## Boot screen: logo and progress bar
 
 HDMI shows no boot text. It shows the Apple logo on black with a progress bar below it until

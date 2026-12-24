@@ -106,6 +106,7 @@ ROCK3A_SOURCES = [
     "rtc_hym8563.cpp",
     "tsadc_rk3568.cpp",
     "pmic_rk809.cpp",
+    "cpufreq_rk3568.cpp",
     "wdt_rk3568.cpp",
     "display_rk3568.cpp",
     "bootlogo_rk3568.cpp",
