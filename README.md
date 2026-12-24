@@ -5,6 +5,8 @@ Cortex-A55 cores; our drivers handle the RK3568. Metal has two back ends: a CPU 
 process (`malum-metal/rock3a/cpu/`) and an optional Mali-G52 render path for WindowServer
 (`malum-metal/rock3a/mali/`, kernel driver in `malum-kext/rock3a/gpu_mali_*`).
 
+![System Settings, General, About on the board: Radxa ROCK 3A, Rockchip RK3568, 3.70 GB, macOS 27.3.1](docs/assets/rock3a-macos27-about.png)
+
 | macOS | Build | Role |
 |---|---|---|
 | 27.3.1 | 26C91 | Base, default for new images; validated on the board (2026-12-22); still runs 27.3's XNU (same build, only LC_UUID and kext hashes differ) |
