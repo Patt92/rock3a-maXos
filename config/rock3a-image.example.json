@@ -83,7 +83,17 @@
       "com.apple.bird",
       "com.apple.syncdefaultsd",
       "com.apple.iCloudNotificationAgent",
-      "com.apple.contacts.donation-agent"
+      "com.apple.contacts.donation-agent",
+      "com.apple.softwareupdated",
+      "com.apple.mobile.softwareupdated",
+      "com.apple.DumpPanic",
+      "com.apple.ReportMemoryException",
+      "com.apple.campo",
+      "com.apple.networkserviceproxy",
+      "com.apple.sharingd",
+      "com.apple.SafariNotificationAgent",
+      "com.apple.passd",
+      "com.apple.AirPlayReceiverLaunchAgent"
     ],
     "feature_flags_off": [
       "BluetoothFeatures/SmartRoutingMacOS"
