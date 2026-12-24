@@ -511,18 +511,15 @@ static void compare_end(const struct mfrp_pass *pass, struct compare *c) {
  * the next pass into an output surface at least 1000 pixels wide logs its draws (before they run and are
  * released) and, once drawn, is written to /private/tmp/malum-shot.raw: "MFSHOT01", width, height, pitch,
  * MTLPixelFormat (u32 each), then the rows. */
-static bool screenshot_due(const struct mfrp_pass *pass) {
-    static long long last;
-    struct stat st;
-    if (!pass->has_output || pass->d.width < 1000 || stat("/private/tmp/malum_shot", &st) != 0 ||
-        (long long)st.st_mtime == last)
-        return false;
-    last = (long long)st.st_mtime;
-    mfcpu_log("CPU: screenshot pass %ux%u format %u load %u, %u draws", pass->d.width, pass->d.height,
-              pass->d.color[0].pixel_format, pass->d.color[0].load, pass->rec_count);
+/* One pass of the shot's trace: its target, load action and every draw (pipeline, vertices, scissor, the
+ * first fragment textures and the first bytes of the fragment stage's setBytes buffers). */
+static void log_shot_pass(const struct mfrp_pass *pass, const char *what) {
+    const struct mfrp_attachment *a = &pass->d.color[0];
+    mfcpu_log("CPU: %s pass %ux%u format %u handle %u load %u output %d, %u draws", what, pass->d.width,
+              pass->d.height, a->pixel_format, a->handle, a->load, pass->has_output, pass->rec_count);
     for (uint32_t i = 0; i < pass->rec_count && i < 64; ++i) { /* at most 64 lines */
         const struct mfcpu_recorded_draw *r = &pass->rec[i];
-        char tex[160] = "";
+        char tex[160] = "", fs[200] = "";
         int n = 0;
         for (unsigned k = 0; k < MFCS_MAX_TEXTURES && n >= 0 && (size_t)n < sizeof(tex); ++k) {
             const struct mfcs_texture *t = &r->st.fs.textures[k];
@@ -530,10 +527,40 @@ static bool screenshot_due(const struct mfrp_pass *pass) {
                 n += snprintf(tex + n, sizeof(tex) - (size_t)n, " tex%u %ux%u/%u h%u", k, t->width, t->height,
                               t->pixel_format, t->handle);
         }
+        n = 0;
+        for (unsigned k = 0; k < 4 && n >= 0 && (size_t)n < sizeof(fs); ++k) {
+            const struct mfcs_buffer *b = &r->st.fs.buffers[k];
+            if (!b->bytes || b->bytes_len < 4) continue;
+            n += snprintf(fs + n, sizeof(fs) - (size_t)n, " fs%u[%u]", k, b->bytes_len);
+            for (uint32_t w = 0; w + 4 <= b->bytes_len && w < 32 && n >= 0 && (size_t)n < sizeof(fs); w += 4) {
+                float f;
+                memcpy(&f, (const uint8_t *)b->bytes + w, 4);
+                n += snprintf(fs + n, sizeof(fs) - (size_t)n, " %.3g", f);
+            }
+        }
         const uint32_t *sc = r->st.scissor;
-        mfcpu_log("CPU:   draw %u %s: %u vertices, scissor %u %u,%u %ux%u;%s", i, r->st.pipeline->name,
-                  r->dr.vertex_count, r->st.has_scissor, sc[0], sc[1], sc[2], sc[3], tex);
+        mfcpu_log("CPU:   draw %u %s: %u vertices, scissor %u %u,%u %ux%u;%s%s", i, r->st.pipeline->name,
+                  r->dr.vertex_count, r->st.has_scissor, sc[0], sc[1], sc[2], sc[3], tex, fs);
     }
+}
+
+/* Diagnostics: touching /private/tmp/malum_shot writes the next output pass at least 1000 pixels wide to
+ * /private/tmp/malum-shot.raw (write_screenshot) and logs that pass and the next 48 passes of any size
+ * (log_shot_pass), so the passes of one frame can be followed. */
+static bool screenshot_due(const struct mfrp_pass *pass) {
+    static long long last;
+    static unsigned trace; /* passes still to log after the shot */
+    struct stat st;
+    if (trace) {
+        --trace;
+        log_shot_pass(pass, "traced");
+    }
+    if (!pass->has_output || pass->d.width < 1000 || stat("/private/tmp/malum_shot", &st) != 0 ||
+        (long long)st.st_mtime == last)
+        return false;
+    last = (long long)st.st_mtime;
+    log_shot_pass(pass, "screenshot");
+    trace = 48;
     return true;
 }
 

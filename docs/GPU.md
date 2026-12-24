@@ -172,7 +172,8 @@ in the background is drawn by the CPU until the program is ready.
 - `mali_pipe_survey.c` compiles real macOS shaders on the host, produces shader-cache entries and prints
   the NIR behind a cache key. `mali_decode.c` decodes pass dumps.
 - On the board: pass dumps `/private/tmp/mfmali-fail-N.bin`, framebuffer shots with
-  `touch /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`), diagnostic letters in
+  `touch /private/tmp/malum_shot` (`scripts/rock3a-shot-to-png.py`; the shot also logs that pass and the
+  next 48 passes of any size with their draws, to follow one frame), diagnostic letters in
   `/private/tmp/malum_mali_knobs` (`mfmali_dev.h`; the file is re-read when it changes). Letter `C` draws
   every pass of at most 512x512 with a second colour target or a stencil attachment on the GPU and again on
   the CPU, logs the differing pixels (`CMP:` lines), keeps the CPU's result and names the first draw that
