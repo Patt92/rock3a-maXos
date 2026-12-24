@@ -277,9 +277,10 @@ class TestBootArgs(unittest.TestCase):
 
 
 class TestMaliAutostartFlag(unittest.TestCase):
-    def test_off_by_default_and_needs_mali(self) -> None:
+    def test_on_by_default_and_needs_mali(self) -> None:
+        # on since 2026-12-24: the Mali path is the board's normal renderer, the CPU fallback the exception
         cfg = image.defaults()
-        self.assertFalse(cfg["graphics"]["autostart"])
+        self.assertTrue(cfg["graphics"]["autostart"] and cfg["graphics"]["mali"])
         cfg["graphics"].update(autostart=True, mali=False)
         with self.assertRaises(image.ConfigError):
             image.profiles.validate_settings(cfg)

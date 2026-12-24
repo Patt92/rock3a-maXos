@@ -28,7 +28,7 @@
     "mfb": true,
     "metal": true,
     "mali": true,
-    "autostart": false,
+    "autostart": true,
     "hdmi_hz": 50,
     "present_test": false
   },
