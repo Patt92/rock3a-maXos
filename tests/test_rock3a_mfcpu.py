@@ -251,6 +251,20 @@ class TestRock3aCompareKnob(unittest.TestCase):
         self.assertIn('ALL PASS', r.stdout)
 
 
+class TestRock3aProcessPolicy(unittest.TestCase):
+    def test_iconservicesagent_gets_metal_on_one_thread(self):
+        """Without a Metal device iconservicesagent's CoreImage had no renderer and drew the SF Symbol icons
+        of System Settings empty (2026-12-24); process_policy.h gives it the device on one thread."""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/'process_policy_test'
+            subprocess.run(['cc', '-std=gnu17', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address',
+                            '-I', ROOT/'malum-metal/rock3a/cpu', '-o', exe, ROOT/'tests/mfcpu/process_policy_test.c'],
+                           check=True, capture_output=True, text=True)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('ALL PASS', r.stdout)
+
+
 class TestRock3aKnobFile(unittest.TestCase):
     def test_read_at_most_once_a_second(self):
         """mfmali_knob opened /private/tmp/malum_mali_knobs on every call, several times per draw (about a sixth

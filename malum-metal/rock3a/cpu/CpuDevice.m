@@ -12,6 +12,7 @@
 //     have no CPU equivalent: cpu_bo.c refuses them and the plug-in keeps its CPU paths.
 // WindowServer presents through IOMobileFramebuffer SwapSubmit (malum-kext/rock3a/mfb_rk3568.cpp).
 #include "cpu_bo.h"
+#include "process_policy.h"
 #include "../../MalumV3DMetal.m"
 
 extern int access(const char *path, int mode);
@@ -22,11 +23,6 @@ extern int mfcpu_gpu_ready(void); // mfcpu_render.h (mfcpu_pass.c, or mfcpu_abse
 static const char kRock3aRenderer[] = "cpu-software-v1";
 // WindowServer gets this device only after an explicit opt-in on the board.
 static const char kRock3aWindowServerOptIn[] = "/private/var/db/malum-rock3a-ws-metal";
-// Processes that get no Metal device, so their frameworks use Apple's native CPU renderers instead of the
-// shader interpreter. iconservicesagent builds the icon cache after the first login through RenderBox; on
-// the CPU back end that held all four cores for over 20 minutes (load ~340 on 27.3), Apple's CGContext
-// path keeps the board responsive. MALUM_NO_METAL_APP does the same for any process.
-static const char *const kRock3aNoMetal[] = {"iconservicesagent"};
 
 // With the Mali-G52 path on, WindowServer draws every render pipeline from its AIR (the plug-in's level
 // "2m", MalumV3DMetal.m rv_ws_air_mode) instead of only Liquid Glass: the hand-written rasteriser that draws
@@ -34,13 +30,6 @@ static const char *const kRock3aNoMetal[] = {"iconservicesagent"};
 // stays, as those hand paths are faster than the shader interpreter. MALUM_WS_AIR set by hand wins;
 // this file keeps the default level for an A/B comparison (diagnostics, read once at WindowServer's start).
 static const char kRock3aKeepAirLevel[] = "/private/tmp/malum_ws_air1";
-
-static bool rock3a_no_metal(const char *prog) {
-    if (getenv("MALUM_NO_METAL_APP")) return true;
-    for (unsigned i = 0; prog && i < sizeof kRock3aNoMetal / sizeof kRock3aNoMetal[0]; ++i)
-        if (!strcmp(prog, kRock3aNoMetal[i])) return true;
-    return false;
-}
 
 static bool rock3a_renderer_matches(mach_port_t port) {
     id value = (id)IORegistryEntryCreateCFProperty(port, (void *)@"MalumRenderer", NULL, 0u);
@@ -65,8 +54,12 @@ static bool rock3a_renderer_matches(mach_port_t port) {
         if (access(kRock3aWindowServerOptIn, 0) != 0) return nil;
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
-    } else if (rock3a_no_metal(prog)) {
-        return nil;
+    } else {
+        switch (rock3a_metal_policy(prog, getenv("MALUM_NO_METAL_APP") != NULL)) {
+        case ROCK3A_NO_METAL: return nil;
+        case ROCK3A_METAL_ONE_THREAD: setenv("MFCPU_THREADS", "1", 0); break; /* before mfcs_init starts the pool */
+        case ROCK3A_METAL: break;
+        }
     }
     self = [super init]; // _MTLDevice; RavynV3DMTLDevice has no -init of its own
     if (!self) return nil;
