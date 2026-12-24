@@ -656,9 +656,11 @@ def main() -> None:
             # nvme 0:2) and its PARTUUID; it is still empty, its data comes with the dd below.
             run("hdiutil", "detach", disk)
             with args.out.open("r+b") as f:
+                old_first = gpt.partitions(f)[1]["first_lba"]
                 isc_first, isc_last = gpt.insert_before(f, 2, ISC_BYTES, ISC_TYPE, "iSC")
-                f.seek(isc_first * gpt.SECTOR)  # the empty MalumTmp container started here: not a container now
-                f.write(bytes(1 << 20))
+                # the empty MalumTmp container started at old_first: no container superblock left there
+                f.seek(old_first * gpt.SECTOR)
+                f.write(bytes((isc_first - old_first) * gpt.SECTOR + (1 << 20)))
             ents = attach(args.out, "-imagekey", "diskimage-class=CRawDiskImage", "-nomount")
             disk = whole_disk(ents)
         target = apfs_partition(disk)

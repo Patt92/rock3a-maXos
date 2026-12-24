@@ -128,7 +128,8 @@ class TestInsertBefore(unittest.TestCase):
                 uuid.UUID(int=9))
             first, last = gpt.insert_before(f, 2, 2 << 30, ISC, "iSC")
             parts = gpt.partitions(f)
-        self.assertEqual((first, last), (409640, 409640 + (2 << 30) // 512 - 1))
+        self.assertEqual((first, last), (411648, 411648 + (2 << 30) // 512 - 1))  # 201 MiB
+        self.assertEqual(first * 512 % 16384, 0)  # apfs_xart maps it: 16 KiB pages on the Mac
         self.assertEqual([p["type"] for p in parts], [EFI_T, APFS, ISC])
         self.assertEqual(parts[1]["first_lba"], last + 1)
         self.assertEqual(parts[1]["first_lba"] * 512 % 4096, 0)
@@ -142,7 +143,7 @@ class TestInsertBefore(unittest.TestCase):
         with self.assertRaises(ValueError):
             gpt.insert_before(disk([(APFS, 2048, 4095)]), 2, 1 << 20, ISC, "iSC")
         with self.assertRaises(ValueError):  # not 1 MiB aligned
-            gpt.insert_before(disk([(APFS, 2048, 4095)]), 1, 4096, ISC, "iSC")
+            gpt.insert_before(disk([(APFS, 2048, 4095)]), 1, 4096, ISC, "iSC")  # size not a whole MiB
 
 
 class TestPartitions(unittest.TestCase):
