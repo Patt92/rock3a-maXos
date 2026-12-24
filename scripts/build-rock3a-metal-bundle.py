@@ -306,22 +306,44 @@ def mfcpu_archives():
 
 
 def archive_members(data):
-    """The contents of each member of an ar archive, without the headers (their dates and owners)."""
+    """(name, contents) of each member of an ar archive, without the headers (their dates and owners). BSD long
+    names (#1/N) are taken from the start of the member; symbol tables are left out (their offsets move with
+    every member)."""
     require(data.startswith(b'!<arch>\n'), 'not an ar archive')
     pos = 8
     while pos < len(data):
         require(pos + 60 <= len(data) and data[pos + 58:pos + 60] == b'`\n', 'malformed ar member header')
         size = int(data[pos + 48:pos + 58])
         require(pos + 60 + size <= len(data), 'ar member past the end')
-        yield data[pos + 60:pos + 60 + size]
+        name, body = data[pos:pos + 16].rstrip(b' '), data[pos + 60:pos + 60 + size]
+        if name.startswith(b'#1/'):
+            length = int(name[3:])
+            require(length <= size, 'ar member name past its end')
+            name, body = body[:length].rstrip(b'\0'), body[length:]
+        if not name.startswith((b'__.SYMDEF', b'/')):
+            yield name.decode('utf-8', 'replace').rstrip('/'), body
         pos += 60 + size + (size & 1)
+
+
+# Members of the plug-in's own archives that run passes but take no part in turning AIR into a Mali program
+# (mfmali_pipe.c build_program: air2nir, its passes and options, mfmali_nir/desc/cache, Mesa, LLVM). Changing them
+# keeps the users' pipeline caches. tests/test_rock3a_metal_bundle.py checks with the real archives that the
+# members kept never call into these, apart from logging, the clock and the knob switch (RUNTIME_ONLY_CALLS).
+RUNTIME_ONLY = {
+    'libmfmali.a': {'mfmali_mfmali_pass.o', 'mfmali_mfmali_draw.o', 'mfmali_mfmali_dev.o', 'mfmali_mfmali_frag.o',
+                    'mfmali_mfmali_job.o', 'mfmali_mfmali_blend.o', 'mfmali_mfmali_knob.o'},
+    'libmfcpu.a': {'mfcpu_pass.o', 'mfcpu_draw.o', 'mfcpu_raster.o', 'mfcpu_vertex.o', 'mfcpu_exec.o', 'mfcpu_texop.o',
+                   'mfcpu_mem.o', 'mfcpu_api.o', 'mfcpu_prog.o', 'mfcpu_pipeline.o'},
+}
+RUNTIME_ONLY_CALLS = {'_mfcpu_log', '_mfcpu_now_us', '_mfmali_knob'}
 
 
 def compiler_id(archives):
     """16 bytes that change with the code translating AIR for the Mali (mfmali_cache.c find_build_id)."""
-    h = hashlib.sha256(b'malum rock3a compiler id 1\0')
+    h = hashlib.sha256(b'malum rock3a compiler id 2\0')
     for archive in archives:
-        members = list(archive_members(Path(archive).read_bytes()))
+        skip = RUNTIME_ONLY.get(Path(archive).name, set())
+        members = [body for name, body in archive_members(Path(archive).read_bytes()) if name not in skip]
         h.update(struct.pack('<Q', len(members)))
         for member in members:
             h.update(struct.pack('<Q', len(member)))

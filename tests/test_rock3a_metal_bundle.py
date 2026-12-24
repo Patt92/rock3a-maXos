@@ -34,11 +34,15 @@ def independent_cdhash(slice_bytes):
     raise AssertionError('no CodeDirectory')
 
 
-def ar_archive(members, mtime):
+def ar_archive(members, mtime, names=None):
+    """BSD ar with long names (#1/N), as llvm-ar writes the Darwin archives."""
     out = b'!<arch>\n'
     for i, data in enumerate(members):
-        out += (b'm%-15d' % i) + (b'%-12d' % mtime) + b'0     0     100644  ' + (b'%-10d' % len(data)) + b'`\n'
-        out += data + (b'\n' if len(data) & 1 else b'')
+        name = (names[i] if names else f'm{i}.o').encode()
+        pad = (-len(name)) % 8
+        body = name + b'\0' * pad + data
+        out += (b'#1/%-13d' % (len(name) + pad)) + (b'%-12d' % mtime) + b'0     0     100644  '
+        out += (b'%-10d' % len(body)) + b'`\n' + body + (b'\n' if len(body) & 1 else b'')
     return out
 
 
@@ -68,6 +72,45 @@ class TestRock3aCompilerId(unittest.TestCase):
             self.assertNotEqual(base, self.ident(tmp, ar_archive([b'abc', b'defh'], 1)))
             self.assertNotEqual(base, self.ident(tmp, ar_archive([b'abcdefg'], 1)))  # same bytes, other split
             self.assertNotEqual(base, self.ident(tmp, ar_archive([b'abc'], 1), ar_archive([b'defg'], 1)))
+
+    def test_runtime_only_members_do_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def ident(pass_o, pipe_o):
+                path = Path(tmp)/'libmfmali.a'
+                path.write_bytes(ar_archive([pass_o, pipe_o], 1, ['mfmali_mfmali_pass.o', 'mfmali_mfmali_pipe.o']))
+                return bundle.compiler_id([path])
+            base = ident(b'pass v1', b'pipe v1')
+            self.assertEqual(base, ident(b'pass v2 with timing', b'pipe v1'))
+            self.assertNotEqual(base, ident(b'pass v1', b'pipe v2'))
+
+    def test_runtime_only_members_are_not_called_by_the_translation(self):
+        """The members compiler_id leaves out must not be reachable from the ones it keeps, or a change in them
+        could change a cached program without changing its key."""
+        archives = {Path(a).name: Path(a) for a in (bundle.mfcpu_archives() or [])}
+        if not shutil.which('llvm-nm') or not all(n in archives for n in bundle.RUNTIME_ONLY):
+            self.skipTest('Darwin libmfmali.a/libmfcpu.a not built')
+        defined, undefined = {}, {}
+        for name in bundle.RUNTIME_ONLY:
+            out = subprocess.run(['llvm-nm', '-A', archives[name]], check=True, capture_output=True, text=True).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                member = parts[0].rstrip(':').split('(')[-1].split('[')[-1].rstrip(')]').split(':')[-1]
+                kind, symbol = parts[-2], parts[-1]
+                if kind == 'U':
+                    undefined.setdefault((name, member), set()).add(symbol)
+                elif kind.isupper():
+                    defined[symbol] = (name, member)
+        names = {(a, m) for a, m in undefined} | set(defined.values())
+        for archive, members in bundle.RUNTIME_ONLY.items():
+            for member in members:
+                self.assertIn((archive, member), names, f'{member} is not in {archive} any more')
+        crossings = sorted(f'{m} -> {s} ({defined[s][1]})' for (a, m), symbols in undefined.items()
+                           if m not in bundle.RUNTIME_ONLY[a] for s in symbols
+                           if s in defined and defined[s][1] in bundle.RUNTIME_ONLY[defined[s][0]]
+                           and s not in bundle.RUNTIME_ONLY_CALLS)
+        self.assertEqual(crossings, [])
 
     def test_malformed_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
