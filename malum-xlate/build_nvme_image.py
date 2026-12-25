@@ -382,6 +382,20 @@ def disable_sleep(data: Path) -> None:
     print("[NVME-IMG] idle system, disk and display sleep and Power Nap are off", flush=True)
 
 
+# The screen saver's idle time is a per-user, per-host preference (ByHost/com.apple.screensaver.<platform UUID>),
+# so the image cannot hold it: this agent sets idleTime 0 at every login. macOS's default starts the saver after
+# 20 idle minutes, an Aerial video the ROCK 3A decodes in software (a whole core) behind a black screen.
+NO_SCREENSAVER = "local.malum.no-screensaver"
+
+
+def disable_screensaver(data: Path) -> None:
+    agent = {"Label": NO_SCREENSAVER, "RunAtLoad": True,
+             "ProgramArguments": ["/usr/bin/defaults", "-currentHost", "write", "com.apple.screensaver", "idleTime",
+                                  "-int", "0"]}
+    root_file(data / f"Library/LaunchAgents/{NO_SCREENSAVER}.plist", plistlib.dumps(agent))
+    print(f"[NVME-IMG] {NO_SCREENSAVER}: no screen saver for any user", flush=True)
+
+
 def install_login_wallpaper(data: Path, system: Path, account: Path) -> None:
     """The login window's wallpaper for the account, as the PNG SecurityAgent looks for first:
     /var/db/Wallpapers/<GeneratedUID>/Wallpaper.png. Without it SecurityAgent decodes the 4K default HEIC in
@@ -554,6 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--login-wallpaper", action="store_true",
                     help="convert the default wallpaper to the PNG the login window loads for --account")
     ap.add_argument("--no-sleep", action="store_true", help="no idle system, disk or display sleep, no Power Nap")
+    ap.add_argument("--no-screensaver", action="store_true", help="no screen saver for any user (a login agent)")
     ap.add_argument("--receipt", type=Path, help="JSON object to complete with the layout and copy to BOOT")
     return ap
 
@@ -652,6 +667,8 @@ def main() -> None:
             disable_feature_flags(data_mnt, [x for x in args.feature_flags_off.split(",") if x])
         if args.no_sleep:
             disable_sleep(data_mnt)
+        if args.no_screensaver:
+            disable_screensaver(data_mnt)
         if args.account:
             name = macos_account.install(data_mnt, sys_mnt, args.account, args.kcpassword, user_key)
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)

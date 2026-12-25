@@ -261,7 +261,8 @@ def summary(cfg):
     print(f"Verbose: {mode(cfg['verbose'])} · Diagnose mit Watchdog: {mode(cfg['log'])} · SSH-Logabruf: {mode(cfg['fetch_logs'])}")
     print('Grafik: ' + ', '.join(f'{key}={value if key == "hdmi_hz" else mode(value)}' for key, value in gfx.items()))
     print(f"USB-OTG-Port als Host (5 V am Port): {mode(cfg['usb']['otg_host'])}")
-    print(f"Ruhezustand: {mode(cfg['power']['sleep'])} · abgeschaltete Dienste: {len(cfg['services']['disabled'])}"
+    print(f"Ruhezustand: {mode(cfg['power']['sleep'])} · Bildschirmschoner: {mode(cfg['power']['screensaver'])}"
+          f" · abgeschaltete Dienste: {len(cfg['services']['disabled'])}"
           f" (services.disabled im Profil) · abgeschaltete Feature-Flags: "
           f"{', '.join(cfg['services']['feature_flags_off']) or 'keine'}")
     hw = cfg['hardware']
@@ -336,6 +337,8 @@ def configure(path: Path) -> None:
                                 cfg['usb']['otg_host'])
     cfg['power']['sleep'] = yn('Ruhezustand und Bildschirm-Ruhezustand erlauben (der ROCK wacht nicht wieder auf)?',
                                cfg['power']['sleep'])
+    cfg['power']['screensaver'] = yn('Bildschirmschoner nach 20 Minuten (Aerial-Video, auf dem ROCK sehr langsam)?',
+                                     cfg['power']['screensaver'])
     gfx['present_test'] = gfx['present'] and yn('RGB-Test mit Pfeil beim Start?', gfx['present_test'])
     cfg = merge(defaults(), cfg)
     validate_settings(cfg)

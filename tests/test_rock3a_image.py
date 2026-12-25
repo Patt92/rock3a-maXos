@@ -156,10 +156,10 @@ class TestConfig(unittest.TestCase):
                                  [a for a in cmd if a == '--language'], expected)
 
     def test_sleep_and_disabled_services_reach_the_image_builder(self) -> None:
-        cases = (({}, True, 50),
-                 ({"power": {"sleep": True}, "services": {"disabled": []}}, False, 0),
-                 ({"services": {"disabled": ["com.apple.homed", "com.apple.remindd"]}}, True, 2))
-        for override, no_sleep, count in cases:
+        cases = (({}, True, 50, True),
+                 ({"power": {"sleep": True, "screensaver": True}, "services": {"disabled": []}}, False, 0, False),
+                 ({"services": {"disabled": ["com.apple.homed", "com.apple.remindd"]}}, True, 2, True))
+        for override, no_sleep, count, no_saver in cases:
             cfg = image.load_config(self.write(out=str(self.dir / 'test.img'), **override))
             with self.subTest(override=override), patch.object(sys, 'platform', 'darwin'), \
                     patch.object(image, 'run') as run, patch.object(image, 'metal_bundle', return_value=None), \
@@ -167,6 +167,7 @@ class TestConfig(unittest.TestCase):
                 image.build_image(cfg)
                 cmd = run.call_args.args[0]
                 self.assertEqual('--no-sleep' in cmd, no_sleep)
+                self.assertEqual('--no-screensaver' in cmd, no_saver)  # power.screensaver, off by default
                 labels = cmd[cmd.index('--disable-services') + 1].split(',') if '--disable-services' in cmd else []
                 self.assertEqual(labels, cfg["services"]["disabled"])
                 self.assertEqual(len(labels), count)

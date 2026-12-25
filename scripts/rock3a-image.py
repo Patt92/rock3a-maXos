@@ -233,6 +233,8 @@ def build_image(cfg: dict) -> None:
         cmd += ["--language", cfg["language"]]
     if not cfg["power"]["sleep"]:
         cmd.append("--no-sleep")
+    if not cfg["power"]["screensaver"]:
+        cmd.append("--no-screensaver")
     if cfg["services"]["disabled"]:
         cmd += ["--disable-services", ",".join(cfg["services"]["disabled"])]
     if cfg["services"]["feature_flags_off"]:

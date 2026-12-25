@@ -275,6 +275,16 @@ class TestServicesAndSleep(unittest.TestCase):
         prefs = plistlib.loads((self.data / "Library/Preferences/com.apple.PowerManagement.plist").read_bytes())
         self.assertEqual(prefs, {"AC Power": bni.NO_SLEEP})
 
+    def test_no_screensaver_agent(self) -> None:
+        with mock.patch("os.chown"), mock.patch("builtins.print"):
+            bni.disable_screensaver(self.data)
+        agent = plistlib.loads((self.data / f"Library/LaunchAgents/{bni.NO_SCREENSAVER}.plist").read_bytes())
+        self.assertTrue(agent["RunAtLoad"])
+        self.assertEqual(agent["ProgramArguments"], ["/usr/bin/defaults", "-currentHost", "write",
+                                                     "com.apple.screensaver", "idleTime", "-int", "0"])
+        self.assertTrue(bni.build_parser().parse_args(["--no-screensaver"]).no_screensaver)
+        self.assertFalse(bni.build_parser().parse_args([]).no_screensaver)
+
     def test_login_wallpaper_goes_under_the_account_uuid(self) -> None:
         guid = "2B493C47-23D2-46EC-9165-B0D78851BFA5"
         account = Path(self.tmp.name, "account.plist")

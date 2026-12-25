@@ -54,9 +54,9 @@ class ProfileTests(LocalTest):
 
     def test_dialog_switches_independent(self):
         # ipsw, out, size, host, zone, language, skip, name, full name, auto-login, ssh, verbose, log, fetch,
-        # bootfb, metal, 50 Hz, OTG host, sleep, save
+        # bootfb, metal, 50 Hz, OTG host, sleep, screen saver, save
         answers = ['', '', '', '', '', 'en-US', 'j', 'lab', 'Lab', 'n', 'n', 'j', 'n', 'j', 'n', 'n', 'n', 'n', 'j',
-                   'j']
+                   'j', 'j']
         result = self.cli('configure', answers='\n'.join(answers) + '\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
@@ -66,14 +66,14 @@ class ProfileTests(LocalTest):
         self.assertEqual(cfg['graphics']['hdmi_hz'], 60)
         self.assertEqual((cfg['account']['name'], cfg['account']['full_name']), ('lab', 'Lab'))
         self.assertEqual(cfg['language'], 'en-US')
-        self.assertTrue(cfg['power']['sleep'])
+        self.assertTrue(cfg['power']['sleep'] and cfg['power']['screensaver'])
         self.assertEqual(len(cfg['services']['disabled']), 50)  # edited in the file, not asked
 
     def test_setup_dialog_drops_auto_login_without_promoting_user_ssh(self):
         self.path.write_text('{"account":{"auto_login":true},"ssh":{"enabled":true}}')
         self.assertTrue(config.read_profile(self.path)['skip_setup'])  # legacy profile
         # skip_setup no, then no root SSH; the rest keeps the defaults; save
-        result = self.cli('configure', answers='\n' * 6 + 'n\n' + 'n\n' + '\n' * 13 + 'j\n')
+        result = self.cli('configure', answers='\n' * 6 + 'n\n' + 'n\n' + '\n' * 14 + 'j\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         cfg = config.read_profile(self.path)
         self.assertFalse(cfg['skip_setup'])
@@ -82,7 +82,7 @@ class ProfileTests(LocalTest):
         self.assertIn('kein vorab angelegtes Konto', result.stdout)
 
     def test_disabled_service_labels(self):
-        self.assertFalse(config.defaults()['power']['sleep'])
+        self.assertFalse(config.defaults()['power']['sleep'] or config.defaults()['power']['screensaver'])
         for labels in ([], ['com.apple.homed'], ['com.apple.contacts.donation-agent', 'com.apple.parsec-fbf']):
             with self.subTest(labels=labels):
                 config.validate_settings(config.merge(config.defaults(), {'services': {'disabled': labels}}))

@@ -36,7 +36,8 @@
     "otg_host": true
   },
   "power": {
-    "sleep": false
+    "sleep": false,
+    "screensaver": false
   },
   "services": {
     "disabled": [
